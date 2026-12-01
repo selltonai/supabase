@@ -9,7 +9,8 @@
 --                with one 'reply_no' row {needs_decision}; Modal (M-1) makes the "said no: decide" task;
 --              - at Lead or Meeting requested, 350's rule stays: another active person keeps it open (row
 --                {other_person_active}), else it closes LOST with closed_by 'reply', close_reason_code
---                'reply_not_interested' and close_contact_id;
+--                'reply_unsubscribe' when the person's stage is CLOSED_LOST (an unsubscribe; Borce 2026-12-01),
+--                else 'reply_not_interested', and close_contact_id;
 --              - CLOSED_WON still maps to nothing (C8).
 --            Deal person = the deal's main or stage person, a person on one of our touches on the deal (email_out,
 --            linkedin_out, note, call_connected, linkedin_connected, task_completed), or a person on a task of the deal.
@@ -107,6 +108,7 @@ DECLARE
   v_in_deal_play BOOLEAN;
   v_person_name TEXT;
   v_reason_id UUID;
+  v_reason_code TEXT;
 BEGIN
   SELECT *
   INTO v_contact
@@ -302,12 +304,19 @@ BEGIN
       RETURN v_deal.id;
     END IF;
 
+    -- An unsubscribe (the person's stage CLOSED_LOST) closes with its own system code; any other no with
+    -- reply_not_interested.
+    v_reason_code := CASE
+      WHEN UPPER(COALESCE(v_contact.pipeline_stage, '')) = 'CLOSED_LOST' THEN 'reply_unsubscribe'
+      ELSE 'reply_not_interested'
+    END;
+
     PERFORM public.ensure_crm_close_reasons(v_deal.organization_id);
     SELECT r.id INTO v_reason_id
     FROM public.close_reasons r
     WHERE r.organization_id = v_deal.organization_id
       AND r.outcome = 'lost'
-      AND r.code = 'reply_not_interested';
+      AND r.code = v_reason_code;
 
     PERFORM set_config('app.crm_actor', 'system', TRUE);
     PERFORM set_config('app.crm_actor_user_id', '', TRUE);
@@ -317,7 +326,7 @@ BEGIN
     SET stage = 'LOST',
         stage_contact_id = v_contact.id,
         closed_by = 'reply',
-        close_reason_code = 'reply_not_interested',
+        close_reason_code = v_reason_code,
         close_reason_id = v_reason_id,
         close_contact_id = v_contact.id
     WHERE id = v_deal.id
@@ -325,7 +334,7 @@ BEGIN
 
     UPDATE public.deal_activities activity
     SET metadata = activity.metadata || JSONB_BUILD_OBJECT(
-      'close_reason_code', 'reply_not_interested', 'closed_by', 'reply', 'contact_id', v_contact.id
+      'close_reason_code', v_reason_code, 'closed_by', 'reply', 'contact_id', v_contact.id
     )
     WHERE activity.id = (
       SELECT candidate.id
@@ -433,7 +442,7 @@ END;
 $$;
 
 COMMENT ON FUNCTION public.project_contact_to_crm_deal(UUID) IS
-  '350, LOST branch changed by 457: a no acts only for a deal person or the deal''s play; from Meeting booked on it never closes (a reply_no row needs_decision); a reply close writes closed_by reply and reason reply_not_interested.';
+  '350, LOST branch changed by 457: a no acts only for a deal person or the deal''s play; from Meeting booked on it never closes (a reply_no row needs_decision); a reply close writes closed_by reply and reason reply_unsubscribe (stage CLOSED_LOST) or reply_not_interested.';
 
 -- M-1 calls this after it set the person's stage: the reply's words on the close or on the reply_no row.
 CREATE OR REPLACE FUNCTION public.crm_deal_reply_no_details(
