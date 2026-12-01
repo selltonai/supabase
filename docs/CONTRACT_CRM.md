@@ -44,7 +44,7 @@ Read through the Modal stage runner (service-role PostgREST, GETs and selects on
 2. **Files.** `migrations/next-release/<n>_<name>.sql`, header as 452 (Migration, Date, Purpose with the plan and decision numbers, Projects, Contract, Depends, Rollback), `SET LOCAL lock_timeout = '10s'` first. Rollback in `migrations/next-release/rollback/<n>_<name>.rollback.sql`. One manifest line appended to `operations/hetzner-migrations/deploy-manifest.txt`. A contract test in `tests/<name>-contract.sql` (psql, everything inside `BEGIN; ... ROLLBACK;`).
 3. **Re-runnable.** `IF NOT EXISTS`, `CREATE OR REPLACE`, constraints added in a `DO` block or with the `_next` rename pattern of 452. A merged migration file is never edited (the ledger refuses it); a fix is a new number.
 4. **Security (C70).** Every new table: `ENABLE ROW LEVEL SECURITY`, no policies, `REVOKE ALL ... FROM anon, authenticated`, `GRANT ALL ... TO service_role`. Every new function: `SECURITY DEFINER`, `SET search_path = public, pg_temp`, `REVOKE ALL ... FROM PUBLIC, anon, authenticated`, `GRANT EXECUTE ... TO service_role`.
-5. **Workspace.** Every table has `organization_id text not null references public.organization(id) on delete cascade`. Every function takes `p_organization_id text` first and filters every statement on it. Each function's contract test has one case where a second workspace's id returns nothing or is refused.
+5. **Workspace.** Every table has `organization_id text not null references public.organization(id) on delete cascade`. Every function takes `p_organization_id text` first and filters every statement on it. Each function's contract test has one case where a second workspace's id returns nothing or is refused. **One named exception:** `crm_claim_jobs(p_now, p_lock_seconds, p_limit, p_kinds)` (480) spans workspaces (the dispatcher); it serialises claims with a transaction advisory lock so two dispatchers never start two jobs of one kind in one workspace.
 6. **Errors.** As the existing deal functions: `22023` bad input, `P0002` not found, `23514` refused by a rule, `23505` a unique conflict. Each refusal has a stable `MESSAGE`; the app maps codes to words.
 7. **Timeline.** Every change to a deal that a person should see writes one `deal_activities` row. New activity types are added with the `_next` rename pattern and listed in section 4.
 8. **Big tables.** On stage `deals` has 155 rows, so plain `CREATE INDEX` in the migration is fine. Production needs a runbook for any index on `deals`, `deal_activities`, `contacts`, `companies` or `tasks` that must not lock writes (the runner refuses `CONCURRENTLY`); DB writes it with the release plan, Zoran runs it.
@@ -78,6 +78,7 @@ Seeded per workspace into `close_reasons` (editable, orderable, can be switched 
 
 System codes, written by automation only, never in the owner's list:
 - `reply_not_interested` (Lost, a no by a deal person at Lead or Meeting requested, C1 and C2)
+- `reply_unsubscribe` (Lost, the same rule when the person unsubscribed, their stage CLOSED_LOST; Borce 2026-12-01)
 - `aged_out` (Lost, 365 days quiet, D6 of 11-24)
 - `pipeline_archived` (Lost, C37)
 - `crm_reason` (Lost or Won, pulled from a CRM; the remote text in `close_reason_text`)
@@ -122,7 +123,7 @@ No new `task_type` enum value in this build (default, section 13 item 1). New ta
 | created_at, updated_at | timestamptz not null default now() | |
 
 Index: unique (organization_id, outcome, code); (organization_id, outcome, is_active, sort_order).
-Seed: 21 rows per workspace (8 Lost and 6 Won owner codes; the system codes `reply_not_interested`, `aged_out`, `pipeline_archived` as Lost, `crm_reason` and `imported` as both) in the migration, and again by `ensure_crm_close_reasons` for a workspace made later. Built in 456 (#116).
+Seed: 22 rows per workspace (8 Lost and 6 Won owner codes; the system codes `reply_not_interested`, `reply_unsubscribe`, `aged_out`, `pipeline_archived` as Lost, `crm_reason` and `imported` as both) in the migration, and again by `ensure_crm_close_reasons` for a workspace made later. Built in 456 (#116).
 
 ### 3.2 New columns on `deals` (456, DB-1)
 | Column | Type | Rule |
@@ -141,7 +142,7 @@ The stage_change activity of a close carries `metadata.close_reason_code`, `clos
 ### 3.3 DB-1 functions
 - `ensure_crm_close_reasons(p_organization_id text) returns integer`: inserts missing seeded rows, returns how many it added. Idempotent.
 - `list_crm_close_reasons(p_organization_id text, p_outcome text default null, p_include_inactive boolean default false) returns setof close_reasons`: calls ensure first; owner codes only (`is_system = false`), ordered by outcome, sort_order, label.
-- `update_crm_deal(uuid, text, text, jsonb)` and `(uuid, text, text, jsonb, text)`: same shape and grants as today. `p_changes` also accepts `close_reason_code`, `close_reason_text`, `close_competitor`. A change of `stage` to WON or LOST must carry `close_reason_code` naming an active, non-system row of that outcome in the workspace, else `23514` "A close reason is required" (C3) or `22023` "Unknown close reason". `close_reason_text` and `close_competitor` stay optional (C5: asked, free text). It sets `closed_by = owner`. A close reason given without a close is `22023`.
+- `update_crm_deal(uuid, text, text, jsonb)` and `(uuid, text, text, jsonb, text)`: same shape and grants as today. `p_changes` also accepts `close_reason_code`, `close_reason_text`, `close_competitor`. A change of `stage` to WON or LOST must carry `close_reason_code` naming an active, non-system row of that outcome in the workspace, else `23514` "A close reason is required" (C3) or `22023` "Unknown close reason". `close_reason_text` and `close_competitor` stay optional (C5: asked, free text). It sets `closed_by = owner`. A close reason given without a close is `22023`. Each of the three carries a `DETAIL` code for the app (23514 and 22023 are shared with other refusals): `close_reason_required`, `close_reason_unknown`, `close_reason_without_close`.
 - Rows edited from Settings (W-5): the app writes `close_reasons` directly with the service role (create with a `custom_` code, rename, order, switch off). `code`, `outcome` and `is_system` are never changed after insert.
 
 ### 3.4 A no only closes its own deal (457, DB-2, C1, C2, C8)
@@ -150,7 +151,7 @@ The stage_change activity of a close carries `metadata.close_reason_code`, `clos
 1. **Deal person** (`crm_deal_has_contact(deal, contact)`) = the deal's `primary_contact_id` or `stage_contact_id`, a person on one of our touches on the deal (`deal_activities` of type email_out, linkedin_out, note, call_connected, linkedin_connected, task_completed; the person's own inbound reply never counts), a person on one of the deal's tasks (`tasks.deal_id`), and from DB-4 on a `deal_people` row. **The deal's play** = the person has a task with `campaign_id = deal.source_campaign_id` or a `campaign_contacts` row of that play.
 2. **Neither** (a no from outside the deal): the deal stays open and unchanged. One activity `reply_no`, title "{name} said no", `metadata` `{outside_deal: true, contact_id, deal_stage, contact_stage}` (`campaign_id` and `reply_excerpt` added by `crm_deal_reply_no_details`). No task.
 3. **Deal person or the deal's play, deal at Meeting booked or later** (level 3 or more): the deal stays open. One activity `reply_no`, title "{name} said no: decide", `metadata` `{needs_decision: true, contact_id, deal_stage, contact_stage, deal_person}`. M-1 makes the decide task (2.7). If the person was the main person and another person of the company is active, the main person is swapped as today.
-4. **Deal person or the deal's play, deal at Lead or Meeting requested**: today's rule. If another person of the company sits in LEAD to AGREEMENT, the deal stays open (main person swapped as today) and gets one `reply_no` activity `{other_person_active: true}`. Else the deal is set LOST with `closed_by = reply`, `close_reason_code = reply_not_interested`, `close_contact_id` = the person; `close_reason_text` is filled by M-1 (below).
+4. **Deal person or the deal's play, deal at Lead or Meeting requested**: today's rule. If another person of the company sits in LEAD to AGREEMENT, the deal stays open (main person swapped as today) and gets one `reply_no` activity `{other_person_active: true}`. Else the deal is set LOST with `closed_by = reply`, `close_reason_code = reply_unsubscribe` when the person's stage is CLOSED_LOST (an unsubscribe), else `reply_not_interested`, `close_contact_id` = the person; `close_reason_text` is filled by M-1 (below).
 5. CLOSED_WON on a person still maps to nothing (C8).
 
 Activity type `reply_no` is added to the check, with an index `idx_tasks_deal_contact (deal_id, contact_id) where deal_id is not null`. The person's own stage, Do Not Contact and every other trigger are unchanged. Built in 457 (#117).
@@ -161,7 +162,7 @@ Activity type `reply_no` is added to the check, with an index `idx_tasks_deal_co
 - `crm_company_history(p_organization_id text, p_company_id uuid, p_exclude_deal_id uuid default null, p_limit integer default 3, p_years integer default 3) returns jsonb`: an array, newest close first, of up to `p_limit` (1 to 10) closed deals of the company closed within `p_years` (1 to 10), never `p_exclude_deal_id`. Each item:
   `{deal_id, name, offer (deal name until DB-4, then the offer names of its lines joined by ", "), outcome: "won"|"lost", closed_at, closed_month: "2026-11", close_reason_code, close_reason_label, close_reason_text (300), competitor, closed_by, stage_reason (the 367 free text on the close, 300), main_contact_id, main_contact_name, owner_user_id, notes: [{created_at, content (300), contact_id, is_pinned, user_id}]}`. Built in 458 (#118).
   Notes: the deal owner's last 3 `contact_notes` on the deal's people (section 3.4 item 1), written before the close plus one day, pinned first, then newest. With no owner, any member's.
-- Readers: the deal writer, the deal and customer signal writers, the Strategist's company read (M-2), the drawer's "Earlier deals" (W-2). Cold play writers never call it (C6, C10).
+- Readers: the deal writer, the deal and customer signal writers (M-2), the drawer's "Earlier deals" (W-2). No Strategist change (Borce 2026-12-01). Cold play writers never call it (C6, C10).
 
 ## 4. Activity types added in this build
 | Type | Migration | Written by |
@@ -177,7 +178,6 @@ Activity type `reply_no` is added to the check, with an index `idx_tasks_deal_co
 ## 5. Phase 2 tables (DB-4 to DB-8, weeks 2 and 3)
 
 ### 5.1 `offers` (459)
-`crm_norm_domain(p_value text) returns text`, IMMUTABLE, in 459: the expression of `companies.domain` (421) for any domain or website text (section 9.2 item 1).
 id uuid pk; organization_id; name text 1 to 200, unique (organization_id, lower(name)); description text up to 2000; price numeric(14,2) >= 0 null; currency text `^[A-Z]{3}$` null (required with price); billing text `one_off` or `recurring` default `one_off`; renewal_months integer 1 to 60, set only for recurring; is_active boolean default true; sort_order integer default 0; source text `sellton`, `import`, `crm_sync` default `sellton`; created_at, updated_at.
 `offer_files`: offer_id fk cascade, organization_id, organization_file_id uuid fk organization_files cascade, kind text `document` or `material`, created_at; pk (offer_id, organization_file_id).
 
@@ -209,8 +209,10 @@ Indexes (9.1): unique (organization_id, company_id, pipeline_id) where closed_at
 ### 5.7 DB-4 to DB-8 functions
 - `create_crm_pipeline(p_organization_id, p_actor_user_id, p_name, p_kind, p_stages jsonb [{name, meaning, probability}], p_offer_ids uuid[], p_ai_context text) returns pipelines`.
 - `update_crm_pipeline(p_organization_id, p_pipeline_id, p_actor_user_id, p_changes jsonb)`: name, kind, ai_context, offers, materials, sort_order, followups_enabled.
-- `set_crm_pipeline_stages(p_organization_id, p_pipeline_id, p_actor_user_id, p_stages jsonb [{id?, name, meaning, probability}])`: order, rename, add; a removed stage that holds deals is refused `23514` with the count.
-- `set_crm_pipeline_state(p_organization_id, p_pipeline_id, p_actor_user_id, p_state, p_move_plays_to uuid default null, p_open_deals text default null ('move' or 'close_lost'), p_move_deals_to uuid default null) returns jsonb` (C36, C37, C38, C40): refusals `23514` with a code in `DETAIL`: `default_pipeline`, `last_active_pipeline`, `plays_point_here` (with the play ids), `open_deals` (with the count). Moves map by meaning, a missing meaning to the nearest earlier stage, with a `pipeline_move` row on each deal.
+- `set_crm_pipeline_stages(p_organization_id, p_pipeline_id, p_actor_user_id, p_stages jsonb [{id?, name, meaning, probability}])`: order, rename, add; a removed stage that holds deals is refused `23514` with `DETAIL` `stage_has_deals` and `HINT` `{"count": n, "stage_id": "..."}`.
+- `set_crm_pipeline_state(p_organization_id, p_pipeline_id, p_actor_user_id, p_state, p_move_plays_to uuid default null, p_open_deals text default null ('move' or 'close_lost'), p_move_deals_to uuid default null) returns jsonb` (C36, C37, C38, C40): refusals `23514` with the code in `DETAIL` (`default_pipeline`, `last_active_pipeline`, `plays_point_here`, `open_deals`) and the data in `HINT` as JSON (`{"play_ids": [...]}`, `{"count": n}`), so the app shows numbers from data, never by parsing text. Moves map by meaning, a missing meaning to the nearest earlier stage, with a `pipeline_move` row on each deal.
+- **Rule for every CRM refusal from here on:** `DETAIL` = a stable code, `HINT` = JSON with the numbers and ids the screen needs.
+- The pipeline context draft (W-4, C18, C61) is written by LANE M in Modal, `crm_core.draft_pipeline_context(organization_id, pipeline_id)`, called through an app route LANE W owns; it writes `pipelines.ai_context` and `pipelines.ai_context_drafted_at` with the service role. No SQL function beyond the two columns.
 - `set_crm_default_pipeline(p_organization_id, p_pipeline_id, p_actor_user_id)`.
 - `crm_open_deals_for_contact(p_organization_id, p_contact_id) returns table (deal_id, pipeline_id, stage, owner_user_id, via text)`: through `deal_people`, then the person's companies (reply routing, plan 4.3; under 50 ms at 100,000 deals).
 - `crm_route_deal(p_organization_id, p_contact_id, p_campaign_id uuid default null) returns uuid`: plan 4.3 order: the deal whose people include the person; else the deal of the play's pipeline; else the latest activity.
@@ -284,37 +286,33 @@ Functions (each `(p_organization_id, p_pipeline_id, p_from date, p_to date, ...)
 - `crm_mailbox_daily_count(p_organization_id, p_mailbox_id, p_day date) returns integer` (C56, at most 50).
 
 ### 7.3 Import and export (483, I-12, I-13, C42 to C46)
-As LANE I wrote it (NOTES_LANE_I_CRM.md, I-4, file 483; confirmed by Borce 2026-12-01):
-`crm_imports`: one row per CSV import or export: `organization_id`, `kind` (`import`, `export`), `object` (`company`, `person`, `deal`), `file_path`, `mapping` jsonb (column to field), `value_map` jsonb (C43), `status`, counts, `result_path` (the skipped-rows file or the export file), `undo_until`, `undone_at`, `created_by`. Not `crm_import_jobs`: that table needs a list, and the list import stays as it is (C42).
-- A CSV import runs through a `csv` row of `crm_connections` (one per workspace, made on the first import, decision 1) and the staging and links of section 9.
-- **Undo** (decision 2): the `crm_external_ids` rows of the import's run mark what the import created. There is **no** import column on `companies`, `contacts` or `deals`.
+`crm_imports` (483, supabase#119): `id`, `organization_id`, `kind` (`import`, `export`), `object` (`company`, `person`, `deal`), `status` (`waiting`, `running`, `done`, `failed`, `undone`), `file_path`, `file_name`, `mapping` jsonb (CSV column to Sellton field), `value_map` jsonb (C43), `options` jsonb (C44: `start_follow_ups`, `signals`; an export's filters), `counts` jsonb, `run_id` (the `crm_sync_runs` row the undo reads), `job_id` (the `crm_jobs` row), `result_path` (the skipped-rows file or the export file), `error_code`, `undo_until`, `undone_at`, `created_by`, `created_at`, `updated_at`, `finished_at`. Check: only an import has an undo window. Indexes (organization_id, created_at desc) and (organization_id) where waiting or running (C45: 3 running imports). Not `crm_import_jobs`: that table needs a list, and the list import stays as it is (C42).
+- A CSV import runs through a `csv` row of `crm_connections` (one per workspace, made on the first import by `crm_ensure_csv_connection`, decision 1) and the staging and links of section 9.
+- **Undo** (decision 2): `crm_external_ids.created_run_id` of the import's run marks what the import created. There is **no** import column on `companies`, `contacts` or `deals`.
 
 ## 8. The job queue (480, I-4, C67)
-As LANE I wrote it (I-4, file 480, and K-I.5); one queue for the M and I kinds (decision 6):
-
-| File | Holds |
-|---|---|
-| 480 `crm_jobs` | the queue of 9.3 and K-I.5: `id`, `organization_id`, `kind` (check: the 8 kinds of K-I.5 plus the 4 of M: `followup_pass`, `deal_record_summary`, `lessons`, `account_care`), `payload` jsonb, `status` (`waiting`, `running`, `done`, `failed`), `run_after`, `attempts`, `max_attempts` (3), `locked_until`, `dedupe_key`, `error_code`, `error_text`, `result` jsonb, times. Partial index `(run_after) WHERE status='waiting'`; unique `(dedupe_key) WHERE status IN ('waiting','running')`. Functions: `crm_enqueue_job` (insert or return the waiting one by dedupe key), `crm_claim_jobs(p_now, p_lock_seconds, p_limit, p_kinds)` with SKIP LOCKED, never two running jobs of one kind in one workspace (a `NOT EXISTS` on running rows, one row per workspace and kind per claim), a running row whose `locked_until` passed is taken back; `crm_finish_job(p_id, p_status, p_result, p_error_code, p_error_text, p_run_after)`. |
-
-- Statuses `waiting`, `running`, `done`, `failed`; `max_attempts` 3; `attempts` counts only real failures, not budget waits.
-- **Time per worker call: 240 s, then requeue** (decision 5).
-- `dedupe_key` is unique among waiting and running jobs (the keys carry the ids, as in K-I.5).
-- The M kinds and their payloads (contract, for lane M): `followup_pass` `{workspace_id, due_before}` dedupe `followup_pass:<workspace_id>`; `deal_record_summary` `{workspace_id, deal_id}` dedupe `deal_record_summary:<deal_id>`; `lessons` `{workspace_id, pipeline_id}` dedupe `lessons:<pipeline_id>`; `account_care` `{workspace_id, pipeline_id}` dedupe `account_care:<pipeline_id>`.
-- Not a job: the nightly refresh of `pipeline_daily_stats` and `pipeline_stage_stats` (DB-11) is a direct call of `refresh_crm_pipeline_stats` from M's cron. `purge` is I's kind (K-I.5).
+`crm_jobs` (480, supabase#119): `id`, `organization_id`, `kind`, `payload` jsonb, `status` (`waiting`, `running`, `done`, `failed`), `run_after`, `attempts` (failures only), `max_attempts` (default 3), `locked_until`, `dedupe_key` (1 to 300 characters), `error_code`, `error_text` (300), `result` jsonb (a chained job's progress between calls), `created_at`, `updated_at`, `started_at`, `finished_at`. Kind check: the 8 I kinds of 9.K-I.5 (`sync_run`, `sync_push`, `webhook_process`, `csv_import`, `csv_export`, `deal_file_read`, `mailbox_send`, `purge`) and the 4 M kinds (`followup_pass`, `deal_record_summary`, `lessons`, `account_care`): one queue (decision 6). Indexes: (run_after) where waiting; (locked_until) where running; unique (dedupe_key) where waiting or running; (organization_id, kind, status).
+- `crm_enqueue_job(p_organization_id, p_kind, p_payload, p_dedupe_key, p_run_after default null) returns setof crm_jobs`: one waiting or running job per dedupe key; a second enqueue returns the first; a key held by another workspace is `23505`.
+- `crm_claim_jobs(p_now, p_lock_seconds, p_limit, p_kinds default null) returns setof crm_jobs`: due waiting jobs and running jobs past their lock, `FOR UPDATE SKIP LOCKED`, never two running jobs of one kind in one workspace; spans workspaces (the named exception to house rule 5) under a transaction advisory lock.
+- `crm_finish_job(p_organization_id, p_job_id, p_status, p_result, p_error_code, p_error_text, p_run_after, p_count_attempt) returns setof crm_jobs`: `waiting` again (with `p_run_after`), `done` or `failed`; `p_count_attempt` is false for budget and burst waits, so they are not attempts.
+- **Time per worker call: 240 s, then requeue** (decision 5); the claim lock is 600 s.
+- The M kinds and their payloads (for lane M): `followup_pass` `{workspace_id, due_before}` dedupe `followup_pass:<workspace_id>`; `deal_record_summary` `{workspace_id, deal_id}` dedupe `deal_record_summary:<deal_id>`; `lessons` `{workspace_id, pipeline_id}` dedupe `lessons:<pipeline_id>`; `account_care` `{workspace_id, pipeline_id}` dedupe `account_care:<pipeline_id>`.
+- Not a job: the nightly refresh of `pipeline_daily_stats` and `pipeline_stage_stats` (DB-11) is a direct call of `refresh_crm_pipeline_stats` from M's cron.
 - The I kinds and payloads are those of 9.K-I.5.
 
 ## 9. Connector layer (LANE I's part, confirmed by Borce 2026-12-01)
 
-### 9.0 Which tables now
-Files 480 to 483 hold only the queue, staging and the CSV import for now (Pipedrive waits):
+### 9.0 Which tables and functions now (480 to 483, supabase#119)
+Files 480 to 483 hold only the queue, staging and the CSV import for now (Pipedrive waits). They depend only on what stage has (`organization`, 273's `contacts.linkedin_url_canonical`, its unique indexes and `sellton.normalize_linkedin_url`, 421's `companies.domain`), not on 456 to 471.
 
-| File | Holds |
-|---|---|
-| 481 `crm_connections`, `crm_sync_runs`, `crm_sync_cursors` | the generic parts of 7.2. `crm_connections.provider` check (`csv`, `pipedrive`, `hubspot`); for `csv` one row per workspace made on the first import, no secret. The sealed secret columns are added now but stay empty until Pipedrive (decision 3). Runs: `connection_id`, `mode`, `object`, `status`, counts per step (read, matched, created, updated, unchanged, skipped) as jsonb, `started_at`, `finished_at`. Cursors: unique `(connection_id, object)`. |
-| 482 `crm_sync_records`, `crm_external_ids`, `crm_sync_issues`, and `crm_stage_page` | staging and links of K-I.6. `crm_stage_page(p_org, p_run, p_object, p_rows jsonb, p_cursor, p_watermark)` writes the page and moves the cursor in one transaction, so a forced stop resumes on the next page (I-5 done-when; supabase-py has no transaction of its own). Resolver reads: `crm_match_companies(p_org, p_domains, p_linkedin, p_names)` and `crm_match_contacts(p_org, p_emails, p_linkedin)`, one call per page each, set queries (9.7). |
-| 483 `crm_imports` | one row per CSV import or export: `organization_id`, `kind` (`import`, `export`), `object` (`company`, `person`, `deal`), `file_path`, `mapping` jsonb (column to field), `value_map` jsonb (C43), `status`, counts, `result_path` (the skipped-rows file or the export file), `undo_until`, `undone_at`, `created_by`. Not `crm_import_jobs`: that table needs a list. |
+| File | Tables | Functions |
+|---|---|---|
+| 480 | `crm_jobs` (section 8) | `crm_enqueue_job`, `crm_claim_jobs`, `crm_finish_job` |
+| 481 | `crm_connections` (`provider` `csv`, `pipedrive`, `hubspot`; `status` `active`, `needs_reconnect`, `disconnected`; `paused`; `auth_type` `none`, `api_token`, `oauth`; `secret_ciphertext` and `refresh_token_ciphertext` (`v1:` AES-256-GCM, key `CRM_CREDENTIALS_KEY`, the 404 pattern, empty until Pipedrive, decision 3, never on a `csv` row); `secret_expires_at`, `remote_account_id`, `settings`, `created_by`, `last_error`, `disconnected_at`; unique (organization_id, provider) while not disconnected), `crm_sync_runs` (`mode` `first_import`, `poll`, `reconcile`; `objects` text array of 9.K-I.2 keys; `status` `running`, `done`, `failed`; `counts`), `crm_sync_cursors` (pk (connection_id, object); `cursor`, `since_watermark`, `object_done`, `run_id`) | `crm_ensure_csv_connection(p_organization_id) returns setof crm_connections` |
+| 482 | `crm_sync_records`, `crm_external_ids`, `crm_sync_issues` (columns in 9.K-I.6; `object` a check of the 12 keys on all three) | `crm_stage_page(p_organization_id, p_connection_id, p_run_id, p_object, p_rows, p_cursor, p_since_watermark, p_object_done) returns jsonb {staged}` (a page of at most 1000 rows and its cursor in one transaction; a run of another workspace is `P0002`); `crm_match_companies(p_organization_id, p_domains, p_linkedin, p_names)` (domain through 421's `companies.domain` and its index; LinkedIn and normalised name); `crm_match_contacts(p_organization_id, p_emails, p_linkedin, p_names_at_companies jsonb [{name_norm, company_id}])`; the resolver's writes, one call per page, core tables written only through them: `crm_insert_companies(p_organization_id, p_rows)` and `crm_insert_contacts(p_organization_id, p_rows)` returning `(key, id, created)` (a unique hit returns the existing row with created false), `crm_update_companies` and `crm_update_contacts` (`{updated}`; never a company rename; `do_not_contact` only ever set), `crm_link_company_contacts(p_organization_id, p_pairs)` (`{linked}`). Outputs of the match functions as in `store.py`'s docstring (Modal #694). |
+| 483 | `crm_imports` (7.3) | none |
 
-Waiting for Pipedrive: `crm_user_pairs`, `crm_field_maps`, `crm_sync_outbox`, `crm_webhook_events`, `crm_api_budget`, `crm_sync_audit`. The sealed secret columns of `crm_connections` (the 404 pattern, key `CRM_CREDENTIALS_KEY`) are added in 481 now and stay empty until Pipedrive (decision 3). `crm_connections.provider` check: `csv`, `pipedrive`, `hubspot`.
+Waiting for Pipedrive: `crm_user_pairs`, `crm_field_maps`, `crm_sync_outbox`, `crm_webhook_events`, `crm_api_budget`, `crm_sync_audit`.
 
 Sections 9.K-I.1 to 9.K-I.7 below are LANE I's text from `NOTES_LANE_I_CRM.md`, unchanged.
 
@@ -451,10 +449,17 @@ A job ends `done`, `failed` (with `error_code` and `error_text`, 300 characters)
 
 ### 9.K-I.6 What the engine writes per object (the DB lane's column list should hold these)
 
-- `crm_external_ids`: `connection_id`, `object` (K-I.2 key), `sellton_id`, `remote_id`, `field_hash` (= `raw_hash`), `last_pulled_at`, `last_pushed_at`, `remote_deleted_at`, `merged_into_remote_id`. Unique (connection, object, remote id); index (workspace, object, sellton id) (plan 9.1).
-- `crm_sync_records`: `connection_id`, `run_id`, `object`, `remote_id`, `email_norm`, `domain_norm`, `linkedin_norm`, `raw_hash`, `payload` (jsonb, the canonical record; cut to keys and hash once resolved, 9.8), `resolved_at`, `outcome` (`created`, `matched`, `updated`, `unchanged`, `skipped`), `skip_reason`.
+- `crm_external_ids`: `organization_id`, `connection_id`, `object` (K-I.2 key), `sellton_id`, `remote_id`, `field_hash` (= `raw_hash`), `last_pulled_at`, `last_pushed_at`, `remote_deleted_at`, `merged_into_remote_id`, `tombstoned_at` (D23: never recreated), `created_run_id` (decision 2: the run that created the Sellton record; undo reads it). Unique (connection, object, remote id); index (workspace, object, sellton id) (plan 9.1).
+- `crm_sync_records`: `id` (bigint identity, the resolve order), `organization_id`, `connection_id`, `run_id`, `object`, `remote_id`, `email_norm`, `domain_norm`, `linkedin_norm`, `raw_hash`, `payload` (jsonb, the canonical record; cut to keys and hash once resolved, 9.8), `resolved_at`, `outcome` (`created`, `matched`, `updated`, `unchanged`, `skipped`), `skip_reason`. Index (run_id, object, id) where `resolved_at IS NULL`.
+- `crm_sync_cursors`: `connection_id`, `object`, `cursor` (null once the object is pulled to its end), `since_watermark`, `object_done`, `run_id` (the run that pulled it to its end: a call that ran out of time right after the last page does not start the object again). Unique (connection_id, object).
+- `crm_sync_runs`: `id`, `organization_id`, `connection_id`, `mode`, `objects` (text array), `status` (`running`, `done`, `failed`), `counts` (jsonb: object to {read, created, matched, updated, unchanged, skipped, issues}), `started_at`, `finished_at`.
+- `crm_sync_issues`: `organization_id`, `connection_id`, `run_id`, `object`, `remote_id`, `kind` (`skipped`, `duplicate_in_source`, `name_collision`, `rename_not_applied`, `email_change_not_applied`, `company_not_found`), `reason` (300 characters), `sellton_id`, `created_at`.
+- `crm_jobs.result` (jsonb) carries a chained job's progress between calls (the sync run's `run_id`, `done_objects`, `counts`).
+- The SQL functions and their exact inputs and outputs are in `sellton_api/services/crm_connect/store.py`'s docstring (branch `feat/crm-i-engine-resolver`): `crm_enqueue_job`, `crm_claim_jobs`, `crm_finish_job`, `crm_stage_page`, `crm_match_companies`, `crm_match_contacts`, `crm_insert_companies`, `crm_insert_contacts`, `crm_update_companies`, `crm_update_contacts`, `crm_link_company_contacts`.
 - `crm_api_budget`: `connection_id`, `day` (the remote's day), `units_spent`, `remote_day_budget`, `remote_day_remaining`, `headers_seen` (jsonb), `stopped_at`. Stop rule D25: stop at half the day's budget spent by Sellton or at 25% remaining, whichever first. (The seed script of section 8 stops at 80%: it is a test tool on a sandbox, not a customer's account.)
 - `crm_connections.settings` (jsonb) holds `day_budget_override` (int or null) for a remote that sends no budget header, and the adapter's own keys (Pipedrive: `api_domain`, `marker_field_keys`).
+
+Note (DB): `tombstoned_at` above is not in 482 (9.2 item 2: it comes with the push); the engine reads it only if present.
 
 ### 9.K-I.7 Open between DB and I
 
@@ -470,9 +475,9 @@ A job ends `done`, `failed` (with `error_code` and `error_text`, 300 characters)
 3. `object` is a check constraint with the 12 keys of 9.K-I.2, on `crm_external_ids`, `crm_sync_records`, `crm_sync_cursors` and `crm_sync_runs`: agreed.
 
 ### 9.2 Differences between this contract and LANE I's text, named
-1. **The company domain** (decision 4). LANE I wrote "There is none today". There is one: `companies.domain` is a STORED generated column from `website` (host, no scheme, no `www.`, lower case, trailing dot cut, NULL when the host has no dot), with the index `idx_companies_domain_organization (domain, organization_id) WHERE domain IS NOT NULL` (`next-release/421_brain-signals-tables.sql:36-58`; the column is on stage, read 2026-12-01). DB default: the resolver matches on `companies.domain` through that index, and **no new index on `companies` is built**, so nothing needs CONCURRENTLY. DB adds `crm_norm_domain(text) returns text` (IMMUTABLE, the same expression as 421, in 459) so staging (`crm_sync_records.domain_norm`) and the match functions normalise an incoming domain or website exactly as `companies.domain` was made. The expression differs from Python's `normalize_domain` (`brain_signals_client.py:39-44`: that one keeps a port and a host with no dot), so the adapter's value is passed through `crm_norm_domain` again in 482. If the main session still wants the index of decision 4, it is a runbook outside the migration runner (the runner refuses CONCURRENTLY, `operations/hetzner-migrations/README.md:47-50`), run by Zoran on stage and production; DB writes it on that word.
+1. **The company domain** (decision 4). `companies.domain` already exists: a STORED generated column from `website` (host, no scheme, no `www.`, lower case, trailing dot cut, NULL when the host has no dot) with the index `idx_companies_domain_organization (domain, organization_id) WHERE domain IS NOT NULL` (`next-release/421_brain-signals-tables.sql:36-58`; on stage, read 2026-12-01). The resolver matches on it; **no new index on `companies`** and nothing needs CONCURRENTLY. LANE I made Python's `normalize_domain` the exact twin of 421's expression, so 482 compares `companies.domain` with domains Python already normalised and **`crm_norm_domain` is not built** (dropped from 459). LinkedIn uses `sellton.normalize_linkedin_url` (273). If the main session still wants an expression index on `companies`, it is a runbook outside the migration runner (the runner refuses CONCURRENTLY, `operations/hetzner-migrations/README.md:47-50`), run by Zoran on stage and production.
 2. `crm_external_ids` has no `sellton_deleted_at` (the tombstone of D23) in LANE I's list; it comes with the push (Pipedrive), not now.
-3. The job function names are LANE I's (`crm_enqueue_job`, `crm_claim_jobs`, `crm_finish_job`); the DB draft's `enqueue_crm_job`, `claim_crm_jobs`, `finish_crm_job` and the status `cancelled` are dropped.
+3. The job function names and signatures are LANE I's (section 8); the DB draft's `enqueue_crm_job`, `claim_crm_jobs`, `finish_crm_job` and the status `cancelled` are dropped.
 4. `crm_exports` and `crm_import_created` of the DB draft are dropped for `crm_imports` (483) and the undo through `crm_external_ids`.
 
 ## 10. Hooks between lanes (plan 10.1)
@@ -503,7 +508,7 @@ Customer words (COPY.md), the model prompts (template files), secrets (server en
 | 456 | DB-1 | close_reasons, close columns on deals, update_crm_deal close rule, ensure and list functions |
 | 457 | DB-2 | reply_no activity type, projection LOST branch, crm_deal_reply_no_details |
 | 458 | DB-3 | crm_company_history |
-| 459 | DB-4 | crm_norm_domain, offers, offer_files, pipelines, pipeline_stages, pipeline_offers, pipeline_materials, deal_lines, deal_people, deal_labels, deal_label_links, campaigns columns |
+| 459 | DB-4 | offers, offer_files, pipelines, pipeline_stages, pipeline_offers, pipeline_materials, deal_lines, deal_people, deal_labels, deal_label_links, campaigns columns |
 | 460 | DB-4 | deals columns, currency widened, new indexes |
 | 461 | DB-5 | backfill function and crm_backfill_progress |
 | 462, 463 | DB-6 | open deal per pipeline (old index dropped), routing, holds per pipeline, signals scope |
@@ -514,7 +519,7 @@ Customer words (COPY.md), the model prompts (template files), secrets (server en
 | 469, 470 | DB-11 | rollups, report functions, lessons tables |
 | 471 | DB-12 | preferences, quiet periods, account care |
 | 472 to 479 | spare | fixes |
-| 480 to 483 | I-4 | 480 crm_jobs; 481 crm_connections, crm_sync_runs, crm_sync_cursors; 482 crm_sync_records, crm_external_ids, crm_sync_issues and the stage and match functions; 483 crm_imports |
+| 480 to 483 | I-4 | 480 crm_jobs; 481 crm_connections, crm_sync_runs, crm_sync_cursors; 482 crm_sync_records, crm_external_ids, crm_sync_issues and the stage, match and write functions; 483 crm_imports (supabase#119). They depend only on what stage has, so they merge whenever DB has reviewed them; their manifest lines go after DB's own (456 to 458) at merge |
 | 484 | I-10 | CRM mailbox |
 | 485 | I-12 | as the plan has it (I-12) |
 | 486 | I-14 | deal files |
