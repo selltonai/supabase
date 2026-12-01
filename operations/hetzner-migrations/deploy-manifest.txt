@@ -122,3 +122,4 @@ migrations/next-release/457_crm-reply-no-closes-own-deal.sql
 migrations/next-release/458_crm-company-history.sql
 migrations/next-release/459_crm-core-tables.sql
 migrations/next-release/460_crm-deals-pipeline-columns.sql
+migrations/next-release/461_crm-core-backfill.sql
