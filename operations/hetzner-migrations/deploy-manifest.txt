@@ -134,5 +134,6 @@ migrations/next-release/463_crm-holds-per-pipeline.sql
 migrations/next-release/465_crm-customers.sql
 migrations/next-release/466_crm-next-nurture-claim.sql
 migrations/next-release/486_crm-deal-files.sql
+migrations/next-release/471_crm-pipeline-nurture-prefs.sql
 migrations/next-release/467_crm-deal-records.sql
 migrations/next-release/468_crm-deal-health.sql
