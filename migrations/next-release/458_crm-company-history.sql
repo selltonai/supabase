@@ -7,7 +7,7 @@
 --            closed_by, the free-text stage reason of 367 when there is one, the main person, the owner, and the
 --            owner's last 3 notes on that deal's people (pinned first, 300 characters each, written before the close
 --            plus one day; any member's when the deal has no owner). One read for the deal writer, the deal and
---            customer signal writers, the Strategist's company read (M-2) and the drawer's "Earlier deals" (W-2).
+--            customer signal writers (M-2) and the drawer's "Earlier deals" (W-2); no Strategist change (Borce 2026-12-01).
 -- Projects:  selltonai-database/supabase (owner); selltonai-modal (M-2) and selltonai (W-2) call it. Cold play
 --            writers never call it (C6, C10).
 -- Contract:  Additive: one read-only function. No table, column, trigger or data change.
