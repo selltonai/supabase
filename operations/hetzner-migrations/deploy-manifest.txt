@@ -128,3 +128,4 @@ migrations/next-release/483_crm-imports.sql
 migrations/next-release/459_crm-core-tables.sql
 migrations/next-release/460_crm-deals-pipeline-columns.sql
 migrations/next-release/461_crm-core-backfill.sql
+migrations/next-release/464_crm-pipeline-functions.sql
