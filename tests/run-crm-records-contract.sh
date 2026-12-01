@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
-# CRM deal records and health contract tests (467, 468: DB-10). A disposable database only; never connects to any
-# deployed environment.
+# CRM deal records, health, rollups, lessons and reports contract tests (467, 468: DB-10; 469, 470: DB-11).
+# A disposable database only; never connects to any deployed environment.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
@@ -28,9 +28,12 @@ CORE=(
   migrations/next-release/486_crm-deal-files.sql
   migrations/next-release/467_crm-deal-records.sql
   migrations/next-release/468_crm-deal-health.sql
+  migrations/next-release/469_crm-pipeline-rollups-lessons.sql
+  migrations/next-release/470_crm-report-functions.sql
 )
 SUITES=(
   tests/crm-deal-records-contract.sql
+  tests/crm-reports-lessons-contract.sql
 )
 container="sellton-crm-records-contract-$$"
 trap 'docker rm -f "$container" >/dev/null 2>&1 || true' EXIT
