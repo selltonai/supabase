@@ -203,8 +203,15 @@ Indexes (9.1): unique (organization_id, company_id, pipeline_id) where closed_at
 `companies`: is_customer boolean not null default false; customer_since date; customer_source text `won_deal`, `manual`, `crm_sync`, `import`, `onboarding`; customer_ended_at date. Index (organization_id) where is_customer.
 `company_offers`: id uuid pk; organization_id; company_id fk cascade; offer_id fk restrict; deal_id fk deals set null; since date; renewal_date date (recurring offers: since + renewal_months); ended_at date; source as above; created_at. Unique (company_id, offer_id) where ended_at is null. Index (organization_id, renewal_date) where ended_at is null.
 
+### 5.5b What DB-4 built beyond the lists above (459, 460; supabase#121)
+- Helpers: `crm_stage_meaning(stage)`, `crm_meaning_stage(meaning)`, `crm_meaning_probability(meaning)`; `ensure_crm_default_pipeline(org) returns uuid` (the workspace's "Sales" with today's six stages, made once); `crm_pipeline_stage_for_meaning(pipeline, meaning) returns uuid` (that meaning's first stage, else the nearest earlier meaning, else the first stage).
+- Trigger `trg_crm_deal_pipeline_sync` on `deals`: a deal without a pipeline gets the default; a stage written the old way picks the pipeline's stage for its meaning; a `pipeline_stage_id` written the new way sets `deals.stage`; a pipeline lacking the meaning holds the deal at its nearest earlier stage and `deals.stage` follows (house rule 9). Refusals: `23514` DETAIL `pipeline_other_workspace`, `stage_other_pipeline`.
+- Trigger `trg_crm_deal_main_person`: the main person always has a `deal_people` row. `trg_crm_deal_lines_amount`: lines sum the amount. `trg_crm_deal_child_scope` on `deal_lines`, `deal_people`, `deal_label_links`: DETAIL `deal_other_workspace`, `offer_other_workspace`, `contact_other_workspace`, `label_other_workspace`.
+- `update_crm_deal` accepts `expected_close_date`.
+- No `crm_norm_domain` (9.2 item 1).
+
 ### 5.6 Backfill progress (461, DB-5)
-`crm_backfill_progress`: organization_id pk-part, step text pk-part, started_at, done_at, counts jsonb. The backfill runs per workspace, in batches, can stop and resume, and a second run changes nothing.
+`crm_backfill_progress`: organization_id pk-part, step text pk-part, started_at, done_at, counts jsonb. The backfill runs per workspace, in batches, can stop and resume, and a second run changes nothing. Built in 461 (supabase#122): `crm_backfill_core(org, batch)`, `crm_backfill_core_all(batch)`; the migration runs it once and then makes **`deals.pipeline_id` and `deals.source_kind` NOT NULL**. `prepare_crm_deal_update` keeps `updated_at` while `app.crm_keep_updated_at = on` (the backfill only).
 
 ### 5.7 DB-4 to DB-8 functions
 - `create_crm_pipeline(p_organization_id, p_actor_user_id, p_name, p_kind, p_stages jsonb [{name, meaning, probability}], p_offer_ids uuid[], p_ai_context text) returns pipelines`.
@@ -270,6 +277,9 @@ Functions (each `(p_organization_id, p_pipeline_id, p_from date, p_to date, ...)
 
 ### 6.5 Limits per workspace (C68)
 `crm_usage_counters`: organization_id, day date, kind text (`followup_draft`, `record_summary`, `lessons_build`, `import_running`, `export_hour`), count integer; pk (organization_id, day, kind). Limits are code constants in Modal: 200, 500, 1 per pipeline per week, 3, 5 an hour. `bump_crm_usage(p_organization_id, p_kind, p_limit) returns boolean` (false = over the limit, nothing counted).
+
+### 5.8 Quiet company link (472, supabase#120)
+`sync_crm_deal_from_company_contact` (350's trigger on `company_contacts`) returns without projecting while the transaction set `app.crm_link_quiet = on`. `crm_link_company_contacts` (482) sets it: an import link never opens a deal (C44).
 
 ## 7. Files, mailbox and import tables (I lane SQL, 484 to 486; contract here)
 
@@ -518,7 +528,8 @@ Customer words (COPY.md), the model prompts (template files), secrets (server en
 | 467, 468 | DB-10 | deal_records, pipeline_stage_stats, health |
 | 469, 470 | DB-11 | rollups, report functions, lessons tables |
 | 471 | DB-12 | preferences, quiet periods, account care |
-| 472 to 479 | spare | fixes |
+| 472 | review of #119 | quiet company link (supabase#120) |
+| 473 to 479 | spare | fixes |
 | 480 to 483 | I-4 | 480 crm_jobs; 481 crm_connections, crm_sync_runs, crm_sync_cursors; 482 crm_sync_records, crm_external_ids, crm_sync_issues and the stage, match and write functions; 483 crm_imports (supabase#119). They depend only on what stage has, so they merge whenever DB has reviewed them; their manifest lines go after DB's own (456 to 458) at merge |
 | 484 | I-10 | CRM mailbox |
 | 485 | I-12 | as the plan has it (I-12) |
