@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # CRM pipelines contract tests (462 onward: one open deal per company per pipeline, routing, holds, then DB-8 and
-# DB-9). A disposable database only; never connects to any deployed environment.
+# DB-9, DB-12). A disposable database only; never connects to any deployed environment.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
@@ -24,11 +24,13 @@ CORE=(
   migrations/next-release/463_crm-holds-per-pipeline.sql
   migrations/next-release/465_crm-customers.sql
   migrations/next-release/466_crm-next-nurture-claim.sql
+  migrations/next-release/471_crm-pipeline-nurture-prefs.sql
 )
 SUITES=(
   tests/crm-open-deal-per-pipeline-contract.sql
   tests/crm-customers-contract.sql
   tests/crm-next-nurture-contract.sql
+  tests/crm-nurture-prefs-contract.sql
 )
 container="sellton-crm-pipelines-contract-$$"
 trap 'docker rm -f "$container" >/dev/null 2>&1 || true' EXIT
