@@ -24,10 +24,12 @@ CORE=(
   migrations/next-release/462_crm-open-deal-per-pipeline-routing.sql
   migrations/next-release/463_crm-holds-per-pipeline.sql
   migrations/next-release/465_crm-customers.sql
+  migrations/next-release/466_crm-next-nurture-claim.sql
 )
 SUITES=(
   tests/crm-open-deal-per-pipeline-contract.sql
   tests/crm-customers-contract.sql
+  tests/crm-next-nurture-contract.sql
 )
 container="sellton-crm-pipelines-contract-$$"
 trap 'docker rm -f "$container" >/dev/null 2>&1 || true' EXIT
