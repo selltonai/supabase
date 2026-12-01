@@ -143,6 +143,11 @@ BEGIN
   IF (SELECT stage FROM public.deals WHERE company_id = 'c4570000-0000-4000-8000-000000000004') <> 'LOST' THEN
     RAISE EXCEPTION 'case 4: a no in the deal''s own play did not close the deal at Lead';
   END IF;
+  -- CLOSED_LOST is the unsubscribe (Borce 2026-12-01): its own system code.
+  IF (SELECT close_reason_code FROM public.deals WHERE company_id = 'c4570000-0000-4000-8000-000000000004') <> 'reply_unsubscribe'
+     OR (SELECT close_reason_id FROM public.deals WHERE company_id = 'c4570000-0000-4000-8000-000000000004') IS NULL THEN
+    RAISE EXCEPTION 'case 4: an unsubscribe close lacks reply_unsubscribe';
+  END IF;
 END $$;
 
 -- Case 5, a deal person through a task of the deal, nobody else active: closes.

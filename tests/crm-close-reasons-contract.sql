@@ -19,11 +19,11 @@ INSERT INTO public.deals (id, organization_id, company_id, owner_user_id, name, 
   ('d4560000-0000-4000-8000-000000000001', 'org_crm_close_a', 'c4560000-0000-4000-8000-000000000001', 'user_close_a', 'Acme deal', 'PRESENTATION'),
   ('d4560000-0000-4000-8000-000000000002', 'org_crm_close_b', 'c4560000-0000-4000-8000-000000000002', 'user_close_b', 'Other deal', 'LEAD');
 
--- 1. Seeding: a workspace made after the migration gets 21 rows once; a second call adds none.
+-- 1. Seeding: a workspace made after the migration gets 22 rows once; a second call adds none.
 DO $$
 BEGIN
-  IF public.ensure_crm_close_reasons('org_crm_close_a') <> 21 THEN
-    RAISE EXCEPTION '1: first seed did not add 21 rows';
+  IF public.ensure_crm_close_reasons('org_crm_close_a') <> 22 THEN
+    RAISE EXCEPTION '1: first seed did not add 22 rows';
   END IF;
   IF public.ensure_crm_close_reasons('org_crm_close_a') <> 0 THEN
     RAISE EXCEPTION '1: second seed added rows';
@@ -57,13 +57,16 @@ END $$;
 DO $$
 DECLARE
   v_state TEXT;
+  v_detail TEXT;
 BEGIN
   BEGIN
     PERFORM public.update_crm_deal('d4560000-0000-4000-8000-000000000001', 'org_crm_close_a', 'user_close_a', '{"stage":"LOST"}');
     RAISE EXCEPTION '3: LOST without a reason was accepted';
   EXCEPTION WHEN check_violation THEN
-    GET STACKED DIAGNOSTICS v_state = MESSAGE_TEXT;
-    IF v_state <> 'A close reason is required' THEN RAISE EXCEPTION '3: wrong message %', v_state; END IF;
+    GET STACKED DIAGNOSTICS v_state = MESSAGE_TEXT, v_detail = PG_EXCEPTION_DETAIL;
+    IF v_state <> 'A close reason is required' OR v_detail <> 'close_reason_required' THEN
+      RAISE EXCEPTION '3: wrong message or detail % / %', v_state, v_detail;
+    END IF;
   END;
 
   BEGIN
@@ -76,7 +79,9 @@ BEGIN
     PERFORM public.update_crm_deal('d4560000-0000-4000-8000-000000000001', 'org_crm_close_a', 'user_close_a',
       '{"stage":"LOST","close_reason_code":"made_up"}');
     RAISE EXCEPTION '3: an unknown code was accepted';
-  EXCEPTION WHEN invalid_parameter_value THEN NULL;
+  EXCEPTION WHEN invalid_parameter_value THEN
+    GET STACKED DIAGNOSTICS v_detail = PG_EXCEPTION_DETAIL;
+    IF v_detail <> 'close_reason_unknown' THEN RAISE EXCEPTION '3: unknown code detail %', v_detail; END IF;
   END;
 
   BEGIN
@@ -106,7 +111,9 @@ BEGIN
     PERFORM public.update_crm_deal('d4560000-0000-4000-8000-000000000001', 'org_crm_close_a', 'user_close_a',
       '{"name":"Renamed","close_reason_code":"price"}');
     RAISE EXCEPTION '3: a reason without a close was accepted';
-  EXCEPTION WHEN invalid_parameter_value THEN NULL;
+  EXCEPTION WHEN invalid_parameter_value THEN
+    GET STACKED DIAGNOSTICS v_detail = PG_EXCEPTION_DETAIL;
+    IF v_detail <> 'close_reason_without_close' THEN RAISE EXCEPTION '3: without-close detail %', v_detail; END IF;
   END;
 
   IF (SELECT stage FROM public.deals WHERE id = 'd4560000-0000-4000-8000-000000000001') <> 'PRESENTATION' THEN
