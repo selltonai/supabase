@@ -6,9 +6,13 @@
 --              1. Table crm_jobs: the one CRM job queue for the I and M kinds.
 --              2. crm_enqueue_job: one waiting or running job per dedupe key; a second enqueue returns the first.
 --              3. crm_claim_jobs: due jobs with FOR UPDATE SKIP LOCKED; never two running jobs of one kind in one
---                 workspace; a running job past its lock is taken back. Spans workspaces (the dispatcher): the one
---                 named exception to house rule 5, it takes no p_organization_id.
---              4. crm_finish_job: where a job ends (waiting again, done or failed); attempts count only failures.
+--                 workspace; a running job past its lock is taken back and the take-back counts as an attempt (a
+--                 worker that crashed or overran); at max_attempts it is failed with error_code lock_expired instead.
+--                 Spans workspaces (the dispatcher): the one named exception to house rule 5, it takes no
+--                 p_organization_id.
+--              4. crm_finish_job: where a job ends (waiting again, done or failed); only a running job, and only with
+--                 the locked_until its claim gave (the lock token), so a late worker whose job was taken back or
+--                 already ended changes nothing (P0002). Attempts count failures and lock take-backs only.
 -- Projects:  selltonai-database/supabase (owner); selltonai-modal sellton_api/services/crm_connect/jobs.py and
 --            store.py (SupabaseCrmStore) call the three functions.
 -- Contract:  Additive. One new table, three new functions. No change to an existing table.
@@ -47,7 +51,7 @@ COMMENT ON TABLE public.crm_jobs IS
 COMMENT ON COLUMN public.crm_jobs.result IS
   'A chained job''s progress between calls (a sync run keeps run_id, done_objects, counts) and the final result.';
 COMMENT ON COLUMN public.crm_jobs.attempts IS
-  'Failures only: budget and burst waits do not count.';
+  'Failures and lock take-backs (a worker that crashed or overran its lock); budget and burst waits do not count.';
 
 -- the dispatcher's due read
 CREATE INDEX IF NOT EXISTS idx_crm_jobs_waiting_run_after
@@ -126,9 +130,25 @@ BEGIN
   -- One claim at a time: two dispatchers could otherwise each start a different job of the same workspace and kind.
   PERFORM pg_advisory_xact_lock(hashtext('public.crm_claim_jobs'));
 
+  -- A running job past its lock whose take-back would reach max_attempts is failed, not taken back: a worker that
+  -- crashes or overruns every time must not loop forever.
+  UPDATE public.crm_jobs j
+     SET status = 'failed',
+         attempts = j.attempts + 1,
+         error_code = 'lock_expired',
+         error_text = 'the worker did not finish inside its lock',
+         locked_until = NULL,
+         finished_at = p_now,
+         updated_at = now()
+   WHERE j.status = 'running'
+     AND j.locked_until IS NOT NULL
+     AND j.locked_until < p_now
+     AND j.attempts + 1 >= j.max_attempts
+     AND (p_kinds IS NULL OR j.kind = ANY (p_kinds));
+
   RETURN QUERY
   WITH due AS (
-    SELECT j.id, j.organization_id, j.kind, j.run_after
+    SELECT j.id, j.organization_id, j.kind, j.run_after, j.status
       FROM public.crm_jobs j
      WHERE ((j.status = 'waiting' AND j.run_after <= p_now)
          OR (j.status = 'running' AND j.locked_until IS NOT NULL AND j.locked_until < p_now))
@@ -145,14 +165,19 @@ BEGIN
      LIMIT p_limit * 5
      FOR UPDATE SKIP LOCKED
   ), one_per_kind AS (
+    -- a stale running job of the workspace and kind is taken back before a waiting one starts, so the two never
+    -- run side by side
     SELECT DISTINCT ON (d.organization_id, d.kind) d.id, d.run_after
       FROM due d
-     ORDER BY d.organization_id, d.kind, d.run_after
+     ORDER BY d.organization_id, d.kind, (d.status = 'running') DESC, d.run_after
   ), picked AS (
     SELECT o.id FROM one_per_kind o ORDER BY o.run_after LIMIT p_limit
   )
   UPDATE public.crm_jobs j
      SET status = 'running',
+         -- a take-back (the row was still running) counts as an attempt; a waiting job's claim does not
+         attempts = j.attempts + CASE WHEN j.status = 'running' THEN 1 ELSE 0 END,
+         error_code = CASE WHEN j.status = 'running' THEN 'lock_expired' ELSE j.error_code END,
          locked_until = p_now + make_interval(secs => p_lock_seconds),
          started_at = COALESCE(j.started_at, p_now),
          finished_at = NULL,
@@ -170,6 +195,7 @@ CREATE OR REPLACE FUNCTION public.crm_finish_job(
   p_organization_id text,
   p_job_id          uuid,
   p_status          text,
+  p_locked_until    timestamptz,
   p_result          jsonb DEFAULT NULL,
   p_error_code      text DEFAULT NULL,
   p_error_text      text DEFAULT NULL,
@@ -186,6 +212,9 @@ BEGIN
   IF p_status IS NULL OR p_status NOT IN ('waiting', 'done', 'failed') THEN
     RAISE EXCEPTION 'crm_finish_job: status must be waiting, done or failed' USING ERRCODE = '22023';
   END IF;
+  IF p_locked_until IS NULL THEN
+    RAISE EXCEPTION 'crm_finish_job: the claim''s locked_until is required' USING ERRCODE = '22023';
+  END IF;
 
   UPDATE public.crm_jobs j
      SET status = p_status,
@@ -199,10 +228,13 @@ BEGIN
          updated_at = now()
    WHERE j.id = p_job_id
      AND j.organization_id = p_organization_id
+     -- only the worker that holds the claim: a job taken back by another claim, or already ended, is not touched
+     AND j.status = 'running'
+     AND j.locked_until = p_locked_until
   RETURNING j.* INTO v_job;
 
   IF v_job.id IS NULL THEN
-    RAISE EXCEPTION 'crm_finish_job: no such job in this workspace' USING ERRCODE = 'P0002';
+    RAISE EXCEPTION 'crm_finish_job: no running job with this lock in this workspace' USING ERRCODE = 'P0002';
   END IF;
 
   RETURN NEXT v_job;
@@ -213,6 +245,6 @@ REVOKE ALL ON FUNCTION public.crm_enqueue_job(text, text, jsonb, text, timestamp
 GRANT EXECUTE ON FUNCTION public.crm_enqueue_job(text, text, jsonb, text, timestamptz) TO service_role;
 REVOKE ALL ON FUNCTION public.crm_claim_jobs(timestamptz, integer, integer, text[]) FROM PUBLIC, anon, authenticated;
 GRANT EXECUTE ON FUNCTION public.crm_claim_jobs(timestamptz, integer, integer, text[]) TO service_role;
-REVOKE ALL ON FUNCTION public.crm_finish_job(text, uuid, text, jsonb, text, text, timestamptz, boolean)
+REVOKE ALL ON FUNCTION public.crm_finish_job(text, uuid, text, timestamptz, jsonb, text, text, timestamptz, boolean)
   FROM PUBLIC, anon, authenticated;
-GRANT EXECUTE ON FUNCTION public.crm_finish_job(text, uuid, text, jsonb, text, text, timestamptz, boolean) TO service_role;
+GRANT EXECUTE ON FUNCTION public.crm_finish_job(text, uuid, text, timestamptz, jsonb, text, text, timestamptz, boolean) TO service_role;

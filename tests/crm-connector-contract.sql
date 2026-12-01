@@ -104,6 +104,23 @@ BEGIN
     RAISE EXCEPTION 'do_not_contact was cleared or the headline missed';
   END IF;
 
+  -- never a rename (DB review finding 4): name ignored, first and last name only fill an empty field
+  PERFORM crm_update_contacts(a, jsonb_build_array(jsonb_build_object('id', ct1, 'name', 'Ada Renamed',
+                                                   'firstname', 'Ada', 'lastname', 'Renamed')));
+  PERFORM crm_update_contacts(a, jsonb_build_array(jsonb_build_object('id', ct1, 'firstname', 'Eve', 'lastname', '')));
+  SELECT name INTO nm FROM contacts WHERE id = ct1;
+  IF nm <> 'Ada CRM' THEN RAISE EXCEPTION 'a contact was renamed to %', nm; END IF;
+  IF (SELECT firstname || ' ' || lastname FROM contacts WHERE id = ct1) IS DISTINCT FROM 'Ada Renamed' THEN
+    RAISE EXCEPTION 'first or last name was overwritten or not filled';
+  END IF;
+
+  -- the link leaves the projection switch as it found it (DB review finding 1, I's side)
+  PERFORM set_config('app.crm_projection', 'on', true);
+  v := crm_link_company_contacts(a, jsonb_build_array(jsonb_build_object('company_id', co1, 'contact_id', ct1)));
+  IF current_setting('app.crm_projection', true) IS DISTINCT FROM 'on' THEN
+    RAISE EXCEPTION 'the link left the projection switch at %', current_setting('app.crm_projection', true);
+  END IF;
+
   -- links and imports
   INSERT INTO crm_external_ids (organization_id, connection_id, object, sellton_id, remote_id, field_hash, created_run_id)
   VALUES (a, c1.id, 'company', co1, 'r1', 'h1', v_run);

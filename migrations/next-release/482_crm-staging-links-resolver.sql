@@ -18,8 +18,11 @@
 --              6. crm_insert_companies, crm_insert_contacts, crm_update_companies, crm_update_contacts,
 --                 crm_link_company_contacts: the resolver's writes, one call per page each. An insert that meets a
 --                 unique key (company name per workspace, contact email or LinkedIn URL) returns the existing row
---                 with created false. do_not_contact is only ever set to true, never cleared (D34). A company is
---                 never renamed here. New rows carry the same defaults the list import writes
+--                 with created false. do_not_contact is only ever set to true, never cleared (D34). Neither a
+--                 company nor a contact is renamed here: a contact's name is never changed and its first and last
+--                 name are only filled where empty (DB review of #119, finding 4). crm_link_company_contacts switches
+--                 the deal projection of 350 off for its own insert (app.crm_projection, read by DB's 472): an
+--                 import never opens a deal (C44; DB review finding 1). New rows carry the same defaults the list import writes
 --                 (selltonai-modal crm_service.py:2580-2621 for companies, :3140-3160 for contacts).
 -- Projects:  selltonai-database/supabase (owner); selltonai-modal sellton_api/services/crm_connect/store.py
 --            (SupabaseCrmStore), resolver.py and runner.py.
@@ -421,7 +424,7 @@ END;
 $$;
 
 -- ------------------------------------------------------------
--- crm_update_contacts: only the fields given; do_not_contact only ever set
+-- crm_update_contacts: only the fields given; never a rename; do_not_contact only ever set
 -- ------------------------------------------------------------
 CREATE OR REPLACE FUNCTION public.crm_update_contacts(
   p_organization_id text,
@@ -439,10 +442,11 @@ BEGIN
   END IF;
 
   UPDATE public.contacts ct
-     SET name = CASE WHEN r.v ? 'name' AND NULLIF(btrim(r.v->>'name'), '') IS NOT NULL
-                     THEN btrim(r.v->>'name') ELSE ct.name END,
-         firstname = CASE WHEN r.v ? 'firstname' THEN NULLIF(r.v->>'firstname', '') ELSE ct.firstname END,
-         lastname = CASE WHEN r.v ? 'lastname' THEN NULLIF(r.v->>'lastname', '') ELSE ct.lastname END,
+     -- name is never written (a 'name' key is ignored); first and last name only fill an empty field
+     SET firstname = CASE WHEN NULLIF(btrim(ct.firstname), '') IS NULL
+                          THEN COALESCE(NULLIF(btrim(r.v->>'firstname'), ''), ct.firstname) ELSE ct.firstname END,
+         lastname = CASE WHEN NULLIF(btrim(ct.lastname), '') IS NULL
+                         THEN COALESCE(NULLIF(btrim(r.v->>'lastname'), ''), ct.lastname) ELSE ct.lastname END,
          email = CASE WHEN r.v ? 'email' AND NULLIF(btrim(r.v->>'email'), '') IS NOT NULL
                       THEN lower(btrim(r.v->>'email')) ELSE ct.email END,
          linkedin_url = CASE WHEN r.v ? 'linkedin_url' THEN NULLIF(r.v->>'linkedin_url', '') ELSE ct.linkedin_url END,
@@ -459,7 +463,7 @@ END;
 $$;
 
 -- ------------------------------------------------------------
--- crm_link_company_contacts: existing pairs kept; both ends must be in the workspace
+-- crm_link_company_contacts: existing pairs kept; both ends must be in the workspace; no deal opened
 -- ------------------------------------------------------------
 CREATE OR REPLACE FUNCTION public.crm_link_company_contacts(
   p_organization_id text,
@@ -471,10 +475,17 @@ SET search_path = public, pg_temp
 AS $$
 DECLARE
   v_count integer;
+  v_projection text;
 BEGIN
   IF p_pairs IS NULL OR jsonb_typeof(p_pairs) <> 'array' OR jsonb_array_length(p_pairs) > 2000 THEN
     RAISE EXCEPTION 'crm_link_company_contacts: pairs must be an array of at most 2000' USING ERRCODE = '22023';
   END IF;
+
+  -- An import is quiet (C44): 350's trigger on company_contacts must not open a deal for a person who already has a
+  -- pipeline stage. DB's 472 makes sync_crm_deal_from_company_contact return at once while this is 'off'. Set for
+  -- this insert only, then put back, so later statements of the caller's transaction project as before.
+  v_projection := current_setting('app.crm_projection', true);
+  PERFORM set_config('app.crm_projection', 'off', true);
 
   INSERT INTO public.company_contacts (company_id, contact_id, organization_id)
   SELECT DISTINCT co.id, ct.id, p_organization_id
@@ -483,6 +494,7 @@ BEGIN
     JOIN public.contacts ct ON ct.id = (e->>'contact_id')::uuid AND ct.organization_id = p_organization_id
   ON CONFLICT (company_id, contact_id) DO NOTHING;
   GET DIAGNOSTICS v_count = ROW_COUNT;
+  PERFORM set_config('app.crm_projection', COALESCE(v_projection, ''), true);
   RETURN jsonb_build_object('linked', v_count);
 END;
 $$;
