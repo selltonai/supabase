@@ -80,7 +80,7 @@ System codes, written by automation only, never in the owner's list:
 - `reply_not_interested` (Lost, a no by a deal person at Lead or Meeting requested, C1 and C2)
 - `aged_out` (Lost, 365 days quiet, D6 of 11-24)
 - `pipeline_archived` (Lost, C37)
-- `crm_lost_reason` (Lost or Won, pulled from a CRM; the remote text in `close_reason_text`)
+- `crm_reason` (Lost or Won, pulled from a CRM; the remote text in `close_reason_text`)
 - `imported` (Lost or Won, a CSV row with a reason that maps to no code; the file's text in `close_reason_text`)
 
 A workspace may add its own codes (`custom_<8 hex>` made by the app, label typed by the admin).
@@ -122,7 +122,7 @@ No new `task_type` enum value in this build (default, section 13 item 1). New ta
 | created_at, updated_at | timestamptz not null default now() | |
 
 Index: unique (organization_id, outcome, code); (organization_id, outcome, is_active, sort_order).
-Seed: the 14 owner codes and the 5 system codes (as Lost; `crm_lost_reason` and `imported` also as Won) for every workspace in the migration, and again by `ensure_crm_close_reasons` for a workspace made later.
+Seed: 21 rows per workspace (8 Lost and 6 Won owner codes; the system codes `reply_not_interested`, `aged_out`, `pipeline_archived` as Lost, `crm_reason` and `imported` as both) in the migration, and again by `ensure_crm_close_reasons` for a workspace made later. Built in 456 (#116).
 
 ### 3.2 New columns on `deals` (456, DB-1)
 | Column | Type | Rule |
@@ -134,7 +134,7 @@ Seed: the 14 owner codes and the 5 system codes (as Lost; `crm_lost_reason` and 
 | close_contact_id | uuid fk contacts on delete set null | the person whose reply closed it (closed_by `reply`) |
 | closed_by | text | section 2.4 |
 
-Trigger `trg_crm_deal_close_fields` (BEFORE UPDATE): a deal that moves from WON or LOST back to an open stage gets all six cleared; a deal that moves to WON or LOST with `closed_by` NULL gets `owner` when `app.crm_actor = user`, else `system`.
+Trigger `trg_crm_deal_close_fields` (BEFORE INSERT OR UPDATE): a deal that moves from WON or LOST back to an open stage gets all six cleared; a deal that moves to WON or LOST with `closed_by` NULL gets `owner` when `app.crm_actor = user`, else `system`.
 
 The stage_change activity of a close carries `metadata.close_reason_code`, `close_reason_text`, `close_competitor`, `closed_by` next to `from` and `to`.
 
@@ -147,19 +147,19 @@ The stage_change activity of a close carries `metadata.close_reason_code`, `clos
 ### 3.4 A no only closes its own deal (457, DB-2, C1, C2, C8)
 `project_contact_to_crm_deal(uuid)` keeps its signature and return value; only its LOST branch changes. When a person's stage maps to LOST and the company has an open deal:
 
-1. **Deal person** = the deal's `primary_contact_id` or `stage_contact_id`, a person on one of the deal's activities (`deal_activities.contact_id`), a person on one of the deal's tasks (`tasks.deal_id`), and from DB-4 on a `deal_people` row. **The deal's play** = the person has a task with `campaign_id = deal.source_campaign_id` or a `campaign_contacts` row of that play.
-2. **Neither** (a no from outside the deal): the deal stays open and unchanged. One activity `reply_no`, title "{name} said no", `metadata` `{outside_deal: true, campaign_id, contact_id}`. No task.
-3. **Deal person or the deal's play, deal at Meeting booked or later** (level 3 or more): the deal stays open. One activity `reply_no` with `metadata` `{needs_decision: true, contact_id}`. M-1 makes the decide task (2.7). If the person was the main person and another person of the company is active, the main person is swapped as today.
+1. **Deal person** (`crm_deal_has_contact(deal, contact)`) = the deal's `primary_contact_id` or `stage_contact_id`, a person on one of our touches on the deal (`deal_activities` of type email_out, linkedin_out, note, call_connected, linkedin_connected, task_completed; the person's own inbound reply never counts), a person on one of the deal's tasks (`tasks.deal_id`), and from DB-4 on a `deal_people` row. **The deal's play** = the person has a task with `campaign_id = deal.source_campaign_id` or a `campaign_contacts` row of that play.
+2. **Neither** (a no from outside the deal): the deal stays open and unchanged. One activity `reply_no`, title "{name} said no", `metadata` `{outside_deal: true, contact_id, deal_stage, contact_stage}` (`campaign_id` and `reply_excerpt` added by `crm_deal_reply_no_details`). No task.
+3. **Deal person or the deal's play, deal at Meeting booked or later** (level 3 or more): the deal stays open. One activity `reply_no`, title "{name} said no: decide", `metadata` `{needs_decision: true, contact_id, deal_stage, contact_stage, deal_person}`. M-1 makes the decide task (2.7). If the person was the main person and another person of the company is active, the main person is swapped as today.
 4. **Deal person or the deal's play, deal at Lead or Meeting requested**: today's rule. If another person of the company sits in LEAD to AGREEMENT, the deal stays open (main person swapped as today) and gets one `reply_no` activity `{other_person_active: true}`. Else the deal is set LOST with `closed_by = reply`, `close_reason_code = reply_not_interested`, `close_contact_id` = the person; `close_reason_text` is filled by M-1 (below).
 5. CLOSED_WON on a person still maps to nothing (C8).
 
-Activity type `reply_no` is added to the check. The person's own stage, Do Not Contact and every other trigger are unchanged.
+Activity type `reply_no` is added to the check, with an index `idx_tasks_deal_contact (deal_id, contact_id) where deal_id is not null`. The person's own stage, Do Not Contact and every other trigger are unchanged. Built in 457 (#117).
 
 - `crm_deal_reply_no_details(p_organization_id text, p_contact_id uuid, p_reply_text text, p_campaign_id uuid default null) returns jsonb`: called by M-1 after it set the person's stage. It finds this person's `reply_no` activity or reply close of the last 15 minutes in the workspace, writes the reply's first 500 characters into `close_reason_text` (a close) and into the activity's `metadata.reply_excerpt`, sets `metadata.campaign_id` when given, and returns `{deal_id, outcome: closed|decide|outside|kept_open|none, needs_decision}` so M-1 knows whether to make the decide task. Idempotent.
 
 ### 3.5 Company history (458, DB-3, C6, C7, C39)
 - `crm_company_history(p_organization_id text, p_company_id uuid, p_exclude_deal_id uuid default null, p_limit integer default 3, p_years integer default 3) returns jsonb`: an array, newest close first, of up to `p_limit` (1 to 10) closed deals of the company closed within `p_years` (1 to 10), never `p_exclude_deal_id`. Each item:
-  `{deal_id, name, offer (deal name until DB-4, then the offer names of its lines joined by ", "), outcome: "won"|"lost", closed_at, closed_month: "2026-11", close_reason_code, close_reason_label, close_reason_text (300), competitor, closed_by, main_contact_id, main_contact_name, owner_user_id, notes: [{created_at, content (300), contact_id}]}`
+  `{deal_id, name, offer (deal name until DB-4, then the offer names of its lines joined by ", "), outcome: "won"|"lost", closed_at, closed_month: "2026-11", close_reason_code, close_reason_label, close_reason_text (300), competitor, closed_by, stage_reason (the 367 free text on the close, 300), main_contact_id, main_contact_name, owner_user_id, notes: [{created_at, content (300), contact_id, is_pinned, user_id}]}`. Built in 458 (#118).
   Notes: the deal owner's last 3 `contact_notes` on the deal's people (section 3.4 item 1), written before the close plus one day, pinned first, then newest. With no owner, any member's.
 - Readers: the deal writer, the deal and customer signal writers, the Strategist's company read (M-2), the drawer's "Earlier deals" (W-2). Cold play writers never call it (C6, C10).
 
@@ -167,7 +167,6 @@ Activity type `reply_no` is added to the check. The person's own stage, Do Not C
 | Type | Migration | Written by |
 |---|---|---|
 | reply_no | 457 | projection (3.4) |
-| close_reason_change | 456 | not used yet; reserved for a reason edited after a close |
 | pipeline_move | 459 or 460 | DB-7 (a deal moved to another pipeline, C37) |
 | lines_change, people_change, labels_change, expected_close_change | 459 or 460 | DB-4 functions |
 | crm_email_in, crm_email_out | 484 | I-10, I-11 (CRM mailbox) |
