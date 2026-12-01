@@ -112,10 +112,10 @@ BEGIN
     GET STACKED DIAGNOSTICS v_detail = PG_EXCEPTION_DETAIL;
     IF v_detail <> 'pipeline_other_workspace' THEN RAISE EXCEPTION '4: detail %', v_detail; END IF;
   END;
-  -- Both one-open-deal indexes exist until 462 (DB-6) drops the per-company one.
+  -- Since 462 (DB-6) only the per-pipeline one-open-deal index exists.
   IF NOT EXISTS (SELECT 1 FROM pg_indexes WHERE indexname = 'idx_deals_one_open_per_company_pipeline')
-     OR NOT EXISTS (SELECT 1 FROM pg_indexes WHERE indexname = 'idx_deals_one_open_per_company') THEN
-    RAISE EXCEPTION '4: the two one-open-deal indexes are not both there';
+     OR EXISTS (SELECT 1 FROM pg_indexes WHERE indexname = 'idx_deals_one_open_per_company') THEN
+    RAISE EXCEPTION '4: the one-open-deal index is not the per-pipeline one only';
   END IF;
 END $$;
 
@@ -198,7 +198,7 @@ BEGIN
   IF has_table_privilege('authenticated', 'public.pipelines', 'SELECT')
      OR has_table_privilege('anon', 'public.deal_lines', 'SELECT')
      OR has_function_privilege('authenticated', 'public.ensure_crm_default_pipeline(text)', 'EXECUTE')
-     OR has_function_privilege('anon', 'public.create_crm_deal(text,uuid,uuid,uuid,text,text,text,numeric,text,text)', 'EXECUTE') THEN
+     OR has_function_privilege('anon', 'public.create_crm_deal(text,uuid,uuid,uuid,text,text,text,numeric,text,text,uuid)', 'EXECUTE') THEN
     RAISE EXCEPTION '9: a client role reaches a CRM core table or function';
   END IF;
   IF EXISTS (SELECT 1 FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace

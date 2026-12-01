@@ -1,7 +1,6 @@
 #!/usr/bin/env bash
 # CRM pipelines contract tests (462 onward: one open deal per company per pipeline, routing, holds, then DB-8 and
-# DB-9). A disposable database only; never connects to any deployed environment. The suites of
-# run-crm-core-contract.sh run without 462 (two of them pin the old per-company index), so 462 onward has its own run.
+# DB-9). A disposable database only; never connects to any deployed environment.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 

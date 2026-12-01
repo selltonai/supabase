@@ -300,9 +300,7 @@ END $$;
 
 -- 7. Archiving (C37): open deals refused with their count, then moved by meaning with a timeline row each, or closed
 --    as Lost "pipeline_archived"; a move into a pipeline where the company already has an open deal is refused;
---    restore. DB-6 (462) drops today's one-open-deal-per-company index; it is dropped here inside this rolled-back
---    transaction so the move check can be reached.
-DROP INDEX public.idx_deals_one_open_per_company;
+--    restore. The move check is reached because 462 (DB-6) dropped the one-open-deal-per-company index.
 DO $$
 DECLARE
   v_sales UUID := (SELECT id FROM ids WHERE k = 'sales');
