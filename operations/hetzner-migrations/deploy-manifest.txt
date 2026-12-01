@@ -139,3 +139,4 @@ migrations/next-release/467_crm-deal-records.sql
 migrations/next-release/468_crm-deal-health.sql
 migrations/next-release/469_crm-pipeline-rollups-lessons.sql
 migrations/next-release/470_crm-report-functions.sql
+migrations/next-release/485_crm-csv-import-deals-and-undo.sql
