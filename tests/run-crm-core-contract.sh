@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# CRM core contract tests (456 to 461). A disposable database only; never connects to any deployed environment.
+# CRM core contract tests (456 to 461, 464). A disposable database only; never connects to any deployed environment.
 # Each suite runs in a fresh database: the bootstrap, the deal migrations it builds on, the CRM core migrations, then
 # its test file (which wraps its own fixtures in BEGIN ... ROLLBACK).
 set -euo pipefail
@@ -20,6 +20,7 @@ CORE=(
   migrations/next-release/459_crm-core-tables.sql
   migrations/next-release/460_crm-deals-pipeline-columns.sql
   migrations/next-release/461_crm-core-backfill.sql
+  migrations/next-release/464_crm-pipeline-functions.sql
 )
 SUITES=(
   tests/crm-close-reasons-contract.sql
@@ -27,6 +28,7 @@ SUITES=(
   tests/crm-company-history-contract.sql
   tests/crm-core-model-contract.sql
   tests/crm-core-backfill-contract.sql
+  tests/crm-pipeline-functions-contract.sql
 )
 
 container="sellton-crm-core-contract-$$"
