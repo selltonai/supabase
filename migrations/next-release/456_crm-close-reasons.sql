@@ -4,13 +4,15 @@
 -- Purpose:   CRM build DB-1 (PLAN_SELLTON_CRM_CORE_2026_11_30 C3, C4, C5; contract docs/CONTRACT_CRM.md 2.3, 2.4, 3.1
 --            to 3.3). A reason at every close.
 --              1. Table close_reasons: per workspace, outcome won or lost, a code, a label, order, on or off. Seeded for
---                 every workspace (14 owner codes, 5 system codes); ensure_crm_close_reasons seeds a later workspace.
+--                 every workspace (14 owner codes, 6 system codes: 22 rows); ensure_crm_close_reasons seeds a later workspace.
 --              2. deals gains close_reason_code, close_reason_id, close_reason_text, close_competitor,
 --                 close_contact_id, closed_by. Trigger trg_crm_deal_close_fields clears them on a reopen and sets
 --                 closed_by (owner for a member's close, else system) when a close leaves it empty.
 --              3. update_crm_deal (both signatures, same grants and return) accepts close_reason_code,
 --                 close_reason_text, close_competitor; a close to WON or LOST by it must carry an active owner code of
---                 that outcome (C3), else 23514 "A close reason is required" or 22023 "Unknown close reason". The
+--                 that outcome (C3), else 23514 "A close reason is required" or 22023 "Unknown close reason"; each refusal of
+--                 the close rule carries a DETAIL code (close_reason_required, close_reason_unknown,
+--                 close_reason_without_close) for the app. The
 --                 stage_change row of the close carries the reason in its metadata.
 --              4. list_crm_close_reasons for the close dialog and Settings.
 -- Projects:  selltonai-database/supabase (owner); selltonai (W-1 close dialog, W-5 Settings) calls update_crm_deal and
@@ -126,6 +128,7 @@ BEGIN
     ('won', 'referral', 'Referral', FALSE, FALSE, 50),
     ('won', 'other', 'Other', FALSE, FALSE, 60),
     ('lost', 'reply_not_interested', 'Said no in a reply', FALSE, TRUE, 900),
+    ('lost', 'reply_unsubscribe', 'Asked not to be contacted', FALSE, TRUE, 905),
     ('lost', 'aged_out', 'No activity for a year', FALSE, TRUE, 910),
     ('lost', 'pipeline_archived', 'Pipeline archived', FALSE, TRUE, 920),
     ('lost', 'crm_reason', 'Reason from the CRM', FALSE, TRUE, 930),
@@ -311,7 +314,7 @@ BEGIN
 
   IF NOT v_closing AND p_changes ?| ARRAY['close_reason_code', 'close_reason_text', 'close_competitor'] THEN
     RAISE EXCEPTION 'A close reason requires a close to Won or Lost'
-      USING ERRCODE = '22023';
+      USING ERRCODE = '22023', DETAIL = 'close_reason_without_close';
   END IF;
 
   IF v_closing THEN
@@ -321,7 +324,7 @@ BEGIN
 
     IF v_reason_code IS NULL THEN
       RAISE EXCEPTION 'A close reason is required'
-        USING ERRCODE = '23514';
+        USING ERRCODE = '23514', DETAIL = 'close_reason_required';
     END IF;
 
     PERFORM public.ensure_crm_close_reasons(p_organization_id);
@@ -337,7 +340,7 @@ BEGIN
 
     IF NOT FOUND THEN
       RAISE EXCEPTION 'Unknown close reason'
-        USING ERRCODE = '22023';
+        USING ERRCODE = '22023', DETAIL = 'close_reason_unknown';
     END IF;
 
     IF v_reason_text IS NOT NULL AND LENGTH(v_reason_text) > 2000 THEN
