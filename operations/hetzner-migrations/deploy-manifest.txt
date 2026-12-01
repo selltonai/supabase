@@ -134,3 +134,4 @@ migrations/next-release/463_crm-holds-per-pipeline.sql
 migrations/next-release/465_crm-customers.sql
 migrations/next-release/466_crm-next-nurture-claim.sql
 migrations/next-release/486_crm-deal-files.sql
+migrations/next-release/485_crm-csv-import-deals-and-undo.sql
