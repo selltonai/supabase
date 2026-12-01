@@ -91,3 +91,10 @@ CREATE TABLE public.tasks (
   created_at timestamptz DEFAULT now(),
   updated_at timestamptz DEFAULT now()
 );
+-- 459, 460 (DB-4): referenced tables.
+CREATE TABLE public.organization_files (
+  id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+  organization_id text NOT NULL,
+  file_name text NOT NULL DEFAULT 'file'
+);
+CREATE TABLE public.company_signals (brain_signal_id bigint PRIMARY KEY, company_domain text NOT NULL DEFAULT 'x.example.com');

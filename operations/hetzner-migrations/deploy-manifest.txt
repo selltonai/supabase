@@ -125,3 +125,5 @@ migrations/next-release/480_crm-jobs-queue.sql
 migrations/next-release/481_crm-connections-runs-cursors.sql
 migrations/next-release/482_crm-staging-links-resolver.sql
 migrations/next-release/483_crm-imports.sql
+migrations/next-release/459_crm-core-tables.sql
+migrations/next-release/460_crm-deals-pipeline-columns.sql
