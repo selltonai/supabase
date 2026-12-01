@@ -1,7 +1,7 @@
 # CRM contract (K-1): tables, codes, functions, jobs and hooks
 
 Status: DRAFT for the four lanes (DB, M, W, I). Done when merged (docs only) and M, W and I have each written "agreed" in the PR.
-Owner: LANE DB. Section 9 (connector, canonical objects, adapter interface) is drafted by DB and owned by LANE I: I corrects it in the PR.
+Owner: LANE DB. Sections 7.3, 8 and 9 carry LANE I's connector part (`NOTES_LANE_I_CRM.md` K-I.1 to K-I.7, I-4 and its six decisions, confirmed by Borce 2026-12-01) as written there; the differences are named in 9.2.
 Plans of record: `PLAN_SELLTON_CRM_CORE_2026_11_30.md` (C1 to C40) and `PLAN_SELLTON_CRM_AND_CONNECTORS_A_TO_Z_2026_11_30.md` (C41 to C81), both confirmed by Borce. Where this file and a plan differ, this file says so in section 13 and the main session decides.
 
 Every later migration of the CRM build follows this file. A change to a table, a code list or a function shape after the merge is a PR to this file first.
@@ -177,6 +177,7 @@ Activity type `reply_no` is added to the check, with an index `idx_tasks_deal_co
 ## 5. Phase 2 tables (DB-4 to DB-8, weeks 2 and 3)
 
 ### 5.1 `offers` (459)
+`crm_norm_domain(p_value text) returns text`, IMMUTABLE, in 459: the expression of `companies.domain` (421) for any domain or website text (section 9.2 item 1).
 id uuid pk; organization_id; name text 1 to 200, unique (organization_id, lower(name)); description text up to 2000; price numeric(14,2) >= 0 null; currency text `^[A-Z]{3}$` null (required with price); billing text `one_off` or `recurring` default `one_off`; renewal_months integer 1 to 60, set only for recurring; is_active boolean default true; sort_order integer default 0; source text `sellton`, `import`, `crm_sync` default `sellton`; created_at, updated_at.
 `offer_files`: offer_id fk cascade, organization_id, organization_file_id uuid fk organization_files cascade, kind text `document` or `material`, created_at; pk (offer_id, organization_file_id).
 
@@ -188,7 +189,7 @@ id uuid pk; organization_id; name text 1 to 200, unique (organization_id, lower(
 `campaigns.deal_pipeline_id` uuid fk pipelines restrict null, `campaigns.deal_offer_id` uuid fk offers set null (C30; null on a play made before phase 2 = the default pipeline).
 
 ### 5.3 New columns on `deals` (460)
-pipeline_id uuid fk pipelines restrict; pipeline_stage_id uuid fk pipeline_stages restrict (null when WON or LOST is allowed: the last open stage is kept for reports); expected_close_date date; source_kind (2.5) not null after backfill; source_signal_id bigint fk company_signals(brain_signal_id) set null; import_run_id uuid (C45 undo, the `crm_sync_runs` id); next_nurture_at timestamptz (C67); last_inbound_at, last_outbound_at timestamptz; people_engaged integer default 0; last_reply_sentiment text; overdue_tasks integer default 0 (health, 9.5).
+pipeline_id uuid fk pipelines restrict; pipeline_stage_id uuid fk pipeline_stages restrict (null when WON or LOST is allowed: the last open stage is kept for reports); expected_close_date date; source_kind (2.5) not null after backfill; source_signal_id bigint fk company_signals(brain_signal_id) set null; next_nurture_at timestamptz (C67); last_inbound_at, last_outbound_at timestamptz; people_engaged integer default 0; last_reply_sentiment text; overdue_tasks integer default 0 (health, 9.5).
 Currency: `deals_currency_check` and `organization_settings_default_deal_currency_check` widen to `^[A-Z]{3}$`; `update_crm_deal` and `create_crm_deal` accept any three capitals.
 Indexes (9.1): unique (organization_id, company_id, pipeline_id) where closed_at is null, made beside the old index; the old `idx_deals_one_open_per_company` is dropped in 462 after every reader is moved (DB-6); (organization_id, pipeline_id, pipeline_stage_id, stage_updated_at desc); (organization_id, owner_user_id, pipeline_id) where closed_at is null; (organization_id, pipeline_id, closed_at); (organization_id, expected_close_date) where closed_at is null; (next_nurture_at) where closed_at is null and nurture_enabled.
 
@@ -282,69 +283,197 @@ Functions (each `(p_organization_id, p_pipeline_id, p_from date, p_to date, ...)
 `crm_mailbox_events`: id bigint identity; organization_id null (filled at match); unipile_account_id; unipile_email_id; event `mail_received` or `mail_sent`; payload jsonb (cut to the keys once matched); received_at; processed_at; outcome `matched`, `dropped`, `error`. Unique (unipile_email_id, event) (C77). Partial index (received_at) where processed_at is null. Purged after 14 days.
 - `crm_mailbox_daily_count(p_organization_id, p_mailbox_id, p_day date) returns integer` (C56, at most 50).
 
-### 7.3 Import and export (485, I-12, I-13, C42 to C46)
-An import is a `crm_sync_runs` row with provider `csv` (9.2). Rows it made are listed in `crm_import_created`: run_id fk crm_sync_runs cascade; organization_id; object `company`, `person`, `deal`; sellton_id uuid; created_at; pk (run_id, object, sellton_id). Undo (7 days) deletes a listed row only when its `updated_at` is not later than `created_at` plus 1 minute and nothing references it that the import did not make.
-`crm_exports`: id uuid pk; organization_id; user_id; object `companies`, `people`, `deals`; filters jsonb; status `waiting`, `running`, `ready`, `failed`, `expired`; row_count; storage_path text; expires_at; created_at, finished_at.
-The list import (`crm_import_jobs`, `crm_raw_records`) is untouched (C42).
+### 7.3 Import and export (483, I-12, I-13, C42 to C46)
+As LANE I wrote it (NOTES_LANE_I_CRM.md, I-4, file 483; confirmed by Borce 2026-12-01):
+`crm_imports`: one row per CSV import or export: `organization_id`, `kind` (`import`, `export`), `object` (`company`, `person`, `deal`), `file_path`, `mapping` jsonb (column to field), `value_map` jsonb (C43), `status`, counts, `result_path` (the skipped-rows file or the export file), `undo_until`, `undone_at`, `created_by`. Not `crm_import_jobs`: that table needs a list, and the list import stays as it is (C42).
+- A CSV import runs through a `csv` row of `crm_connections` (one per workspace, made on the first import, decision 1) and the staging and links of section 9.
+- **Undo** (decision 2): the `crm_external_ids` rows of the import's run mark what the import created. There is **no** import column on `companies`, `contacts` or `deals`.
 
-## 8. The job queue (480 to 483, I-4, C67)
-`crm_jobs`: id uuid pk; organization_id; kind (below); payload jsonb object; status `waiting`, `running`, `done`, `failed`, `cancelled`; run_after timestamptz default now(); attempts integer default 0; max_attempts integer default 5; locked_until timestamptz; locked_by text; dedupe_key text; last_error text up to 2000; created_at; finished_at. Unique (organization_id, kind, dedupe_key) where status in ('waiting','running') and dedupe_key is not null. Partial index (run_after) where status = 'waiting'. Purged: done after 7 days, failed after 30.
-- `enqueue_crm_job(p_organization_id, p_kind, p_payload, p_run_after, p_dedupe_key) returns uuid` (an existing waiting job with the key is returned, not doubled).
-- `claim_crm_jobs(p_worker text, p_kinds text[], p_limit integer, p_lock_seconds integer) returns setof crm_jobs`: `FOR UPDATE SKIP LOCKED`; never a second running job of the same (workspace, kind).
-- `finish_crm_job(p_job_id, p_worker, p_status, p_error text, p_retry_after timestamptz) returns void`: a retry puts it back to waiting with backoff until max_attempts, then failed.
+## 8. The job queue (480, I-4, C67)
+As LANE I wrote it (I-4, file 480, and K-I.5); one queue for the M and I kinds (decision 6):
 
-| Kind | Payload | Producer | Worker |
-|---|---|---|---|
-| followup_pass | {due_before} | dispatcher (crm_due_nurture_workspaces) | M |
-| deal_record_summary | {deal_id} | trigger on close (write_crm_deal_record) | M |
-| lessons_build | {pipeline_id} | weekly, spread by pipeline id | M |
-| account_care | {pipeline_id} | daily | M |
-| stats_refresh | {pipeline_id, day} | nightly, pipelines with a change | DB function, run by M's cron |
-| csv_import | {run_id, storage_path, mapping} | app import route | I |
-| csv_export | {export_id} | app export route | I |
-| deal_file_read | {deal_file_id} | app files route | I |
-| sync_run | {connection_id, object, mode: initial|poll|reconcile} | I dispatcher | I |
-| sync_push | {connection_id} | outbox | I |
-| webhook_process | {source: crm|mailbox, event_ids} | webhook routes | I |
-| mailbox_send | {outbox_id} | outbox at send_after | I |
-| purge | {table} | nightly | DB function |
-
-## 9. Connector layer (drafted by DB; owned by LANE I, who corrects it in the PR)
-
-### 9.1 Canonical objects (the adapter returns these; the engine writes Sellton rows)
-| Object | Fields |
+| File | Holds |
 |---|---|
-| user | remote_id, email, name, active, is_admin |
-| company | remote_id, name, domain, website, linkedin_url, owner_remote_id, is_customer, label_names[], updated_at, deleted |
-| person | remote_id, company_remote_id, first_name, last_name, emails[], phones[], linkedin_url, title, owner_remote_id, do_not_contact, updated_at, deleted |
-| pipeline | remote_id, name, position, active |
-| stage | remote_id, pipeline_remote_id, name, position, probability |
-| offer | remote_id, name, price, currency, billing, active |
-| deal | remote_id, title, company_remote_id, person_remote_ids[], pipeline_remote_id, stage_remote_id, status open|won|lost, amount, currency, owner_remote_id, expected_close_date, close_reason_text, label_names[], created_at, closed_at, updated_at, deleted |
-| deal_line | remote_id, deal_remote_id, offer_remote_id, quantity, unit_price, discount_percent |
-| note | remote_id, parent (deal|person|company) and its remote_id, content, author_remote_id, created_at |
-| activity | remote_id, type, subject, due_at, done, parent and its remote_id, owner_remote_id |
-| label | remote_id, name, color |
-| close_reason | remote_id, outcome, text |
+| 480 `crm_jobs` | the queue of 9.3 and K-I.5: `id`, `organization_id`, `kind` (check: the 8 kinds of K-I.5 plus the 4 of M: `followup_pass`, `deal_record_summary`, `lessons`, `account_care`), `payload` jsonb, `status` (`waiting`, `running`, `done`, `failed`), `run_after`, `attempts`, `max_attempts` (3), `locked_until`, `dedupe_key`, `error_code`, `error_text`, `result` jsonb, times. Partial index `(run_after) WHERE status='waiting'`; unique `(dedupe_key) WHERE status IN ('waiting','running')`. Functions: `crm_enqueue_job` (insert or return the waiting one by dedupe key), `crm_claim_jobs(p_now, p_lock_seconds, p_limit, p_kinds)` with SKIP LOCKED, never two running jobs of one kind in one workspace (a `NOT EXISTS` on running rows, one row per workspace and kind per claim), a running row whose `locked_until` passed is taken back; `crm_finish_job(p_id, p_status, p_result, p_error_code, p_error_text, p_run_after)`. |
 
-### 9.2 Engine tables (480 to 483)
-`crm_connections` (id, organization_id, provider `pipedrive`, `hubspot`, `csv`; auth_type `token` or `oauth`; secret_sealed bytea (the 404 pattern, key `CRM_CREDENTIALS_KEY`, never selected by the app); remote_account_id; api_domain; status `active`, `paused`, `error`, `disconnected`; settings jsonb; connected_by_user_id; created_at, updated_at; unique (organization_id, provider) where status <> 'disconnected'),
-`crm_user_pairs` (connection_id, remote_user_id, user_id null, state `proposed`, `confirmed`, `unpaired`, `deactivated`; pk (connection_id, remote_user_id)),
-`crm_external_ids` (connection_id, organization_id, object, sellton_id uuid, remote_id text, field_hash text, last_pulled_at, last_pushed_at, remote_deleted_at, sellton_deleted_at; unique (connection_id, object, remote_id), index (organization_id, object, sellton_id)),
-`crm_field_maps` (connection_id, object, sellton_field, remote_field, direction `pull`, `push`, `both`, wins `remote` or `sellton`; pk (connection_id, object, sellton_field)),
-`crm_sync_cursors` (connection_id, object, cursor text, changed_since timestamptz; pk (connection_id, object)),
-`crm_sync_runs` (id, organization_id, connection_id, mode `initial`, `poll`, `reconcile`, `csv_import`; status; counts jsonb; started_at, finished_at, error),
-`crm_sync_records` (id bigint, run_id, connection_id, object, remote_id, email_lower, domain, linkedin_url, payload jsonb, hash, resolved_at, outcome; index (connection_id, object, remote_id), (connection_id, email_lower), (connection_id, domain)),
-`crm_sync_outbox` (id, organization_id, connection_id, object, sellton_id, operation `create`, `update`, `delete`, fields jsonb, status, attempts, run_after, last_error; partial index on waiting by run_after),
-`crm_webhook_events` (id bigint, connection_id, remote_event_id unique per connection, payload, received_at, processed_at; partial index unprocessed),
-`crm_api_budget` (connection_id, day, units_spent, remote_remaining; pk (connection_id, day)),
-`crm_sync_issues` (id, organization_id, connection_id, run_id, kind, object, remote_id, sellton_id, detail jsonb, resolved_at),
-`crm_sync_audit` (id bigint, organization_id, connection_id, run_id, object, sellton_id, field, before jsonb, after jsonb, direction, at; index (organization_id, object, sellton_id, at desc); purged after 90 days, C64).
+- Statuses `waiting`, `running`, `done`, `failed`; `max_attempts` 3; `attempts` counts only real failures, not budget waits.
+- **Time per worker call: 240 s, then requeue** (decision 5).
+- `dedupe_key` is unique among waiting and running jobs (the keys carry the ids, as in K-I.5).
+- The M kinds and their payloads (contract, for lane M): `followup_pass` `{workspace_id, due_before}` dedupe `followup_pass:<workspace_id>`; `deal_record_summary` `{workspace_id, deal_id}` dedupe `deal_record_summary:<deal_id>`; `lessons` `{workspace_id, pipeline_id}` dedupe `lessons:<pipeline_id>`; `account_care` `{workspace_id, pipeline_id}` dedupe `account_care:<pipeline_id>`.
+- Not a job: the nightly refresh of `pipeline_daily_stats` and `pipeline_stage_stats` (DB-11) is a direct call of `refresh_crm_pipeline_stats` from M's cron. `purge` is I's kind (K-I.5).
+- The I kinds and payloads are those of 9.K-I.5.
 
-### 9.3 Adapter interface (plan 7.3)
-One folder per provider under `services/crm_connect/adapters/`, one class:
-`capabilities() -> dict`, `check_auth() -> dict`, `list_users() -> list[user]`, `read_metadata() -> {pipelines, stages, fields, labels, offers, close_reasons}`, `pull_page(object, cursor, since) -> (records, next_cursor)`, `get(object, ids) -> records`, `push(object, operation, record) -> remote_id`, `register_webhooks()`, `delete_webhooks()`, `parse_webhook(request) -> events` (own signature check), `list_ids(object) -> iterator[remote_id]`, `cost(call) -> units`, `read_rate_headers(response) -> {remaining, reset_at}`.
-CSV: `pull_page` over the stored file only.
+## 9. Connector layer (LANE I's part, confirmed by Borce 2026-12-01)
+
+### 9.0 Which tables now
+Files 480 to 483 hold only the queue, staging and the CSV import for now (Pipedrive waits):
+
+| File | Holds |
+|---|---|
+| 481 `crm_connections`, `crm_sync_runs`, `crm_sync_cursors` | the generic parts of 7.2. `crm_connections.provider` check (`csv`, `pipedrive`, `hubspot`); for `csv` one row per workspace made on the first import, no secret. The sealed secret columns are added now but stay empty until Pipedrive (decision 3). Runs: `connection_id`, `mode`, `object`, `status`, counts per step (read, matched, created, updated, unchanged, skipped) as jsonb, `started_at`, `finished_at`. Cursors: unique `(connection_id, object)`. |
+| 482 `crm_sync_records`, `crm_external_ids`, `crm_sync_issues`, and `crm_stage_page` | staging and links of K-I.6. `crm_stage_page(p_org, p_run, p_object, p_rows jsonb, p_cursor, p_watermark)` writes the page and moves the cursor in one transaction, so a forced stop resumes on the next page (I-5 done-when; supabase-py has no transaction of its own). Resolver reads: `crm_match_companies(p_org, p_domains, p_linkedin, p_names)` and `crm_match_contacts(p_org, p_emails, p_linkedin)`, one call per page each, set queries (9.7). |
+| 483 `crm_imports` | one row per CSV import or export: `organization_id`, `kind` (`import`, `export`), `object` (`company`, `person`, `deal`), `file_path`, `mapping` jsonb (column to field), `value_map` jsonb (C43), `status`, counts, `result_path` (the skipped-rows file or the export file), `undo_until`, `undone_at`, `created_by`. Not `crm_import_jobs`: that table needs a list. |
+
+Waiting for Pipedrive: `crm_user_pairs`, `crm_field_maps`, `crm_sync_outbox`, `crm_webhook_events`, `crm_api_budget`, `crm_sync_audit`. The sealed secret columns of `crm_connections` (the 404 pattern, key `CRM_CREDENTIALS_KEY`) are added in 481 now and stay empty until Pipedrive (decision 3). `crm_connections.provider` check: `csv`, `pipedrive`, `hubspot`.
+
+Sections 9.K-I.1 to 9.K-I.7 below are LANE I's text from `NOTES_LANE_I_CRM.md`, unchanged.
+
+### 9.K-I.1 Principles
+
+1. The engine knows no vendor. An adapter knows no Sellton table. They meet only in the canonical records below.
+2. Every canonical record carries `remote_id` (string, as the remote gives it) and `remote_updated_at` (UTC, ISO 8601). Sellton ids never travel into an adapter; the engine maps through `crm_external_ids`.
+3. Every field that holds a reference to another object holds the other object's `remote_id`, never a Sellton id (`company_remote_id`, `owner_remote_id`, ...).
+4. Emails are stored lower case and stripped; domains with no scheme, no `www.`, no path (the house `normalize_domain` of `brain_signals_client.py:41`); LinkedIn URLs lower case with no query and no trailing slash. The adapter normalises; the engine trusts it and hashes.
+5. A field the remote does not have is `None`, never a guess. A remote field with no canonical place goes in `extra` (dict of remote key to value), which the field map may map later (C43: unknown values are mapped, never created silently).
+6. `raw_hash`: sha256 of the canonical record's mapped fields in a fixed key order, without `remote_updated_at`, `extra` and `raw_hash` itself. The echo guard and "a second run changes nothing" compare it.
+7. Money is `amount` as a decimal string plus `currency` (ISO 4217, three letters, any code, DB-4). Never a float.
+8. Times are UTC ISO 8601 strings; a date without a time is `YYYY-MM-DD`.
+
+### 9.K-I.2 Canonical objects
+
+All are dataclasses in `crm_connect/canonical.py` with `remote_id`, `remote_updated_at`, `extra: dict`, `raw_hash`, `deleted: bool` (the remote says deleted or merged away) and `merged_into_remote_id: str | None`, plus:
+
+| Object (`object` key) | Fields |
+|---|---|
+| `user` | `email`, `name`, `active` (bool), `is_admin` (bool or None) |
+| `company` | `name`, `domain` (or None: half the sandbox has none), `website`, `linkedin_url`, `phone`, `address` (one line), `country`, `owner_remote_id`, `label_remote_ids` (list), `private` (bool: visible to the owner only) |
+| `person` | `first_name`, `last_name`, `name`, `emails` (list of `{value, primary}`), `phones` (list of `{value, primary}`), `job_title`, `linkedin_url`, `company_remote_id`, `owner_remote_id`, `label_remote_ids`, `do_not_contact` (bool or None: the remote's own flag, adapter-defined field, D34), `private` |
+| `pipeline` | `name`, `order` (int), `active` (bool) |
+| `stage` | `pipeline_remote_id`, `name`, `order` (int), `probability` (int or None) |
+| `offer` (a Pipedrive product) | `name`, `code`, `prices` (list of `{amount, currency}`), `active` |
+| `deal` | `title`, `status` (`open`, `won`, `lost`), `pipeline_remote_id`, `stage_remote_id`, `amount`, `currency`, `probability`, `expected_close_date`, `won_at`, `lost_at`, `close_reason_text` (the remote's free text, mapped to a close reason code by the field map), `company_remote_id` (or None, D14), `person_remote_ids` (main first), `owner_remote_id`, `label_remote_ids`, `archived` (bool), `private`, `created_at` |
+| `deal_line` | `deal_remote_id`, `offer_remote_id`, `name`, `quantity` (decimal string), `unit_amount`, `currency`, `discount` (decimal string or None) |
+| `note` | `body_html`, `body_text` (the adapter strips the HTML), `deal_remote_id`, `company_remote_id`, `person_remote_id`, `author_remote_id`, `created_at`, `pinned` (bool) |
+| `activity` | `kind` (the remote type key; the field map turns it into a Sellton task type), `subject`, `body_text`, `due_date`, `due_time`, `duration_minutes`, `done` (bool), `done_at`, `deal_remote_id`, `company_remote_id`, `person_remote_ids`, `owner_remote_id` |
+| `label` | `name`, `color`, `applies_to` (`deal`, `company`, `person`) |
+| `close_reason` | `text`, `applies_to` (`lost` or `won`) |
+
+`deal_line`, `label` and `close_reason` may have no remote id of their own (Pipedrive lost reasons are free text unless the company switched the list on): then the adapter builds `remote_id` as `"<kind>:" + sha1(text)[:16]`, stable across runs.
+
+### 9.K-I.3 Pages, cursors, metadata
+
+```python
+@dataclass
+class Page:
+    object: str                       # a key of K-I.2
+    records: list                     # canonical records
+    next_cursor: str | None           # opaque to the engine; None at the end
+    since_watermark: str | None       # the highest remote_updated_at seen, for the next changed-since pull
+    units_spent: int                  # the adapter's own count from its cost table
+    rate: "RateState"
+
+@dataclass
+class RateState:
+    day_budget: int | None            # units per day, when the remote says or the connection settings know
+    day_remaining: int | None         # when the remote says
+    burst_remaining: int | None
+    burst_reset_seconds: float | None
+    headers_seen: dict                # header name to value, rate headers only, for the facts and crm_api_budget
+
+@dataclass
+class Metadata:
+    pipelines: list; stages: list; labels: list; close_reasons: list; offers: list
+    fields: dict                      # object -> list of {remote_key, name, type, options: [{id, label}]}
+    activity_kinds: list              # [{key, name, active}]
+```
+
+The engine stores `next_cursor` and `since_watermark` in `crm_sync_cursors` after the page's rows are written to `crm_sync_records`, in one transaction, so a forced stop resumes on the next page (I-5 done-when).
+
+### 9.K-I.4 The adapter interface
+
+One folder per CRM under `crm_connect/adapters/<provider>/`, one class registered under its provider key (`pipedrive`, `hubspot`, `csv`):
+
+```python
+class Adapter(Protocol):
+    provider: str
+    def capabilities(self) -> Capabilities: ...
+    def check_auth(self) -> AuthCheck: ...                  # remote account id, the token's user, is_admin, api_domain
+    def list_users(self) -> list[User]: ...
+    def read_metadata(self) -> Metadata: ...
+    def pull_page(self, object: str, cursor: str | None, since: str | None) -> Page: ...
+    def get(self, object: str, remote_ids: list[str]) -> list: ...          # at most capabilities.max_get_ids
+    def push(self, object: str, operation: str, record, remote_id: str | None) -> PushResult: ...
+    def register_webhooks(self, url: str, basic_user: str, basic_password: str) -> list[str]: ...
+    def delete_webhooks(self, webhook_ids: list[str]) -> None: ...
+    def parse_webhook(self, headers: dict, body: bytes) -> list[WebhookEvent]: ...   # checks its own signature or basic auth; raises WebhookRejected
+    def list_ids(self, object: str, cursor: str | None) -> IdPage: ...      # reconciliation (D24)
+    def cost(self, method: str, path: str) -> int: ...
+    def read_rate_headers(self, headers: dict) -> RateState: ...
+```
+
+```python
+@dataclass
+class Capabilities:
+    objects_pull: set[str]; objects_push: set[str]
+    webhooks: bool; deleted_list: set[str]          # objects whose deletions can be listed (Pipedrive: deal only)
+    bulk_push: bool; max_page: int; max_get_ids: int
+    auth_types: set[str]                            # "api_token", "oauth"
+
+@dataclass
+class AuthCheck:
+    ok: bool; remote_account_id: str | None; user_remote_id: str | None
+    is_admin: bool | None; api_domain: str | None; reason: str | None   # reason codes: invalid_token, not_admin, forbidden, unreachable
+
+@dataclass
+class PushResult:
+    remote_id: str; remote_updated_at: str | None; raw_hash: str; units_spent: int
+
+@dataclass
+class WebhookEvent:
+    event_id: str                    # dedupe key in crm_webhook_events
+    object: str; action: str         # "create", "change", "delete"
+    remote_id: str; record: object | None
+    merged_into_remote_id: str | None; merged_from_remote_id: str | None
+    change_source: str | None        # "api" from our own push: the echo guard reads it with the outbox mark
+    occurred_at: str
+```
+
+`operation` in `push` is `create`, `update`, `delete_mark` (Sellton never deletes across the line, D23; an adapter may answer `NotSupported`). Errors the engine knows: `AuthFailed`, `BudgetExhausted(resume_at)`, `RateLimited(retry_after)`, `RemoteRejected(status, reason)`, `NotSupported`, `TransportFailed`. The adapter retries only burst 429s and transport faults inside one call (at most 3); everything else goes back to the engine, which owns the job retry (outbox: 3 times with back-off, then an issue).
+
+The CSV adapter (`provider = "csv"`): `pull_page` over an uploaded file's rows (cursor = row offset), `capabilities().objects_push` empty, `cost` 0, `read_rate_headers` returns an empty `RateState`, the webhook methods raise `NotSupported`.
+
+### 9.K-I.5 Connector job kinds (in `crm_jobs`, section 9.3)
+
+Every payload carries `workspace_id`; `dedupe_key` is unique among waiting and running jobs. One workspace never runs two jobs of the same kind at once.
+
+| Kind | Payload | Dedupe key | Who queues it |
+|---|---|---|---|
+| `sync_run` | `connection_id`, `mode` (`first_import`, `poll`, `reconcile`), `objects` (list, in order), `run_id` (a `crm_sync_runs` row) | `sync_run:<connection_id>` | the connect screen (first import), the hourly poll, the weekly reconcile, a resume after `BudgetExhausted` with `run_after = resume_at` |
+| `sync_push` | `connection_id`, `outbox_ids` (at most 100) | `sync_push:<connection_id>` | the outbox writer when a waiting row exists and no push job waits |
+| `webhook_process` | `connection_id`, `event_ids` (at most 500) | `webhook_process:<connection_id>` | the webhook route after storing the events |
+| `csv_import` | `import_id`, `file_id`, `object` (`company`, `person`, `deal`), `mapping_id`, `dry_run` (bool) | `csv_import:<import_id>` | the import screen |
+| `csv_export` | `export_id`, `object`, `filters` (dict), `requested_by` (user id) | `csv_export:<export_id>` | the export button |
+| `deal_file_read` | `deal_id`, `file_id` | `deal_file_read:<file_id>` | the upload route |
+| `mailbox_send` | `task_id`, `mailbox_id` | `mailbox_send:<task_id>` | the send branch out of hours (C76) |
+| `purge` | `older_than` per table (section 9.8) | `purge:<workspace_id>` | the nightly dispatcher |
+
+A job ends `done`, `failed` (with `error_code` and `error_text`, 300 characters), or `waiting` again with a later `run_after` (budget, burst). `attempts` counts only real failures, not budget waits.
+
+### 9.K-I.6 What the engine writes per object (the DB lane's column list should hold these)
+
+- `crm_external_ids`: `connection_id`, `object` (K-I.2 key), `sellton_id`, `remote_id`, `field_hash` (= `raw_hash`), `last_pulled_at`, `last_pushed_at`, `remote_deleted_at`, `merged_into_remote_id`. Unique (connection, object, remote id); index (workspace, object, sellton id) (plan 9.1).
+- `crm_sync_records`: `connection_id`, `run_id`, `object`, `remote_id`, `email_norm`, `domain_norm`, `linkedin_norm`, `raw_hash`, `payload` (jsonb, the canonical record; cut to keys and hash once resolved, 9.8), `resolved_at`, `outcome` (`created`, `matched`, `updated`, `unchanged`, `skipped`), `skip_reason`.
+- `crm_api_budget`: `connection_id`, `day` (the remote's day), `units_spent`, `remote_day_budget`, `remote_day_remaining`, `headers_seen` (jsonb), `stopped_at`. Stop rule D25: stop at half the day's budget spent by Sellton or at 25% remaining, whichever first. (The seed script of section 8 stops at 80%: it is a test tool on a sandbox, not a customer's account.)
+- `crm_connections.settings` (jsonb) holds `day_budget_override` (int or null) for a remote that sends no budget header, and the adapter's own keys (Pipedrive: `api_domain`, `marker_field_keys`).
+
+### 9.K-I.7 Open between DB and I
+
+1. Whether `deal_line`, `label` and `close_reason` get rows in `crm_external_ids` (my default: yes, with the synthetic ids of K-I.2).
+2. Whether `crm_sync_records.payload` is cut at resolve time or by the purge job (my default: by the purge job, so an issue can still show the record for 14 days).
+3. The `object` key list is a check constraint or free text (my default: a check constraint with the 12 keys).
+
+---
+
+### 9.1 DB's answers to 9.K-I.7
+1. `deal_line`, `label` and `close_reason` get rows in `crm_external_ids` with the synthetic ids of 9.K-I.2: agreed.
+2. `crm_sync_records.payload` is cut by the purge job (14 days), not at resolve: agreed.
+3. `object` is a check constraint with the 12 keys of 9.K-I.2, on `crm_external_ids`, `crm_sync_records`, `crm_sync_cursors` and `crm_sync_runs`: agreed.
+
+### 9.2 Differences between this contract and LANE I's text, named
+1. **The company domain** (decision 4). LANE I wrote "There is none today". There is one: `companies.domain` is a STORED generated column from `website` (host, no scheme, no `www.`, lower case, trailing dot cut, NULL when the host has no dot), with the index `idx_companies_domain_organization (domain, organization_id) WHERE domain IS NOT NULL` (`next-release/421_brain-signals-tables.sql:36-58`; the column is on stage, read 2026-12-01). DB default: the resolver matches on `companies.domain` through that index, and **no new index on `companies` is built**, so nothing needs CONCURRENTLY. DB adds `crm_norm_domain(text) returns text` (IMMUTABLE, the same expression as 421, in 459) so staging (`crm_sync_records.domain_norm`) and the match functions normalise an incoming domain or website exactly as `companies.domain` was made. The expression differs from Python's `normalize_domain` (`brain_signals_client.py:39-44`: that one keeps a port and a host with no dot), so the adapter's value is passed through `crm_norm_domain` again in 482. If the main session still wants the index of decision 4, it is a runbook outside the migration runner (the runner refuses CONCURRENTLY, `operations/hetzner-migrations/README.md:47-50`), run by Zoran on stage and production; DB writes it on that word.
+2. `crm_external_ids` has no `sellton_deleted_at` (the tombstone of D23) in LANE I's list; it comes with the push (Pipedrive), not now.
+3. The job function names are LANE I's (`crm_enqueue_job`, `crm_claim_jobs`, `crm_finish_job`); the DB draft's `enqueue_crm_job`, `claim_crm_jobs`, `finish_crm_job` and the status `cancelled` are dropped.
+4. `crm_exports` and `crm_import_created` of the DB draft are dropped for `crm_imports` (483) and the undo through `crm_external_ids`.
 
 ## 10. Hooks between lanes (plan 10.1)
 | Hook | From | To | Shape |
@@ -374,7 +503,7 @@ Customer words (COPY.md), the model prompts (template files), secrets (server en
 | 456 | DB-1 | close_reasons, close columns on deals, update_crm_deal close rule, ensure and list functions |
 | 457 | DB-2 | reply_no activity type, projection LOST branch, crm_deal_reply_no_details |
 | 458 | DB-3 | crm_company_history |
-| 459 | DB-4 | offers, offer_files, pipelines, pipeline_stages, pipeline_offers, pipeline_materials, deal_lines, deal_people, deal_labels, deal_label_links, campaigns columns |
+| 459 | DB-4 | crm_norm_domain, offers, offer_files, pipelines, pipeline_stages, pipeline_offers, pipeline_materials, deal_lines, deal_people, deal_labels, deal_label_links, campaigns columns |
 | 460 | DB-4 | deals columns, currency widened, new indexes |
 | 461 | DB-5 | backfill function and crm_backfill_progress |
 | 462, 463 | DB-6 | open deal per pipeline (old index dropped), routing, holds per pipeline, signals scope |
@@ -385,9 +514,9 @@ Customer words (COPY.md), the model prompts (template files), secrets (server en
 | 469, 470 | DB-11 | rollups, report functions, lessons tables |
 | 471 | DB-12 | preferences, quiet periods, account care |
 | 472 to 479 | spare | fixes |
-| 480 to 483 | I-4 | connector engine tables and crm_jobs with its functions |
+| 480 to 483 | I-4 | 480 crm_jobs; 481 crm_connections, crm_sync_runs, crm_sync_cursors; 482 crm_sync_records, crm_external_ids, crm_sync_issues and the stage and match functions; 483 crm_imports |
 | 484 | I-10 | CRM mailbox |
-| 485 | I-12 | import created rows, exports |
+| 485 | I-12 | as the plan has it (I-12) |
 | 486 | I-14 | deal files |
 | 487 to 499 | spare (I) | |
 
