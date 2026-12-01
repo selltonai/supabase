@@ -131,3 +131,4 @@ migrations/next-release/461_crm-core-backfill.sql
 migrations/next-release/464_crm-pipeline-functions.sql
 migrations/next-release/462_crm-open-deal-per-pipeline-routing.sql
 migrations/next-release/463_crm-holds-per-pipeline.sql
+migrations/next-release/465_crm-customers.sql
