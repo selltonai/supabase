@@ -20,8 +20,8 @@
 --                 unique key (company name per workspace, contact email or LinkedIn URL) returns the existing row
 --                 with created false. do_not_contact is only ever set to true, never cleared (D34). Neither a
 --                 company nor a contact is renamed here: a contact's name is never changed and its first and last
---                 name are only filled where empty (DB review of #119, finding 4). crm_link_company_contacts switches
---                 the deal projection of 350 off for its own insert (app.crm_projection, read by DB's 472): an
+--                 name are only filled where empty (DB review of #119, finding 4). crm_link_company_contacts sets
+--                 app.crm_link_quiet to 'on' for its own insert (read by DB's 472 in 350's trigger), then back: an
 --                 import never opens a deal (C44; DB review finding 1). New rows carry the same defaults the list import writes
 --                 (selltonai-modal crm_service.py:2580-2621 for companies, :3140-3160 for contacts).
 -- Projects:  selltonai-database/supabase (owner); selltonai-modal sellton_api/services/crm_connect/store.py
@@ -475,17 +475,17 @@ SET search_path = public, pg_temp
 AS $$
 DECLARE
   v_count integer;
-  v_projection text;
+  v_quiet text;
 BEGIN
   IF p_pairs IS NULL OR jsonb_typeof(p_pairs) <> 'array' OR jsonb_array_length(p_pairs) > 2000 THEN
     RAISE EXCEPTION 'crm_link_company_contacts: pairs must be an array of at most 2000' USING ERRCODE = '22023';
   END IF;
 
   -- An import is quiet (C44): 350's trigger on company_contacts must not open a deal for a person who already has a
-  -- pipeline stage. DB's 472 makes sync_crm_deal_from_company_contact return at once while this is 'off'. Set for
-  -- this insert only, then put back, so later statements of the caller's transaction project as before.
-  v_projection := current_setting('app.crm_projection', true);
-  PERFORM set_config('app.crm_projection', 'off', true);
+  -- pipeline stage. DB's 472 makes sync_crm_deal_from_company_contact return at once while app.crm_link_quiet is
+  -- 'on'. Set for this insert only, then put back, so later statements of the caller's transaction project as before.
+  v_quiet := current_setting('app.crm_link_quiet', true);
+  PERFORM set_config('app.crm_link_quiet', 'on', true);
 
   INSERT INTO public.company_contacts (company_id, contact_id, organization_id)
   SELECT DISTINCT co.id, ct.id, p_organization_id
@@ -494,7 +494,7 @@ BEGIN
     JOIN public.contacts ct ON ct.id = (e->>'contact_id')::uuid AND ct.organization_id = p_organization_id
   ON CONFLICT (company_id, contact_id) DO NOTHING;
   GET DIAGNOSTICS v_count = ROW_COUNT;
-  PERFORM set_config('app.crm_projection', COALESCE(v_projection, ''), true);
+  PERFORM set_config('app.crm_link_quiet', COALESCE(v_quiet, ''), true);
   RETURN jsonb_build_object('linked', v_count);
 END;
 $$;

@@ -114,11 +114,11 @@ BEGIN
     RAISE EXCEPTION 'first or last name was overwritten or not filled';
   END IF;
 
-  -- the link leaves the projection switch as it found it (DB review finding 1, I's side)
-  PERFORM set_config('app.crm_projection', 'on', true);
+  -- the link leaves app.crm_link_quiet as it found it (DB review finding 1, I's side)
+  PERFORM set_config('app.crm_link_quiet', 'off', true);
   v := crm_link_company_contacts(a, jsonb_build_array(jsonb_build_object('company_id', co1, 'contact_id', ct1)));
-  IF current_setting('app.crm_projection', true) IS DISTINCT FROM 'on' THEN
-    RAISE EXCEPTION 'the link left the projection switch at %', current_setting('app.crm_projection', true);
+  IF current_setting('app.crm_link_quiet', true) IS DISTINCT FROM 'off' THEN
+    RAISE EXCEPTION 'the link left app.crm_link_quiet at %', current_setting('app.crm_link_quiet', true);
   END IF;
 
   -- links and imports
