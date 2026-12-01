@@ -120,3 +120,4 @@ migrations/next-release/455_billing-customers-invoice-run-claim.sql
 migrations/next-release/456_crm-close-reasons.sql
 migrations/next-release/457_crm-reply-no-closes-own-deal.sql
 migrations/next-release/458_crm-company-history.sql
+migrations/next-release/472_crm-quiet-company-link.sql
