@@ -121,3 +121,7 @@ migrations/next-release/456_crm-close-reasons.sql
 migrations/next-release/457_crm-reply-no-closes-own-deal.sql
 migrations/next-release/458_crm-company-history.sql
 migrations/next-release/472_crm-quiet-company-link.sql
+migrations/next-release/480_crm-jobs-queue.sql
+migrations/next-release/481_crm-connections-runs-cursors.sql
+migrations/next-release/482_crm-staging-links-resolver.sql
+migrations/next-release/483_crm-imports.sql
