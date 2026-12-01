@@ -117,4 +117,5 @@ migrations/next-release/452_deal-hold-and-aged-close.sql
 migrations/next-release/453_billing-packages-and-codes.sql
 migrations/next-release/454_package-activation-functions.sql
 migrations/next-release/455_billing-customers-invoice-run-claim.sql
+migrations/next-release/456_crm-close-reasons.sql
 migrations/next-release/472_crm-quiet-company-link.sql
