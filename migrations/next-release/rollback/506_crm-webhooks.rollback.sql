@@ -11,6 +11,9 @@ BEGIN
     IF EXISTS (SELECT 1 FROM cron.job WHERE jobname = 'sellton-crm-purge-ended') THEN
       PERFORM cron.unschedule('sellton-crm-purge-ended');
     END IF;
+    IF EXISTS (SELECT 1 FROM cron.job WHERE jobname = 'sellton-crm-opt-out-notes') THEN
+      PERFORM cron.unschedule('sellton-crm-opt-out-notes');
+    END IF;
   END IF;
 END;
 $$;
@@ -191,8 +194,13 @@ DROP FUNCTION IF EXISTS public.crm_webhook_queue_jobs();
 DROP FUNCTION IF EXISTS public.crm_stage_records(text, uuid, uuid, text, jsonb);
 DROP FUNCTION IF EXISTS public.crm_set_links_deleted(text, uuid, uuid, text, text[], boolean);
 DROP FUNCTION IF EXISTS public.crm_move_link(text, uuid, uuid, text, text, text);
-DROP TRIGGER IF EXISTS trg_crm_share_opt_out ON public.contacts;
-DROP FUNCTION IF EXISTS public.crm_share_opt_out();
+DROP TRIGGER IF EXISTS trg_crm_note_opt_out ON public.contacts;
+DROP FUNCTION IF EXISTS public.crm_note_opt_out();
+DROP PROCEDURE IF EXISTS public.crm_carry_opt_outs(integer, numeric);
+DROP FUNCTION IF EXISTS public.crm_carry_opt_out_note(bigint);
+DROP FUNCTION IF EXISTS public.crm_opt_out_twins(text, uuid);
+DROP TABLE IF EXISTS public.crm_opt_out_notes;
+DROP INDEX IF EXISTS public.idx_crm_sync_records_org_skips;
 DROP INDEX IF EXISTS public.idx_crm_imports_job;
 DROP INDEX IF EXISTS public.idx_crm_imports_run;
 DROP INDEX IF EXISTS public.idx_crm_sync_cursors_run;
@@ -285,7 +293,6 @@ AS $$
   LIMIT LEAST(GREATEST(COALESCE(p_limit, 200), 0), 1000);
 $$;
 
-DROP FUNCTION IF EXISTS public.crm_carry_opt_out(text, uuid[]);
 
 DELETE FROM public.crm_webhook_events WHERE object IS NULL OR action IS NULL OR remote_id IS NULL;
 UPDATE public.crm_webhook_events SET outcome = 'ignored' WHERE outcome = 'parsed';
