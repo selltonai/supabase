@@ -461,7 +461,8 @@ class Adapter(Protocol):
     def push(self, object: str, operation: str, record, remote_id: str | None) -> PushResult: ...
     def register_webhooks(self, url: str, basic_user: str, basic_password: str) -> list[str]: ...
     def delete_webhooks(self, webhook_ids: list[str]) -> None: ...
-    def parse_webhook(self, headers: dict, body: bytes) -> list[WebhookEvent]: ...   # checks its own signature or basic auth; raises WebhookRejected
+    def parse_webhook(self, headers: dict, body: bytes) -> list[WebhookEvent]: ...   # no call to the remote; anything it cannot read raises (9.8)
+    def deal_lines(self, deal_remote_ids: list[str]) -> list: ...           # with webhooks and deal_line pulled
     def list_ids(self, object: str, cursor: str | None) -> IdPage: ...      # reconciliation (D24)
     def cost(self, method: str, path: str) -> int: ...
     def read_rate_headers(self, headers: dict) -> RateState: ...
@@ -490,8 +491,10 @@ class WebhookEvent:
     object: str; action: str         # "create", "change", "delete"
     remote_id: str; record: object | None
     merged_into_remote_id: str | None; merged_from_remote_id: str | None
-    change_source: str | None        # "api" from our own push: the echo guard reads it with the outbox mark
-    occurred_at: str
+    change_source: str | None        # "api" from our own push: a hint only
+    occurred_at: str | None          # 9.8: without it the engine reads the record
+    remote_account_id: str | None    # an event of another account is dropped
+    lines_changed: bool              # on a deal: its lines changed
 ```
 
 `operation` in `push` is `create`, `update`, `delete_mark` (Sellton never deletes across the line, D23; an adapter may answer `NotSupported`). Errors the engine knows: `AuthFailed`, `BudgetExhausted(resume_at)`, `RateLimited(retry_after)`, `RemoteRejected(status, reason)`, `NotSupported`, `TransportFailed`. The adapter retries only burst 429s and transport faults inside one call (at most 3); everything else goes back to the engine, which owns the job retry (outbox: 3 times with back-off, then an issue).
@@ -506,7 +509,7 @@ Every payload carries `workspace_id`; `dedupe_key` is unique among waiting and r
 |---|---|---|---|
 | `sync_run` | `connection_id`, `mode` (`first_import`, `poll`, `reconcile`), `objects` (list, in order), `run_id` (a `crm_sync_runs` row) | `sync_run:<connection_id>` | the connect screen (first import), the hourly poll, the weekly reconcile, a resume after `BudgetExhausted` with `run_after = resume_at` |
 | `sync_push` | `connection_id`, `outbox_ids` (at most 100) | `sync_push:<connection_id>` | the outbox writer when a waiting row exists and no push job waits |
-| `webhook_process` | `connection_id`, `event_ids` (at most 500) | `webhook_process:<connection_id>` | the webhook route after storing the events |
+| `webhook_process` | `source` (`crm_connect` or `crm_mailbox`), `connection_id` (9.8) | `webhook_process:<connection_id>` | the store function after a delivery, and the minute sweep (506) |
 | `csv_import` | `import_id`, `file_id`, `object` (`company`, `person`, `deal`), `mapping_id`, `dry_run` (bool) | `csv_import:<import_id>` | the import screen |
 | `csv_export` | `export_id`, `object`, `filters` (dict), `requested_by` (user id) | `csv_export:<export_id>` | the export button |
 | `deal_file_read` | `deal_id`, `file_id` | `deal_file_read:<file_id>` | the upload route |
@@ -593,7 +596,7 @@ Lane P2's G10, G12 to G15, G17 and G18 (main session 2026-12-02), on top of 501.
 | "Send to Pipedrive" on a contact, company or list (D21) | new app action (I-15) | lane P2 (app) | person or company `create` |
 
   Missed calls are caught by `crm_outbox_sweep` within the hour (records with `updated_at`: deals, companies, contacts; notes and tasks are not swept).
-- **Webhooks.** `crm_connections.webhook_user` and `webhook_secret_hash` (sha256 hex of the basic-auth password; the password is never stored); `crm_set_webhook_credentials(org, conn, user, password_sha256, webhook_ids)` (also `settings.webhook_ids`). The receiver's address carries the connection id; **`crm_webhook_connection(conn, user, password_sha256) returns (organization_id, provider, status)`** is the one connector function without a workspace (like `crm_claim_jobs`) and answers only when user and hash match. **`crm_webhook_events`**: `event_id` unique per connection (a duplicate is ignored), `object`, `action` (`create`, `change`, `delete`, `merge`), `remote_id`, `merged_into_remote_id`, `change_source`, `payload`, `occurred_at`, `received_at`, `claimed_until`, `processed_at`, `outcome` (`applied`, `echo`, `ignored`, `failed`), `error_code`. `crm_store_webhook_events(org, conn, rows at most 500) returns {stored, dropped, job_queued}` (a disconnected connection's events are dropped; queues `webhook_process`); `crm_claim_webhook_events(org, conn, limit at most 500)` (held 5 minutes); `crm_finish_webhook_events(org, conn, rows [{id, outcome, error_code}])`.
+- **Webhooks.** `crm_connections.webhook_user` and `webhook_secret_hash` (sha256 hex of the basic-auth password; never stored in clear, 506 keeps it sealed, 9.8); `crm_set_webhook_credentials(org, conn, user, password_sha256, webhook_ids)` (also `settings.webhook_ids`). The receiver's address carries the connection id; **`crm_webhook_connection(conn, user, password_sha256) returns (organization_id, provider, status)`** is the one connector function without a workspace (like `crm_claim_jobs`) and answers only when user and hash match. **`crm_webhook_events`**: `event_id` unique per connection (a duplicate is ignored), `object`, `action` (`create`, `change`, `delete`, `merge`), `remote_id`, `merged_into_remote_id`, `change_source`, `payload`, `occurred_at`, `received_at`, `claimed_until`, `processed_at`, `outcome` (`applied`, `echo`, `ignored`, `failed`), `error_code`. `crm_store_webhook_events(org, conn, rows at most 500) returns {stored, dropped, job_queued}` (a disconnected connection's events are dropped; queues `webhook_process`); `crm_claim_webhook_events(org, conn, limit at most 500)` (held 5 minutes); `crm_finish_webhook_events(org, conn, rows [{id, outcome, error_code}])`.
 - **`crm_sync_audit`** (C64): `run_id`, `object`, `sellton_id`, `remote_id`, `field`, `before_value`, `after_value` (500 characters), `direction` (`pull`, `push`), `created_at`. `crm_audit_write(org, conn, run_id, rows)` (a run of another connection `P0002`); `crm_sync_history(org, object, sellton_id, limit at most 200)` with the provider, newest first.
 - **`crm_sync_runs.mode`** adds `push` and `webhook`.
 - **`crm_reconcile_finish(org, conn, run, object, max_ratio default 0.02) returns {linked, missing, marked, stopped}`** (D24): the reconcile run stages `list_ids` pages in `crm_sync_records` (payload NULL); links made before the run, not deleted and not tombstoned, that the run did not see are missing; at or under the ratio they get `remote_deleted_at` and one `remote_deleted` issue each; over it nothing is marked and one `reconcile_stopped` issue (`missing=<n> linked=<m>`).
@@ -624,6 +627,25 @@ Binding rule (Borce 2026-12-02): one normalization layer, connectors on top; no 
 - **`crm_provider_is_crm(provider) returns boolean`** (false when unknown) and **`crm_provider_display_name(provider) returns text`**.
 - `crm_deal_is_synced` (474), `crm_tombstone_links` (501's trigger function), `crm_connect` (501), `crm_outbox_sweep` and `crm_record_links` (502) and `crm_aged_open_deals` (504) read it; nothing else in them changed.
 - The words 'csv' that stay: 481's `crm_ensure_csv_connection` and its secret check, and `csv` as "takes no secret, is not disconnected, takes no outbox row" in `crm_set_connection_secret`, `crm_disconnect` (501) and `crm_outbox_add` (502).
+
+### 9.8 Webhooks, the generic path (506, lane P1)
+F-k, I-16 (approved by Borce 2026-12-02). Vendor neutral: the receiver stores a delivery as it came, the engine reads it through the connection's adapter. Service role only; another workspace's connection is `P0002`.
+
+- **The inbox (502's `crm_webhook_events`)**: `raw` (text, at most 256 KB = 262144 bytes, checked), `headers` (jsonb, an allow-list), `attempts`; `object`, `action` and `remote_id` are null only on a delivery nobody has read (`event_id` `raw:<uuid>`); outcome `parsed` (its events are stored). The cap: a delivery carries one record or a list of ids; 256 KB holds a record of 400 fields of 640 bytes, and a claim of 100 deliveries at the cap is 25 MB in one worker. A larger body is stored without its text, ended `ignored`, `raw_too_large`; the poll reads the change.
+- **Headers**: `content-type`, `user-agent`, `date`, `x-request-id`, `x-correlation-id`, and the connector's own names in `crm_providers.webhook_headers` (lower case, at most 10; a credential name is refused by a check). Names lower-cased, values cut to 300 characters. `authorization`, `proxy-authorization`, `cookie`, `set-cookie`, `x-api-key` and `x-api-token` can be in neither (two checks). `crm_webhook_safe_headers(provider, headers)` does it.
+- **`crm_store_webhook_events(org, conn, rows)`** takes 502's rows and rows `{raw, headers}` in one call; two equal bodies are two deliveries (a body may hold no id: the adapter's event ids are the dedupe key, stored by the engine as `evt:<id>`). The queued job's payload is `{source: crm_connect, connection_id, workspace_id}`.
+- **`crm_claim_webhook_events`** counts `attempts` and ends an event that was given out ten times (`failed`, its last `error_code`, else `too_many_attempts`). **`crm_finish_webhook_events`** also takes outcome `retry` with `retry_after_seconds` (1 to 86400, 60 without) and `count` (false gives the attempt back), and clears `raw` and `headers` of everything but a `failed` delivery.
+- **`crm_webhook_queue_jobs()`** (pg_cron `sellton-crm-webhook-events`, every minute): one `webhook_process` job per active, unpaused connection with events that are due. It is what wakes a retry, a pause that ended, and what arrived while a job was at its end.
+- **`crm_stage_records(org, conn, run, object, rows at most 1000) returns integer`**: staging for a run of mode `webhook`; unlike `crm_stage_page` it moves no cursor and no watermark.
+- **`crm_set_links_deleted(org, conn, run, object, remote_ids, deleted) returns integer`** (D23): true sets `remote_deleted_at` and writes one `remote_deleted` issue per link, once; false takes the mark and the `field_hash` away (the next read writes the record), never of a link that was merged away. Nothing in Sellton changes.
+- **`crm_move_link(org, conn, run, object, from, into) returns text`** (D23, "a merge points both remote ids at the surviving Sellton record"): the record of `into` when that is linked, else the record of `from`, whose link is copied to `into` without a hash. `from` keeps its row with `merged_into_remote_id` and `remote_deleted_at`. Both linked to different records: one `merged` issue (`merged_into=<id>`) names the Sellton record that is left without a live link; it is not deleted and not merged in Sellton. Answers `moved`, `joined`, `already`, `not_linked`, `tombstoned`.
+- **`crm_external_ids.remote_read_at`**: when the record was asked from the remote for the last pull that wrote it, a second early (a remote may count in whole seconds), earlier by the adapter's `since_overlap_seconds`; null = not known. The engine writes it with the link. 503's functions and 502's owner pair writes do not touch it (they read nothing from the remote) and are unchanged; `last_pulled_at` keeps its meaning (the sweep's). The push's conflict check takes the earlier of the two; a staged record read before its link's `remote_read_at` is `unchanged`, `older_read`.
+- **The password**: `crm_connections.webhook_secret_ciphertext`, sealed (`v1:`, checked; associated data `<org>:<conn>:<provider>:webhook`), `crm_set_webhook_secret(org, conn, ciphertext)`; `crm_clear_connection_secret` (501) empties it. The receiver checks `webhook_secret_hash` (502) and never needs it; only the engine opens it, to make a webhook again.
+- **Retention**: `raw` and `headers` go when the delivery is read; of one that could not be read after 3 days (`purge_crm_sync`, answer key `raw_cut`); the row after 14 days (502), read or not. A parsed event's `payload` may hold the record the event carried; it goes with the row.
+
+**What the engine does with an event** (selltonai-modal `crm_connect/webhooks.py`). Job `webhook_process`, dispatched by `source` (`crm_mailbox` is I-11's; none with a `connection_id` is `crm_connect`). Nothing changes for a connection that is not active, paused, not of this workspace, or not imported yet; an event of another remote account ends `ignored`, `foreign_account`. Per record only the newest event counts; the record is read with `adapter.get` unless the event carries it and it is surely newer than `remote_read_at` and `last_pushed_at`, so order and duplicates do not matter and the result is the poll's. What a push of ours may still be writing waits a minute, five times. `ignored` codes: `foreign_account`, `left_to_poll` (pipelines, stages, labels, a deal that names one Sellton does not know, every object a saved filter may narrow), `object_not_pulled`, `not_chosen`, `not_linked`, `not_found`, `read_since`, `superseded`, `webhooks_not_supported`, `raw_too_large`. It writes through the `crm_sync_*` functions only, adds nothing to the outbox and starts no automation (D33).
+
+**Setup**: `webhook_process` with `{source: crm_connect, connection_id, action: register, url, force?}` or `action: unregister`, dedupe `webhook_setup:<connection_id>`. Register makes and seals the password, stores user and hash, and only then asks the adapter. Nothing queues one before the receiver exists.
 
 ## 10. Hooks between lanes (plan 10.1)
 | Hook | From | To | Shape |
@@ -675,7 +697,9 @@ Customer words (COPY.md), the model prompts (template files), secrets (server en
 | 501 | P2 (I-7, I-9) | `crm_user_pairs`, owner columns and tombstones on `crm_external_ids`, owners through the resolver, `crm_field_maps`, connect and disconnect, issue kinds, `crm_api_budget`, job kind `sync_metadata` (9.4) |
 | 502, 503 | P2 | 502 outbox, webhook events, audit, reconcile, record links, purge; 503 the pull writes of I-8 |
 | 504 | DB (D33 fixes) | the projection's owner name, `crm_aged_open_deals` (9.3) |
-| 505 to 519 | spare (DB) | lane DB's range from 2026-12-02 (main session); 480 to 499 stay lane I's |
+| 505 | P2 | `crm_providers` (9.7) |
+| 506 | P1 | the generic webhook path, `remote_read_at` (9.8) |
+| 507 to 519 | spare (DB) | lane DB's range from 2026-12-02 (main session); 480 to 499 stay lane I's |
 | 480 to 483 | I-4 | 480 crm_jobs; 481 crm_connections, crm_sync_runs, crm_sync_cursors; 482 crm_sync_records, crm_external_ids, crm_sync_issues and the stage, match and write functions; 483 crm_imports (supabase#119). They depend only on what stage has, so they merge whenever DB has reviewed them; their manifest lines go after DB's own (456 to 458) at merge |
 | 484 | I-10 | CRM mailbox |
 | 485 | I-12 | `crm_import_deals`, `crm_undo_import` (7.3) |

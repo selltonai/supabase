@@ -1,0 +1,216 @@
+-- Reverses 506: 502's and 501's function bodies come back; the new columns, functions and the schedule go. Deliveries
+-- nobody has read (rows without an object) are deleted: 502's table cannot hold them, and the poll reads their changes.
+SET LOCAL lock_timeout = '10s';
+
+DO $$
+BEGIN
+  IF to_regnamespace('cron') IS NOT NULL THEN
+    IF EXISTS (SELECT 1 FROM cron.job WHERE jobname = 'sellton-crm-webhook-events') THEN
+      PERFORM cron.unschedule('sellton-crm-webhook-events');
+    END IF;
+  END IF;
+END;
+$$;
+
+CREATE OR REPLACE FUNCTION public.crm_store_webhook_events(
+  p_organization_id text,
+  p_connection_id   uuid,
+  p_rows            jsonb
+) RETURNS jsonb
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = public, pg_temp
+AS $$
+DECLARE
+  v_conn public.crm_connections := public.crm_connection_of(p_organization_id, p_connection_id);
+  v_stored integer := 0;
+  v_total integer;
+BEGIN
+  IF p_rows IS NULL OR jsonb_typeof(p_rows) <> 'array' OR jsonb_array_length(p_rows) > 500 THEN
+    RAISE EXCEPTION 'crm_store_webhook_events: rows must be an array of at most 500' USING ERRCODE = '22023';
+  END IF;
+  v_total := jsonb_array_length(p_rows);
+  IF v_conn.status = 'disconnected' THEN
+    RETURN jsonb_build_object('stored', 0, 'dropped', v_total, 'job_queued', false);
+  END IF;
+  WITH ins AS (
+    INSERT INTO public.crm_webhook_events (organization_id, connection_id, event_id, object, action, remote_id,
+                                           merged_into_remote_id, change_source, payload, occurred_at)
+    SELECT p_organization_id, p_connection_id, r->>'event_id', r->>'object', r->>'action', r->>'remote_id',
+           NULLIF(r->>'merged_into_remote_id', ''), NULLIF(r->>'change_source', ''), r->'payload',
+           NULLIF(r->>'occurred_at', '')::timestamptz
+      FROM jsonb_array_elements(p_rows) r
+    ON CONFLICT (connection_id, event_id) DO NOTHING
+    RETURNING 1
+  )
+  SELECT count(*) INTO v_stored FROM ins;
+  IF v_stored > 0 THEN
+    PERFORM public.crm_enqueue_job(p_organization_id, 'webhook_process',
+                                   jsonb_build_object('connection_id', p_connection_id),
+                                   'webhook_process:' || p_connection_id::text, NULL);
+  END IF;
+  RETURN jsonb_build_object('stored', v_stored, 'dropped', v_total - v_stored, 'job_queued', v_stored > 0);
+END;
+$$;
+
+CREATE OR REPLACE FUNCTION public.crm_claim_webhook_events(
+  p_organization_id text,
+  p_connection_id   uuid,
+  p_limit           integer DEFAULT 500
+) RETURNS SETOF public.crm_webhook_events
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = public, pg_temp
+AS $$
+BEGIN
+  PERFORM public.crm_connection_of(p_organization_id, p_connection_id);
+  RETURN QUERY
+  WITH due AS (
+    SELECT e.id FROM public.crm_webhook_events e
+     WHERE e.connection_id = p_connection_id AND e.organization_id = p_organization_id AND e.processed_at IS NULL
+       AND (e.claimed_until IS NULL OR e.claimed_until < now())
+     ORDER BY e.id
+     LIMIT LEAST(GREATEST(COALESCE(p_limit, 500), 1), 500)
+     FOR UPDATE SKIP LOCKED
+  )
+  UPDATE public.crm_webhook_events e SET claimed_until = now() + interval '5 minutes'
+    FROM due WHERE e.id = due.id
+  RETURNING e.*;
+END;
+$$;
+
+CREATE OR REPLACE FUNCTION public.crm_finish_webhook_events(
+  p_organization_id text,
+  p_connection_id   uuid,
+  p_rows            jsonb
+) RETURNS integer
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = public, pg_temp
+AS $$
+DECLARE
+  n integer;
+BEGIN
+  PERFORM public.crm_connection_of(p_organization_id, p_connection_id);
+  IF p_rows IS NULL OR jsonb_typeof(p_rows) <> 'array' OR jsonb_array_length(p_rows) > 500 THEN
+    RAISE EXCEPTION 'crm_finish_webhook_events: rows must be an array of at most 500' USING ERRCODE = '22023';
+  END IF;
+  UPDATE public.crm_webhook_events e
+     SET processed_at = now(), claimed_until = NULL, outcome = COALESCE(NULLIF(r.v->>'outcome', ''), 'applied'),
+         error_code = left(r.v->>'error_code', 100)
+    FROM jsonb_array_elements(p_rows) AS r(v)
+   WHERE e.id = (r.v->>'id')::bigint AND e.connection_id = p_connection_id
+     AND e.organization_id = p_organization_id AND e.processed_at IS NULL;
+  GET DIAGNOSTICS n = ROW_COUNT;
+  RETURN n;
+END;
+$$;
+
+CREATE OR REPLACE FUNCTION public.purge_crm_sync(
+  p_organization_id text,
+  p_now             timestamptz DEFAULT now(),
+  p_batch           integer DEFAULT 5000
+) RETURNS jsonb
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = public, pg_temp
+AS $$
+DECLARE
+  v_batch integer := LEAST(GREATEST(COALESCE(p_batch, 5000), 1), 50000);
+  v_events integer; v_outbox integer; v_audit integer; v_cut integer; v_staged integer; v_budget integer;
+BEGIN
+  IF NULLIF(btrim(p_organization_id), '') IS NULL THEN
+    RAISE EXCEPTION 'purge_crm_sync: workspace is required' USING ERRCODE = '22023';
+  END IF;
+
+  DELETE FROM public.crm_webhook_events e WHERE e.id IN (
+    SELECT id FROM public.crm_webhook_events
+     WHERE organization_id = p_organization_id AND received_at < p_now - interval '14 days' LIMIT v_batch);
+  GET DIAGNOSTICS v_events = ROW_COUNT;
+
+  DELETE FROM public.crm_sync_outbox o WHERE o.id IN (
+    SELECT id FROM public.crm_sync_outbox
+     WHERE organization_id = p_organization_id AND status IN ('done', 'failed')
+       AND finished_at < p_now - interval '30 days' LIMIT v_batch);
+  GET DIAGNOSTICS v_outbox = ROW_COUNT;
+
+  DELETE FROM public.crm_sync_audit a WHERE a.id IN (
+    SELECT id FROM public.crm_sync_audit
+     WHERE organization_id = p_organization_id AND created_at < p_now - interval '90 days' LIMIT v_batch);
+  GET DIAGNOSTICS v_audit = ROW_COUNT;
+
+  -- staging payloads cut to keys and hash after 14 days (482: not at resolve)
+  UPDATE public.crm_sync_records s SET payload = NULL WHERE s.id IN (
+    SELECT id FROM public.crm_sync_records
+     WHERE organization_id = p_organization_id AND payload IS NOT NULL
+       AND created_at < p_now - interval '14 days' LIMIT v_batch);
+  GET DIAGNOSTICS v_cut = ROW_COUNT;
+
+  -- staging rows of a connection disconnected 30 days ago
+  DELETE FROM public.crm_sync_records s WHERE s.id IN (
+    SELECT r.id FROM public.crm_sync_records r
+      JOIN public.crm_connections c ON c.id = r.connection_id
+     WHERE r.organization_id = p_organization_id AND c.status = 'disconnected'
+       AND c.disconnected_at < p_now - interval '30 days' LIMIT v_batch);
+  GET DIAGNOSTICS v_staged = ROW_COUNT;
+
+  DELETE FROM public.crm_api_budget b
+   WHERE b.organization_id = p_organization_id AND b.day < (p_now - interval '90 days')::date;
+  GET DIAGNOSTICS v_budget = ROW_COUNT;
+
+  RETURN jsonb_build_object('webhook_events', v_events, 'outbox', v_outbox, 'audit', v_audit,
+                            'payloads_cut', v_cut, 'staging_deleted', v_staged, 'budget', v_budget);
+END;
+$$;
+
+CREATE OR REPLACE FUNCTION public.crm_clear_connection_secret(
+  p_organization_id text,
+  p_connection_id   uuid
+) RETURNS void
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = public, pg_temp
+AS $$
+DECLARE
+  v public.crm_connections := public.crm_connection_of(p_organization_id, p_connection_id);
+BEGIN
+  IF v.status <> 'disconnected' THEN
+    RAISE EXCEPTION 'crm_clear_connection_secret: disconnect first' USING ERRCODE = '55000', DETAIL = 'connection_open';
+  END IF;
+  UPDATE public.crm_connections c
+     SET secret_ciphertext = NULL, refresh_token_ciphertext = NULL, secret_expires_at = NULL, updated_at = now()
+   WHERE c.id = p_connection_id;
+END;
+$$;
+
+DROP FUNCTION IF EXISTS public.crm_webhook_safe_headers(text, jsonb);
+DROP FUNCTION IF EXISTS public.crm_webhook_queue_jobs();
+DROP FUNCTION IF EXISTS public.crm_stage_records(text, uuid, uuid, text, jsonb);
+DROP FUNCTION IF EXISTS public.crm_set_links_deleted(text, uuid, uuid, text, text[], boolean);
+DROP FUNCTION IF EXISTS public.crm_move_link(text, uuid, uuid, text, text, text);
+DROP FUNCTION IF EXISTS public.crm_set_webhook_secret(text, uuid, text);
+
+DELETE FROM public.crm_webhook_events WHERE object IS NULL OR action IS NULL OR remote_id IS NULL;
+UPDATE public.crm_webhook_events SET outcome = 'ignored' WHERE outcome = 'parsed';
+DROP INDEX IF EXISTS public.idx_crm_webhook_events_raw;
+ALTER TABLE public.crm_webhook_events DROP CONSTRAINT IF EXISTS crm_webhook_events_outcome_check;
+ALTER TABLE public.crm_webhook_events ADD CONSTRAINT crm_webhook_events_outcome_check
+  CHECK (outcome IS NULL OR outcome IN ('applied', 'echo', 'ignored', 'failed'));
+ALTER TABLE public.crm_webhook_events
+  DROP CONSTRAINT IF EXISTS crm_webhook_events_parsed_check,
+  DROP CONSTRAINT IF EXISTS crm_webhook_events_raw_check,
+  DROP CONSTRAINT IF EXISTS crm_webhook_events_headers_check,
+  DROP COLUMN IF EXISTS raw,
+  DROP COLUMN IF EXISTS headers,
+  DROP COLUMN IF EXISTS attempts,
+  ALTER COLUMN object SET NOT NULL,
+  ALTER COLUMN action SET NOT NULL,
+  ALTER COLUMN remote_id SET NOT NULL;
+ALTER TABLE public.crm_external_ids DROP COLUMN IF EXISTS remote_read_at;
+ALTER TABLE public.crm_connections DROP COLUMN IF EXISTS webhook_secret_ciphertext;
+ALTER TABLE public.crm_providers DROP COLUMN IF EXISTS webhook_headers;
+
+COMMENT ON TABLE public.crm_webhook_events IS
+  'Webhook inbox (plan 7.2, I-16): stored, answered 200, processed by the webhook_process job; a duplicate event id is ignored. Purged after 14 days.';
+
+NOTIFY pgrst, 'reload schema';

@@ -1,0 +1,268 @@
+-- Disposable database only, after 474, 480 to 483 and 501 to 506. Rolled back.
+-- docs/CONTRACT_CRM.md 9.8 (506): raw deliveries (cap, headers, not read twice), attempts and retry, the job sweep, staging
+-- without a cursor, delete and merge on links, the read time, the sealed password, retention, rights; nothing a webhook
+-- writes is swept into the outbox and the D33 guard stays on.
+BEGIN;
+SET LOCAL TIME ZONE 'UTC';
+INSERT INTO organization(id) VALUES ('crm-wh-a'), ('crm-wh-b') ON CONFLICT DO NOTHING;
+INSERT INTO "user"(id, email) VALUES ('wh-u1', 'ada@example.com') ON CONFLICT DO NOTHING;
+INSERT INTO user_organizations(user_id, organization_id, role) VALUES ('wh-u1', 'crm-wh-a', 'org:admin');
+
+DO $$
+DECLARE
+  a text := 'crm-wh-a'; b text := 'crm-wh-b';
+  c crm_connections; e crm_webhook_events; co uuid; co2 uuid; pl uuid; d uuid; d2 uuid; n integer; m integer; t text;
+  v jsonb; v_run uuid; j crm_jobs; x crm_external_ids; big text;
+BEGIN
+  -- the registry: one connector's own headers; a credential header is refused
+  INSERT INTO crm_providers (provider, display_name, is_crm, webhook_headers)
+  VALUES ('acme_crm', 'Acme CRM', true, ARRAY['x-acme-delivery']);
+  FOREACH t IN ARRAY ARRAY['authorization', 'cookie', 'X-Acme', 'x-api-key'] LOOP
+    BEGIN
+      UPDATE crm_providers SET webhook_headers = ARRAY[t] WHERE provider = 'csv';
+      RAISE EXCEPTION 'header % was taken', t;
+    EXCEPTION WHEN check_violation THEN NULL;
+    END;
+  END LOOP;
+  SELECT count(*) INTO n FROM crm_providers WHERE provider <> 'acme_crm' AND webhook_headers <> '{}';
+  IF n <> 0 THEN RAISE EXCEPTION 'a connector without its own headers has some'; END IF;
+
+  c := crm_connect(a, 'acme_crm', '1', 'api_token', '{}', 'wh-u1');
+  UPDATE crm_jobs SET status = 'done' WHERE organization_id = a;
+
+  -- 1. a delivery as it came
+  v := crm_store_webhook_events(a, c.id, jsonb_build_array(jsonb_build_object('raw', '{"x":1}', 'headers', jsonb_build_object(
+         'Authorization', 'Basic abc', 'COOKIE', 's=1', 'Content-Type', 'application/json', 'X-Acme-Delivery', 'd-1',
+         'x-other', 'no', 'user-agent', repeat('u', 400)))));
+  IF (v->>'stored')::int <> 1 OR NOT (v->>'job_queued')::boolean THEN RAISE EXCEPTION 'store raw: %', v; END IF;
+  SELECT * INTO e FROM crm_webhook_events WHERE connection_id = c.id;
+  IF e.raw <> '{"x":1}' OR e.object IS NOT NULL OR e.action IS NOT NULL OR e.remote_id IS NOT NULL OR e.event_id NOT LIKE 'raw:%'
+     OR e.processed_at IS NOT NULL THEN RAISE EXCEPTION 'raw row: %', e; END IF;
+  IF e.headers <> jsonb_build_object('content-type', 'application/json', 'x-acme-delivery', 'd-1', 'user-agent', repeat('u', 300)) THEN
+    RAISE EXCEPTION 'headers kept: %', e.headers; END IF;
+  SELECT * INTO j FROM crm_jobs WHERE organization_id = a AND kind = 'webhook_process' AND status = 'waiting';
+  IF j.payload <> jsonb_build_object('source', 'crm_connect', 'connection_id', c.id, 'workspace_id', a)
+     OR j.dedupe_key <> 'webhook_process:' || c.id THEN RAISE EXCEPTION 'job: %', j; END IF;
+  -- two equal bodies are two deliveries; no headers are no headers; one job
+  v := crm_store_webhook_events(a, c.id, '[{"raw":"{\"x\":1}"},{"raw":"","headers":"no object"}]');
+  SELECT count(*) INTO n FROM crm_webhook_events WHERE connection_id = c.id AND raw IS NOT NULL;
+  IF (v->>'stored')::int <> 2 OR n <> 3 THEN RAISE EXCEPTION 'equal bodies: % %', v, n; END IF;
+  SELECT count(*) INTO n FROM crm_jobs WHERE organization_id = a AND kind = 'webhook_process' AND status = 'waiting';
+  IF n <> 1 THEN RAISE EXCEPTION 'jobs: %', n; END IF;
+  -- the cap: at it stored, over it ended without its text
+  big := repeat('x', 262144);
+  v := crm_store_webhook_events(a, c.id, jsonb_build_array(jsonb_build_object('raw', big),
+                                                           jsonb_build_object('raw', big || 'y', 'headers', '{"date":"d"}'::jsonb)));
+  IF (v->>'stored')::int <> 1 OR (v->>'dropped')::int <> 1 THEN RAISE EXCEPTION 'cap: %', v; END IF;
+  SELECT count(*) INTO n FROM crm_webhook_events WHERE connection_id = c.id AND outcome = 'ignored'
+     AND error_code = 'raw_too_large' AND raw IS NULL AND headers IS NULL AND processed_at IS NOT NULL;
+  IF n <> 1 THEN RAISE EXCEPTION 'too large: %', n; END IF;
+  BEGIN
+    INSERT INTO crm_webhook_events (organization_id, connection_id, event_id, raw) VALUES (a, c.id, 'raw:z', big || 'y');
+    RAISE EXCEPTION 'the table took a body over the cap';
+  EXCEPTION WHEN check_violation THEN NULL;
+  END;
+  BEGIN
+    INSERT INTO crm_webhook_events (organization_id, connection_id, event_id, raw, headers)
+    VALUES (a, c.id, 'raw:z', 'x', '{"authorization":"Basic x"}');
+    RAISE EXCEPTION 'the table took a credential header';
+  EXCEPTION WHEN check_violation THEN NULL;
+  END;
+  -- only a raw row may be without its parts
+  BEGIN
+    PERFORM crm_store_webhook_events(a, c.id, '[{"event_id":"e0","object":"deal","action":"change"}]');
+    RAISE EXCEPTION 'an event without a record was stored';
+  EXCEPTION WHEN check_violation THEN NULL;
+  END;
+  -- read events and deliveries in one call; a duplicate id is ignored
+  v := crm_store_webhook_events(a, c.id, '[{"event_id":"e1","object":"deal","action":"change","remote_id":"r1"},
+         {"event_id":"e1","object":"deal","action":"change","remote_id":"r1"},{"raw":"z"}]');
+  IF (v->>'stored')::int <> 2 OR (v->>'dropped')::int <> 1 THEN RAISE EXCEPTION 'mixed: %', v; END IF;
+
+  -- 2. claim counts, finish clears, retry
+  SELECT count(*), max(q.attempts) INTO n, m FROM crm_claim_webhook_events(a, c.id, 500) q;
+  IF n <> 6 OR m <> 1 THEN RAISE EXCEPTION 'claim: % %', n, m; END IF;
+  n := crm_finish_webhook_events(a, c.id, jsonb_build_array(
+         jsonb_build_object('id', e.id, 'outcome', 'parsed'),
+         jsonb_build_object('id', (SELECT id FROM crm_webhook_events WHERE raw = 'z'), 'outcome', 'failed', 'error_code', 'bad_payload'),
+         jsonb_build_object('id', (SELECT id FROM crm_webhook_events WHERE event_id = 'e1'), 'outcome', 'retry',
+                            'retry_after_seconds', 60, 'count', false)));
+  IF n <> 2 THEN RAISE EXCEPTION 'finished: %', n; END IF;
+  SELECT count(*) INTO n FROM crm_webhook_events WHERE (id = e.id AND outcome = 'parsed' AND raw IS NULL AND headers IS NULL)
+     OR (raw = 'z' AND outcome = 'failed' AND error_code = 'bad_payload');
+  IF n <> 2 THEN RAISE EXCEPTION 'cleared: %', n; END IF;
+  SELECT q.attempts INTO m FROM crm_webhook_events q WHERE event_id = 'e1' AND processed_at IS NULL AND outcome IS NULL
+     AND claimed_until BETWEEN now() + interval '50 seconds' AND now() + interval '70 seconds';
+  IF m <> 0 THEN RAISE EXCEPTION 'an uncounted retry: %', m; END IF;
+  UPDATE crm_webhook_events SET claimed_until = now() - interval '1 second' WHERE event_id = 'e1';
+  SELECT count(*) INTO n FROM crm_claim_webhook_events(a, c.id, 500) q WHERE q.event_id = 'e1' AND q.attempts = 1;
+  IF n <> 1 THEN RAISE EXCEPTION 'the retried event did not come back'; END IF;
+  PERFORM crm_finish_webhook_events(a, c.id, jsonb_build_array(jsonb_build_object(
+    'id', (SELECT id FROM crm_webhook_events WHERE event_id = 'e1'), 'outcome', 'retry', 'error_code', 'x')));
+  SELECT q.attempts INTO m FROM crm_webhook_events q WHERE event_id = 'e1';
+  IF m <> 1 THEN RAISE EXCEPTION 'a counted retry: %', m; END IF;
+  -- ten times, then it is ended and nothing else is held up
+  UPDATE crm_webhook_events SET attempts = 10, claimed_until = now() - interval '1 second' WHERE event_id = 'e1';
+  SELECT count(*) INTO n FROM crm_claim_webhook_events(a, c.id, 500) q WHERE q.event_id = 'e1';
+  SELECT count(*) INTO m FROM crm_webhook_events WHERE event_id = 'e1' AND outcome = 'failed' AND error_code = 'x';
+  IF n <> 0 OR m <> 1 THEN RAISE EXCEPTION 'a poisoned event: % %', n, m; END IF;
+
+  -- the sweep: due events of an open, unpaused connection only, one job
+  UPDATE crm_jobs SET status = 'done' WHERE organization_id = a;
+  SELECT crm_webhook_queue_jobs() INTO n;   -- the rest is claimed and held
+  IF n <> 0 THEN RAISE EXCEPTION 'swept held events: %', n; END IF;
+  UPDATE crm_webhook_events SET claimed_until = now() - interval '1 second' WHERE connection_id = c.id AND processed_at IS NULL;
+  PERFORM crm_set_connection_paused(a, c.id, true);
+  IF crm_webhook_queue_jobs() <> 0 THEN RAISE EXCEPTION 'swept a paused connection'; END IF;
+  PERFORM crm_set_connection_paused(a, c.id, false);
+  UPDATE crm_connections SET status = 'needs_reconnect' WHERE id = c.id;
+  IF crm_webhook_queue_jobs() <> 0 THEN RAISE EXCEPTION 'swept a connection that needs its token'; END IF;
+  UPDATE crm_connections SET status = 'active' WHERE id = c.id;
+  IF crm_webhook_queue_jobs() <> 1 OR crm_webhook_queue_jobs() <> 1 THEN RAISE EXCEPTION 'not swept'; END IF;
+  SELECT count(*) INTO n FROM crm_jobs WHERE organization_id = a AND kind = 'webhook_process' AND status = 'waiting'
+     AND payload->>'source' = 'crm_connect';
+  IF n <> 1 THEN RAISE EXCEPTION 'swept jobs: %', n; END IF;
+
+  -- another workspace's connection
+  FOREACH t IN ARRAY ARRAY['store', 'claim', 'finish', 'stage', 'deleted', 'move', 'secret'] LOOP
+    BEGIN
+      IF t = 'store' THEN PERFORM crm_store_webhook_events(b, c.id, '[{"raw":"x"}]');
+      ELSIF t = 'claim' THEN PERFORM crm_claim_webhook_events(b, c.id, 1);
+      ELSIF t = 'finish' THEN PERFORM crm_finish_webhook_events(b, c.id, '[]');
+      ELSIF t = 'stage' THEN PERFORM crm_stage_records(b, c.id, gen_random_uuid(), 'deal', '[]');
+      ELSIF t = 'deleted' THEN PERFORM crm_set_links_deleted(b, c.id, NULL, 'deal', ARRAY['r1'], true);
+      ELSIF t = 'move' THEN PERFORM crm_move_link(b, c.id, NULL, 'deal', 'r1', 'r2');
+      ELSE PERFORM crm_set_webhook_secret(b, c.id, 'v1:a:b'); END IF;
+      RAISE EXCEPTION 'workspace b reached % of a', t;
+    EXCEPTION WHEN no_data_found THEN NULL;
+    END;
+  END LOOP;
+
+  -- 3. staging without a cursor
+  INSERT INTO crm_sync_runs (organization_id, connection_id, mode, objects) VALUES (a, c.id, 'webhook', ARRAY['deal'])
+  RETURNING id INTO v_run;
+  PERFORM crm_stage_page(a, c.id, v_run, 'deal', '[]', 'cur-9', '2026-12-01T00:00:00Z', false);
+  n := crm_stage_records(a, c.id, v_run, 'deal', '[{"remote_id":"r1","raw_hash":"h1","email_norm":"","payload":{"title":"T","read_at":"2026-12-02T00:00:00Z"}}]');
+  SELECT count(*) INTO m FROM crm_sync_records WHERE run_id = v_run AND remote_id = 'r1' AND raw_hash = 'h1'
+     AND email_norm IS NULL AND payload->>'title' = 'T' AND resolved_at IS NULL;
+  IF n <> 1 OR m <> 1 THEN RAISE EXCEPTION 'staged: % %', n, m; END IF;
+  SELECT q.cursor || '|' || q.since_watermark INTO t FROM crm_sync_cursors q WHERE q.connection_id = c.id AND q.object = 'deal';
+  IF t <> 'cur-9|2026-12-01T00:00:00Z' THEN RAISE EXCEPTION 'the cursor moved: %', t; END IF;
+  BEGIN
+    PERFORM crm_stage_records(a, c.id, v_run, 'deal', (SELECT jsonb_agg('{"remote_id":"x"}'::jsonb) FROM generate_series(1, 1001)));
+    RAISE EXCEPTION 'more than 1000 rows';
+  EXCEPTION WHEN invalid_parameter_value THEN NULL;
+  END;
+
+  -- delete: the mark and one issue, nothing else; a deal is written by the webhook run, never swept back, and guarded
+  pl := ensure_crm_default_pipeline(a);
+  INSERT INTO companies (organization_id, name) VALUES (a, 'Acme Hook Co') RETURNING id INTO co;
+  INSERT INTO companies (organization_id, name) VALUES (a, 'Acme Hook Two') RETURNING id INTO co2;
+  SELECT q.deal_id INTO d FROM crm_sync_deals(a, c.id, v_run, jsonb_build_array(jsonb_build_object(
+    'key', 'r1', 'company_id', co, 'pipeline_id', pl, 'status', 'open', 'name', 'One'))) q;
+  UPDATE crm_external_ids SET remote_read_at = '2026-12-01T10:00:00Z', field_hash = 'h1' WHERE connection_id = c.id AND remote_id = 'r1';
+  UPDATE crm_external_ids SET created_at = now() - interval '3 hours', last_pulled_at = now() - interval '2 hours' WHERE connection_id = c.id;
+  UPDATE deals SET updated_at = now() - interval '3 hours' WHERE id = d;
+  PERFORM crm_sync_deals(a, c.id, v_run, jsonb_build_array(jsonb_build_object('key', 'r1', 'deal_id', d, 'name', 'One changed')));
+  v := crm_outbox_sweep(a, c.id, 10);
+  SELECT count(*) INTO n FROM crm_sync_outbox WHERE connection_id = c.id;
+  IF (v->>'added')::int <> 0 OR n <> 0 THEN RAISE EXCEPTION 'a webhook write was swept: % %', v, n; END IF;
+  SELECT * INTO x FROM crm_external_ids WHERE connection_id = c.id AND remote_id = 'r1';
+  IF x.remote_read_at <> '2026-12-01T10:00:00Z' OR x.last_pulled_at < now() - interval '1 minute' THEN RAISE EXCEPTION '503 moved the read time: %', x; END IF;
+  IF NOT crm_deal_is_synced(a, d) THEN RAISE EXCEPTION 'the D33 guard is off'; END IF;
+  n := crm_set_links_deleted(a, c.id, v_run, 'deal', ARRAY['r1', 'unknown'], true);
+  m := crm_set_links_deleted(a, c.id, v_run, 'deal', ARRAY['r1'], true);
+  IF n <> 1 OR m <> 0 THEN RAISE EXCEPTION 'deleted: % %', n, m; END IF;
+  SELECT count(*) INTO n FROM crm_sync_issues WHERE connection_id = c.id AND kind = 'remote_deleted' AND remote_id = 'r1'
+     AND sellton_id = d AND run_id = v_run;
+  SELECT count(*) INTO m FROM deals WHERE id = d AND stage NOT IN ('WON', 'LOST') AND closed_at IS NULL;
+  IF n <> 1 OR m <> 1 THEN RAISE EXCEPTION 'delete issue: % %', n, m; END IF;
+  n := crm_set_links_deleted(a, c.id, v_run, 'deal', ARRAY['r1'], false);
+  SELECT * INTO x FROM crm_external_ids WHERE connection_id = c.id AND remote_id = 'r1';
+  IF n <> 1 OR x.remote_deleted_at IS NOT NULL OR x.field_hash IS NOT NULL THEN RAISE EXCEPTION 'back again: % %', n, x; END IF;
+  BEGIN
+    PERFORM crm_set_links_deleted(a, c.id, gen_random_uuid(), 'deal', ARRAY['r1'], true);
+    RAISE EXCEPTION 'a run of nobody';
+  EXCEPTION WHEN no_data_found THEN NULL;
+  END;
+
+  -- merge, the survivor not linked: the link is copied, both ids point at the record
+  t := crm_move_link(a, c.id, v_run, 'deal', 'r1', 'r9');
+  SELECT * INTO x FROM crm_external_ids WHERE connection_id = c.id AND remote_id = 'r9';
+  IF t <> 'moved' OR x.sellton_id <> d OR x.field_hash IS NOT NULL OR x.remote_deleted_at IS NOT NULL OR x.created_run_id IS NOT NULL THEN
+    RAISE EXCEPTION 'moved: % %', t, x; END IF;
+  SELECT * INTO x FROM crm_external_ids WHERE connection_id = c.id AND remote_id = 'r1';
+  IF x.sellton_id <> d OR x.merged_into_remote_id <> 'r9' OR x.remote_deleted_at IS NULL THEN RAISE EXCEPTION 'merged away: %', x; END IF;
+  IF NOT crm_deal_is_synced(a, d) THEN RAISE EXCEPTION 'the D33 guard is off after a merge'; END IF;
+  IF crm_move_link(a, c.id, v_run, 'deal', 'r1', 'r9') <> 'already' OR crm_move_link(a, c.id, v_run, 'deal', 'r77', 'r9') <> 'not_linked'
+     THEN RAISE EXCEPTION 'a second merge'; END IF;
+  -- a merged away link is never alive again
+  IF crm_set_links_deleted(a, c.id, v_run, 'deal', ARRAY['r1'], false) <> 0 THEN RAISE EXCEPTION 'a merged link came back'; END IF;
+  -- both linked to different records: the survivor's record wins, one issue names the other
+  INSERT INTO crm_external_ids (organization_id, connection_id, object, sellton_id, remote_id, field_hash)
+  VALUES (a, c.id, 'company', co, 'o1', 'h'), (a, c.id, 'company', co2, 'o2', 'h'), (a, c.id, 'company', co, 'o3', 'h');
+  t := crm_move_link(a, c.id, v_run, 'company', 'o1', 'o2');
+  SELECT count(*) INTO n FROM crm_external_ids WHERE connection_id = c.id AND object = 'company' AND remote_id IN ('o1', 'o2') AND sellton_id = co2;
+  SELECT count(*) INTO m FROM crm_sync_issues WHERE connection_id = c.id AND kind = 'merged' AND remote_id = 'o1' AND sellton_id = co AND reason = 'merged_into=o2';
+  IF t <> 'joined' OR n <> 2 OR m <> 1 THEN RAISE EXCEPTION 'joined: % % %', t, n, m; END IF;
+  -- both linked to one record: no issue
+  t := crm_move_link(a, c.id, v_run, 'company', 'o1', 'o4');
+  IF t <> 'moved' THEN RAISE EXCEPTION 'a second merge of one id: %', t; END IF;
+  UPDATE crm_external_ids SET sellton_id = co2 WHERE connection_id = c.id AND remote_id = 'o3';
+  IF crm_move_link(a, c.id, v_run, 'company', 'o3', 'o2') <> 'joined' THEN RAISE EXCEPTION 'joined to one record'; END IF;
+  SELECT count(*) INTO n FROM crm_sync_issues WHERE connection_id = c.id AND kind = 'merged';
+  IF n <> 1 THEN RAISE EXCEPTION 'merge issues: %', n; END IF;
+  -- the survivor was deleted in Sellton: it is not made again
+  UPDATE crm_external_ids SET tombstoned_at = now() WHERE connection_id = c.id AND object = 'company' AND remote_id = 'o4';
+  IF crm_move_link(a, c.id, v_run, 'company', 'o2', 'o4') <> 'tombstoned' OR crm_move_link(a, c.id, v_run, 'company', 'o4', 'o8') <> 'tombstoned'
+     THEN RAISE EXCEPTION 'tombstones'; END IF;
+  SELECT count(*) INTO n FROM companies WHERE id IN (co, co2);
+  IF n <> 2 THEN RAISE EXCEPTION 'a merge touched a company'; END IF;
+  BEGIN
+    PERFORM crm_move_link(a, c.id, v_run, 'deal', 'r9', 'r9');
+    RAISE EXCEPTION 'merged into itself';
+  EXCEPTION WHEN invalid_parameter_value THEN NULL;
+  END;
+
+  -- 5. the sealed password: only sealed, and it goes with the token
+  BEGIN
+    PERFORM crm_set_webhook_secret(a, c.id, 'plain');
+    RAISE EXCEPTION 'an unsealed password was stored';
+  EXCEPTION WHEN check_violation THEN NULL;
+  END;
+  PERFORM crm_set_webhook_secret(a, c.id, 'v1:a:b');
+  PERFORM crm_disconnect(a, c.id, 'wh-u1');
+  PERFORM crm_clear_connection_secret(a, c.id);
+  SELECT count(*) INTO n FROM crm_connections WHERE id = c.id AND webhook_secret_ciphertext IS NULL AND secret_ciphertext IS NULL;
+  IF n <> 1 THEN RAISE EXCEPTION 'the password stayed'; END IF;
+  v := crm_store_webhook_events(a, c.id, '[{"raw":"late"}]');
+  IF (v->>'stored')::int <> 0 OR (v->>'dropped')::int <> 1 OR crm_webhook_queue_jobs() <> 0 THEN RAISE EXCEPTION 'disconnected: %', v; END IF;
+
+  -- 6. retention: a read delivery has no text already; an unreadable one keeps it 3 days; the row goes after 14
+  UPDATE crm_webhook_events SET processed_at = now() - interval '2 days' WHERE raw = 'z';
+  v := purge_crm_sync(a, now(), 1000);
+  IF (v->>'raw_cut')::int <> 0 THEN RAISE EXCEPTION 'cut early: %', v; END IF;
+  UPDATE crm_webhook_events SET processed_at = now() - interval '4 days' WHERE raw = 'z';
+  v := purge_crm_sync(a, now(), 1000);
+  SELECT count(*) INTO n FROM crm_webhook_events WHERE error_code = 'bad_payload' AND raw IS NULL;
+  IF (v->>'raw_cut')::int <> 1 OR n <> 1 THEN RAISE EXCEPTION 'cut: % %', v, n; END IF;
+  UPDATE crm_webhook_events SET received_at = now() - interval '15 days' WHERE connection_id = c.id AND processed_at IS NULL;
+  SELECT count(*) INTO m FROM crm_webhook_events WHERE connection_id = c.id AND processed_at IS NULL;
+  v := purge_crm_sync(a, now(), 1000);
+  IF m = 0 OR (v->>'webhook_events')::int <> m THEN RAISE EXCEPTION 'an unread delivery stays for ever: % %', v, m; END IF;
+
+  -- rights
+  FOREACH t IN ARRAY ARRAY['crm_webhook_safe_headers(text, jsonb)', 'crm_store_webhook_events(text, uuid, jsonb)',
+      'crm_claim_webhook_events(text, uuid, integer)', 'crm_finish_webhook_events(text, uuid, jsonb)', 'crm_webhook_queue_jobs()',
+      'crm_stage_records(text, uuid, uuid, text, jsonb)', 'crm_set_links_deleted(text, uuid, uuid, text, text[], boolean)',
+      'crm_move_link(text, uuid, uuid, text, text, text)', 'crm_set_webhook_secret(text, uuid, text)',
+      'crm_clear_connection_secret(text, uuid)', 'purge_crm_sync(text, timestamptz, integer)'] LOOP
+    IF has_function_privilege('anon', 'public.' || t, 'EXECUTE') OR has_function_privilege('authenticated', 'public.' || t, 'EXECUTE')
+       OR NOT has_function_privilege('service_role', 'public.' || t, 'EXECUTE') THEN RAISE EXCEPTION 'rights of %', t; END IF;
+    SELECT count(*) INTO n FROM pg_proc p WHERE p.oid = to_regprocedure('public.' || t) AND p.prosecdef
+       AND p.proconfig @> ARRAY['search_path=public, pg_temp'];
+    IF n <> 1 THEN RAISE EXCEPTION 'security of %', t; END IF;
+  END LOOP;
+  RAISE NOTICE '506 contract passed';
+END $$;
+ROLLBACK;
