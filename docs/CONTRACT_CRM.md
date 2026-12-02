@@ -512,6 +512,12 @@ Note (DB): `tombstoned_at` above is not in 482 (9.2 item 2: it comes with the pu
 3. The job function names and signatures are LANE I's (section 8); the DB draft's `enqueue_crm_job`, `claim_crm_jobs`, `finish_crm_job` and the status `cancelled` are dropped.
 4. `crm_exports` and `crm_import_created` of the DB draft are dropped for `crm_imports` (483) and the undo through `crm_external_ids`.
 
+### 9.3 The D33 guard in SQL (474)
+Sellton's automation never changes the stage, the owner or the main person of a deal linked to Pipedrive or HubSpot, and a reply never closes it (Pipedrive plan D33, kept by the A to Z plan 7.4; Modal's half is `crm_core/sync_guard.py`, selltonai-modal #706).
+- `crm_deal_is_synced(p_organization_id, p_deal_id) returns boolean`: a `crm_external_ids` row with `object = 'deal'`, `sellton_id` = the deal, `remote_deleted_at` null, on a `crm_connections` row of provider `pipedrive` or `hubspot` whose status is not `disconnected`. CSV imports are never linked.
+- `crm_sync_guard_record(deal, change, contact_id, title) returns boolean`: one `deal_activities` row, type `decision`, metadata `{reason: crm_sync_guard, change}`, `source_event_key` `crm_sync_guard:<change>:<deal id>` (Modal's key, so a change is recorded once whichever side meets it first); on its first write one task for the deal owner (`nurture_reminder`, pending, title "Check in your CRM: <deal>", metadata `{source, reason, change, no_draft: true, deal_id}`). Changes: Modal `aged_close`, `main_contact`, `owner`; SQL `reply_close`, `stage`, `main_contact`, `owner`. Words proposed (COPY.md through lane W): `crm_sync_guard_title(change, name)`.
+- `project_contact_to_crm_deal` (474 on 462's body): on a linked deal a no does not replace the main person and does not close the deal (a `reply_no` row with `crm_synced: true` stays, so 457's details answer `kept_open`); a positive contact stage does not move the stage and does not fill an empty owner. A company with no open deal still gets a new one.
+
 ## 10. Hooks between lanes (plan 10.1)
 | Hook | From | To | Shape |
 |---|---|---|---|
