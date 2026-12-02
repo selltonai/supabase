@@ -150,3 +150,4 @@ migrations/next-release/479_crm-renewal-date-on-win.sql
 migrations/next-release/500_crm-pipeline-report-no-jit.sql
 migrations/next-release/484_crm-mailboxes.sql
 migrations/next-release/487_crm-mailbox-inbound.sql
+migrations/next-release/501_crm-pipedrive-users-maps-connect.sql
