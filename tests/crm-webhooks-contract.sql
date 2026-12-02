@@ -12,7 +12,7 @@ DO $$
 DECLARE
   a text := 'crm-wh-a'; b text := 'crm-wh-b';
   c crm_connections; e crm_webhook_events; co uuid; co2 uuid; pl uuid; d uuid; d2 uuid; n integer; m integer; t text;
-  v jsonb; v_run uuid; j crm_jobs; x crm_external_ids; big text;
+  v jsonb; v_run uuid; v_run2 uuid; v_contact uuid; j crm_jobs; x crm_external_ids; big text;
 BEGIN
   -- the registry: one connector's own headers; a credential header is refused
   INSERT INTO crm_providers (provider, display_name, is_crm, webhook_headers)
@@ -198,11 +198,13 @@ BEGIN
      THEN RAISE EXCEPTION 'a second merge'; END IF;
   -- a merged away link is never alive again
   IF crm_set_links_deleted(a, c.id, v_run, 'deal', ARRAY['r1'], false) <> 0 THEN RAISE EXCEPTION 'a merged link came back'; END IF;
-  -- both linked to different records: the survivor's record wins, one issue names the other
+  -- both linked to different records: each link stays at its own record, one issue names the one left without a live link
   INSERT INTO crm_external_ids (organization_id, connection_id, object, sellton_id, remote_id, field_hash)
   VALUES (a, c.id, 'company', co, 'o1', 'h'), (a, c.id, 'company', co2, 'o2', 'h'), (a, c.id, 'company', co, 'o3', 'h');
   t := crm_move_link(a, c.id, v_run, 'company', 'o1', 'o2');
-  SELECT count(*) INTO n FROM crm_external_ids WHERE connection_id = c.id AND object = 'company' AND remote_id IN ('o1', 'o2') AND sellton_id = co2;
+  SELECT count(*) INTO n FROM crm_external_ids WHERE connection_id = c.id AND object = 'company'
+     AND ((remote_id = 'o1' AND sellton_id = co AND merged_into_remote_id = 'o2' AND remote_deleted_at IS NOT NULL)
+       OR (remote_id = 'o2' AND sellton_id = co2 AND merged_into_remote_id IS NULL AND remote_deleted_at IS NULL));
   SELECT count(*) INTO m FROM crm_sync_issues WHERE connection_id = c.id AND kind = 'merged' AND remote_id = 'o1' AND sellton_id = co AND reason = 'merged_into=o2';
   IF t <> 'joined' OR n <> 2 OR m <> 1 THEN RAISE EXCEPTION 'joined: % % %', t, n, m; END IF;
   -- both linked to one record: no issue
@@ -218,6 +220,82 @@ BEGIN
      THEN RAISE EXCEPTION 'tombstones'; END IF;
   SELECT count(*) INTO n FROM companies WHERE id IN (co, co2);
   IF n <> 2 THEN RAISE EXCEPTION 'a merge touched a company'; END IF;
+  -- two linked deals merged (second review 1): the merged-away deal is never made again there and stays under D33, also in
+  -- the list of aged deals
+  INSERT INTO companies (organization_id, name) VALUES (a, 'Acme Hook Three') RETURNING id INTO co2;
+  SELECT q.deal_id INTO d2 FROM crm_sync_deals(a, c.id, v_run, jsonb_build_array(jsonb_build_object(
+    'key', 'm2', 'company_id', co2, 'pipeline_id', pl, 'status', 'open', 'name', 'Two'))) q;
+  INSERT INTO deals (organization_id, company_id, name, stage, pipeline_id, source_kind, created_at)
+  SELECT a, co3.id, 'Three', 'LEAD', pl, 'play', now()
+    FROM (SELECT id FROM companies WHERE organization_id = a AND id NOT IN (co, co2) LIMIT 1) co3 RETURNING id INTO d;
+  UPDATE crm_connections SET settings = settings || jsonb_build_object('push_pipeline_id', pl), created_at = now() - interval '1 day' WHERE id = c.id;
+  INSERT INTO crm_external_ids (organization_id, connection_id, object, sellton_id, remote_id, field_hash) VALUES (a, c.id, 'deal', d, 'm1', 'h');
+  t := crm_move_link(a, c.id, v_run, 'deal', 'm1', 'm2');
+  IF t <> 'joined' OR NOT crm_deal_is_synced(a, d) OR NOT crm_deal_is_synced(a, d2) THEN RAISE EXCEPTION 'D33 after a merge of two deals: %', t; END IF;
+  UPDATE deals SET last_activity_at = now() - interval '2 years' WHERE id = d;
+  IF EXISTS (SELECT 1 FROM crm_aged_open_deals(ARRAY[a], now() - interval '1 year', 100, NULL, false) q WHERE q.id = d) THEN
+    RAISE EXCEPTION 'the aged close would take a merged-away deal'; END IF;
+  PERFORM crm_outbox_sweep(a, c.id, 100);
+  IF EXISTS (SELECT 1 FROM crm_sync_outbox o WHERE o.connection_id = c.id AND o.sellton_id = d AND o.operation = 'create') THEN
+    RAISE EXCEPTION 'a merged-away deal would be made again'; END IF;
+  -- chains (second review 5): what was merged into the one that goes follows it; a merge told late lands at the end of the
+  -- chain; the other way round changes nothing
+  INSERT INTO crm_external_ids (organization_id, connection_id, object, sellton_id, remote_id, field_hash)
+  SELECT a, c.id, 'company', gen_random_uuid(), q.r, 'h' FROM unnest(ARRAY['ch1', 'ch2', 'ch3', 'ch4']) AS q(r);
+  IF crm_move_link(a, c.id, v_run, 'company', 'ch1', 'ch2') <> 'joined' OR crm_move_link(a, c.id, v_run, 'company', 'ch2', 'ch3') <> 'joined'
+     OR crm_move_link(a, c.id, v_run, 'company', 'ch4', 'ch2') <> 'joined' OR crm_move_link(a, c.id, v_run, 'company', 'ch3', 'ch1') <> 'already'
+     THEN RAISE EXCEPTION 'chain'; END IF;
+  SELECT count(*) INTO n FROM crm_external_ids WHERE connection_id = c.id AND remote_id IN ('ch1', 'ch2', 'ch4') AND merged_into_remote_id = 'ch3'
+     AND remote_deleted_at IS NOT NULL;
+  SELECT count(*) INTO m FROM crm_external_ids WHERE connection_id = c.id AND remote_id = 'ch3' AND merged_into_remote_id IS NULL AND remote_deleted_at IS NULL;
+  IF n <> 3 OR m <> 1 THEN RAISE EXCEPTION 'chain end: % %', n, m; END IF;
+  -- an opt-out of one of two merged contacts holds for both, whichever side it was on, and through a chain
+  FOR t IN SELECT unnest(ARRAY['p1', 'p2', 'p3']) LOOP
+    INSERT INTO contacts (organization_id, name) VALUES (a, 'Merge ' || t) RETURNING id INTO v_contact;
+    INSERT INTO crm_external_ids (organization_id, connection_id, object, sellton_id, remote_id, field_hash) VALUES (a, c.id, 'person', v_contact, t, 'h');
+  END LOOP;
+  UPDATE contacts SET do_not_contact = true WHERE organization_id = a AND name = 'Merge p1';
+  UPDATE contacts SET unsubscribed_at = '2026-11-01T00:00:00Z' WHERE organization_id = a AND name = 'Merge p3';
+  PERFORM crm_move_link(a, c.id, v_run, 'person', 'p1', 'p2');
+  SELECT count(*) INTO n FROM contacts WHERE organization_id = a AND name = 'Merge p2' AND do_not_contact AND unsubscribed_at IS NULL;
+  IF n <> 1 THEN RAISE EXCEPTION 'the opt-out was lost in the merge'; END IF;
+  PERFORM crm_move_link(a, c.id, v_run, 'person', 'p2', 'p3');
+  SELECT count(*) INTO n FROM contacts WHERE organization_id = a AND name LIKE 'Merge p%' AND do_not_contact AND unsubscribed_at = '2026-11-01T00:00:00Z';
+  IF n <> 3 THEN RAISE EXCEPTION 'the opt-out was lost in the chain: %', n; END IF;
+  IF crm_carry_opt_out(a, ARRAY(SELECT id FROM contacts WHERE organization_id = a AND name LIKE 'Merge p%')) <> 0 THEN RAISE EXCEPTION 'carried twice'; END IF;
+  -- deleted or not must be said (second review 13)
+  BEGIN
+    PERFORM crm_set_links_deleted(a, c.id, v_run, 'deal', ARRAY['m1'], NULL);
+    RAISE EXCEPTION 'no answer was taken as restore';
+  EXCEPTION WHEN invalid_parameter_value THEN NULL;
+  END;
+  -- a job that cannot be queued does not take the delivery with it (second review 2)
+  INSERT INTO crm_jobs (organization_id, kind, payload, dedupe_key) SELECT b, 'webhook_process', '{}', 'webhook_process:' || c.id
+    WHERE NOT EXISTS (SELECT 1 FROM crm_jobs WHERE dedupe_key = 'webhook_process:' || c.id AND status IN ('waiting', 'running'));
+  UPDATE crm_jobs SET organization_id = b WHERE dedupe_key = 'webhook_process:' || c.id AND status IN ('waiting', 'running');
+  v := crm_store_webhook_events(a, c.id, '[{"raw":"{\"kept\":1}"}]');
+  IF (v->>'stored')::int <> 1 OR (v->>'job_queued')::boolean THEN RAISE EXCEPTION 'a queue fault: %', v; END IF;
+  DELETE FROM crm_jobs WHERE dedupe_key = 'webhook_process:' || c.id;
+  -- an event that killed five workers is given out alone, after the others (second review 11)
+  UPDATE crm_webhook_events SET processed_at = now(), outcome = 'ignored' WHERE connection_id = c.id AND processed_at IS NULL;
+  PERFORM crm_store_webhook_events(a, c.id, (SELECT jsonb_agg(jsonb_build_object('event_id', 'w' || g, 'object', 'deal', 'action', 'change', 'remote_id', 'w' || g)) FROM generate_series(1, 4) g));
+  UPDATE crm_webhook_events SET attempts = 5 WHERE connection_id = c.id AND event_id IN ('w1', 'w2');
+  SELECT array_to_string(array_agg(q.event_id ORDER BY q.event_id), ',') INTO t FROM crm_claim_webhook_events(a, c.id, 100) q;
+  IF t <> 'w3,w4' THEN RAISE EXCEPTION 'claimed with the worn ones: %', t; END IF;
+  SELECT array_to_string(array_agg(q.event_id), ',') INTO t FROM crm_claim_webhook_events(a, c.id, 100) q;
+  IF t <> 'w1' THEN RAISE EXCEPTION 'not alone: %', t; END IF;
+  UPDATE crm_webhook_events SET processed_at = now(), outcome = 'ignored' WHERE connection_id = c.id AND processed_at IS NULL;
+  -- the address of the receiver
+  PERFORM crm_set_webhook_url(a, c.id, 'https://x.example.com/hook?connection=1');
+  SELECT settings->>'webhook_url' INTO t FROM crm_connections WHERE id = c.id;
+  IF t <> 'https://x.example.com/hook?connection=1' THEN RAISE EXCEPTION 'url: %', t; END IF;
+  PERFORM crm_set_webhook_url(a, c.id, NULL);
+  IF EXISTS (SELECT 1 FROM crm_connections WHERE id = c.id AND settings ? 'webhook_url') THEN RAISE EXCEPTION 'url stayed'; END IF;
+  BEGIN
+    PERFORM crm_set_webhook_url(a, c.id, 'http://x');
+    RAISE EXCEPTION 'an address without https';
+  EXCEPTION WHEN invalid_parameter_value THEN NULL;
+  END;
   BEGIN
     PERFORM crm_move_link(a, c.id, v_run, 'deal', 'r9', 'r9');
     RAISE EXCEPTION 'merged into itself';
@@ -235,6 +313,10 @@ BEGIN
   PERFORM crm_clear_connection_secret(a, c.id);
   SELECT count(*) INTO n FROM crm_connections WHERE id = c.id AND webhook_secret_ciphertext IS NULL AND secret_ciphertext IS NULL;
   IF n <> 1 THEN RAISE EXCEPTION 'the password stayed'; END IF;
+  -- of a disconnected connection it is only taken away (second review 7)
+  PERFORM crm_set_webhook_secret(a, c.id, 'v1:c:d');
+  IF EXISTS (SELECT 1 FROM crm_connections WHERE id = c.id AND webhook_secret_ciphertext IS NOT NULL) THEN
+    RAISE EXCEPTION 'a disconnected connection took a password'; END IF;
   v := crm_store_webhook_events(a, c.id, '[{"raw":"late"}]');
   IF (v->>'stored')::int <> 0 OR (v->>'dropped')::int <> 1 OR crm_webhook_queue_jobs() <> 0 THEN RAISE EXCEPTION 'disconnected: %', v; END IF;
 
@@ -246,17 +328,63 @@ BEGIN
   v := purge_crm_sync(a, now(), 1000);
   SELECT count(*) INTO n FROM crm_webhook_events WHERE error_code = 'bad_payload' AND raw IS NULL;
   IF (v->>'raw_cut')::int <> 1 OR n <> 1 THEN RAISE EXCEPTION 'cut: % %', v, n; END IF;
+  -- a paused connection's unread event is kept 30 days
+  UPDATE crm_webhook_events SET processed_at = NULL, outcome = NULL, raw = NULL WHERE connection_id = c.id AND event_id IN ('w1', 'w2');
   UPDATE crm_webhook_events SET received_at = now() - interval '15 days' WHERE connection_id = c.id AND processed_at IS NULL;
   SELECT count(*) INTO m FROM crm_webhook_events WHERE connection_id = c.id AND processed_at IS NULL;
   v := purge_crm_sync(a, now(), 1000);
-  IF m = 0 OR (v->>'webhook_events')::int <> m THEN RAISE EXCEPTION 'an unread delivery stays for ever: % %', v, m; END IF;
+  IF m = 0 OR (v->>'webhook_events')::int <> 0 THEN RAISE EXCEPTION 'an unread event went after 15 days: % %', v, m; END IF;
+  UPDATE crm_webhook_events SET received_at = now() - interval '31 days' WHERE connection_id = c.id AND processed_at IS NULL;
+  v := purge_crm_sync(a, now(), 1000);
+  IF (v->>'webhook_events')::int <> m THEN RAISE EXCEPTION 'an unread delivery stays for ever: % %', v, m; END IF;
+
+  -- what has ended goes after 30 days, nothing open and no audit row (second review 12)
+  DELETE FROM crm_jobs WHERE organization_id = a;
+  INSERT INTO crm_jobs (organization_id, kind, payload, dedupe_key, status, finished_at)
+  SELECT a, 'sync_run', '{}', 'pg' || g, CASE WHEN g % 2 = 0 THEN 'done' ELSE 'failed' END, now() - interval '31 days' FROM generate_series(1, 6) g;
+  INSERT INTO crm_jobs (organization_id, kind, payload, dedupe_key, status, finished_at) VALUES
+    (a, 'sync_run', '{}', 'pg-young', 'done', now() - interval '29 days'), (a, 'sync_run', '{}', 'pg-wait', 'waiting', now() - interval '99 days'),
+    (a, 'sync_run', '{}', 'pg-run', 'running', now() - interval '99 days');
+  INSERT INTO crm_sync_runs (organization_id, connection_id, mode, objects, status, finished_at) VALUES
+    (a, c.id, 'webhook', '{deal}', 'done', now() - interval '31 days') RETURNING id INTO v_run;
+  PERFORM crm_stage_records(a, c.id, v_run, 'deal', '[{"remote_id":"old1","raw_hash":"h","payload":{}},{"remote_id":"old2","raw_hash":"h","payload":{}}]');
+  UPDATE crm_sync_records SET resolved_at = now(), outcome = 'unchanged' WHERE run_id = v_run;
+  INSERT INTO crm_sync_runs (organization_id, connection_id, mode, objects, status, finished_at) VALUES
+    (a, c.id, 'webhook', '{deal}', 'done', now() - interval '29 days'), (a, c.id, 'poll', '{deal}', 'done', now() - interval '99 days'),
+    (a, c.id, 'webhook', '{deal}', 'running', now() - interval '99 days'), (a, c.id, 'webhook', '{company}', 'done', now() - interval '99 days');
+  PERFORM crm_stage_records(a, c.id, (SELECT id FROM crm_sync_runs WHERE connection_id = c.id AND objects = '{company}' AND mode = 'webhook'), 'deal', '[{"remote_id":"open1","raw_hash":"h","payload":{}}]');
+  INSERT INTO crm_sync_runs (organization_id, connection_id, mode, objects, status, finished_at) VALUES
+    (a, c.id, 'webhook', '{person}', 'done', now() - interval '99 days') RETURNING id INTO v_run2;
+  INSERT INTO crm_sync_audit (organization_id, connection_id, run_id, object, field, direction) VALUES (a, c.id, v_run2, 'deal', 'amount', 'push');
+  SELECT count(*) INTO m FROM crm_sync_audit;
+  v := purge_crm_ended(a, now(), 4);
+  IF v <> '{"jobs": 4, "webhook_staged": 2, "webhook_runs": 1}'::jsonb THEN RAISE EXCEPTION 'purge: %', v; END IF;
+  v := purge_crm_ended(a, now(), 4);
+  IF v <> '{"jobs": 2, "webhook_staged": 0, "webhook_runs": 0}'::jsonb THEN RAISE EXCEPTION 'purge 2: %', v; END IF;
+  SELECT count(*) INTO n FROM crm_jobs WHERE organization_id = a;
+  IF n <> 3 THEN RAISE EXCEPTION 'an open or young job went: %', n; END IF;
+  SELECT count(*) INTO n FROM crm_sync_audit WHERE run_id IS NOT NULL;
+  IF n <> m THEN RAISE EXCEPTION 'an audit row went or lost its run: % %', n, m; END IF;
+  IF EXISTS (SELECT 1 FROM crm_sync_runs WHERE id = v_run) OR NOT EXISTS (SELECT 1 FROM crm_sync_records WHERE remote_id = 'open1')
+     THEN RAISE EXCEPTION 'runs'; END IF;
+  UPDATE crm_jobs SET finished_at = now() - interval '31 days' WHERE dedupe_key = 'pg-young';
+  n := purge_crm_ended_all();
+  IF n < 1 OR EXISTS (SELECT 1 FROM crm_jobs WHERE dedupe_key = 'pg-young') THEN RAISE EXCEPTION 'purge all'; END IF;
+  BEGIN
+    PERFORM purge_crm_ended(a, now() + interval '90 days', 10);
+    RAISE EXCEPTION 'a time ahead was taken';
+  EXCEPTION WHEN invalid_parameter_value THEN NULL;
+  END;
 
   -- rights
   FOREACH t IN ARRAY ARRAY['crm_webhook_safe_headers(text, jsonb)', 'crm_store_webhook_events(text, uuid, jsonb)',
       'crm_claim_webhook_events(text, uuid, integer)', 'crm_finish_webhook_events(text, uuid, jsonb)', 'crm_webhook_queue_jobs()',
       'crm_stage_records(text, uuid, uuid, text, jsonb)', 'crm_set_links_deleted(text, uuid, uuid, text, text[], boolean)',
       'crm_move_link(text, uuid, uuid, text, text, text)', 'crm_set_webhook_secret(text, uuid, text)',
-      'crm_clear_connection_secret(text, uuid)', 'purge_crm_sync(text, timestamptz, integer)'] LOOP
+      'crm_clear_connection_secret(text, uuid)', 'purge_crm_sync(text, timestamptz, integer)',
+      'crm_carry_opt_out(text, uuid[])', 'crm_set_webhook_url(text, uuid, text)', 'purge_crm_ended(text, timestamptz, integer)',
+      'purge_crm_ended_all(integer)', 'crm_deal_is_synced(text, uuid)',
+      'crm_aged_open_deals(text[], timestamptz, integer, uuid, boolean)'] LOOP
     IF has_function_privilege('anon', 'public.' || t, 'EXECUTE') OR has_function_privilege('authenticated', 'public.' || t, 'EXECUTE')
        OR NOT has_function_privilege('service_role', 'public.' || t, 'EXECUTE') THEN RAISE EXCEPTION 'rights of %', t; END IF;
     SELECT count(*) INTO n FROM pg_proc p WHERE p.oid = to_regprocedure('public.' || t) AND p.prosecdef
