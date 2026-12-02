@@ -143,6 +143,12 @@ WHERE d.organization_id LIKE 'org\_crmscale\_%';
 DROP TABLE crm_scale_plan;
 DELETE FROM public.crm_jobs j WHERE j.organization_id LIKE 'org\_crmscale\_%';
 
+-- The stage medians of every pipeline, as M's nightly job keeps them (468): without them pipeline_stage_stats is
+-- empty and the health and report reads would be measured on a table production never has empty.
+SELECT COUNT(public.refresh_crm_stage_stats(p.organization_id, p.id))
+FROM public.pipelines p
+WHERE p.organization_id LIKE 'org\_crmscale\_%';
+
 ANALYZE public.deals;
 ANALYZE public.deal_people;
 ANALYZE public.deal_activities;
@@ -152,6 +158,7 @@ ANALYZE public.contacts;
 ANALYZE public.company_contacts;
 ANALYZE public.pipelines;
 ANALYZE public.pipeline_stages;
+ANALYZE public.pipeline_stage_stats;
 
 SELECT
   (SELECT COUNT(*) FROM public.organization WHERE id LIKE 'org\_crmscale\_%') AS workspaces,

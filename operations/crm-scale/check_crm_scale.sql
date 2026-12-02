@@ -58,7 +58,10 @@ SELECT 'org_crmscale_0001'::TEXT AS big_org,
        (SELECT id FROM public.pipelines WHERE organization_id = 'org_crmscale_0001' AND is_default) AS big_pipeline,
        'org_crmscale_0500'::TEXT AS small_org,
        (SELECT id FROM public.pipelines WHERE organization_id = 'org_crmscale_0500' AND is_default) AS small_pipeline;
-ALTER TABLE crm_scale_ids ADD COLUMN big_stage UUID;
+ALTER TABLE crm_scale_ids ADD COLUMN big_stage UUID, ADD COLUMN won_deal UUID;
+-- The closed deal of check 16 is picked here, so its report is measured, not the pick.
+UPDATE crm_scale_ids SET won_deal = (SELECT d.id FROM public.deals d WHERE d.organization_id = big_org AND d.stage = 'WON'
+                                     ORDER BY d.id LIMIT 1);
 UPDATE crm_scale_ids SET big_stage = (SELECT s.id FROM public.pipeline_stages s WHERE s.pipeline_id = big_pipeline
                                       ORDER BY s.position LIMIT 1);
 
@@ -121,8 +124,7 @@ SELECT pg_temp.crm_scale_measure('pipeline report, 20,000-deal workspace, one ye
 SELECT pg_temp.crm_scale_measure('workspace cards, 20,000-deal workspace',
   FORMAT('SELECT public.crm_workspace_cards(%L)', big_org), 1000, 3) FROM crm_scale_ids;
 SELECT pg_temp.crm_scale_measure('deal report of one closed deal',
-  FORMAT('SELECT public.crm_deal_report(%L, (SELECT d.id FROM public.deals d WHERE d.organization_id = %L
-            AND d.stage = ''WON'' LIMIT 1))', big_org, big_org), 1000, 3) FROM crm_scale_ids;
+  FORMAT('SELECT public.crm_deal_report(%L, %L)', big_org, won_deal), 1000, 3) FROM crm_scale_ids;
 
 \o
 SELECT n, label, ms, budget_ms, full_scans, CASE WHEN ok THEN 'PASS' ELSE 'FAIL' END AS result
