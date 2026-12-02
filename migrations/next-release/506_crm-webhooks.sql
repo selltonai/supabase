@@ -17,13 +17,15 @@
 --                 password, sealed like the token (481), so a webhook the remote dropped is made again with it.
 --              6. purge_crm_sync (502): the raw text of a delivery that could not be read goes after 3 days, the row
 --                 after 14 as before, one nobody has read after 30. purge_crm_ended with purge_crm_ended_all (pg_cron,
---                 daily 03:23 UTC): done and failed jobs, and webhook runs with their staged rows, 30 days after they
---                 ended, at most 5,000 of each a workspace and day. No audit row and nothing open is deleted.
+--                 every 5 minutes from 03:03 to 03:58 UTC, at most 5 seconds each): done and failed jobs, and webhook runs
+--                 with their staged rows, 30 days after they ended. No audit row and nothing open is deleted.
 --              7. A merge of two records Sellton keeps apart (second review, finding 1): the merged-away link stays at its
 --                 own Sellton record, marked merged and deleted there, so that record is never made again there; a merged
 --                 link still counts as synced for D33 (crm_deal_is_synced, crm_aged_open_deals: 505's bodies, one condition
 --                 more). This changes D23's sentence "A merge points both Pipedrive ids at the surviving Sellton record"
---                 for that one case. An opt-out of either contact holds for both (crm_carry_opt_out).
+--                 for that one case. An opt-out of either contact holds for both: at the merge (crm_carry_opt_out), and
+--                 whenever it is set or taken off later (a trigger on contacts, crm_share_opt_out; second recheck N2, N3).
+--              8. crm_sync_records.skip_tries: the tries of a skipped record outlive the payload.
 --            The cap of 256 KB: a delivery carries one record or a list of ids. 256 KB holds a record of 400 fields of
 --            640 bytes; a claim of 100 deliveries at the cap is 25 MB in one worker call. A larger one is ended
 --            'ignored' (raw_too_large) without its text; the hourly poll reads the change.
@@ -293,6 +295,10 @@ END;
 $$;
 
 -- 3. Staging without a cursor, and the links of a delete and a merge ------------------------------------------------------
+ALTER TABLE public.crm_sync_records ADD COLUMN IF NOT EXISTS skip_tries integer;
+COMMENT ON COLUMN public.crm_sync_records.skip_tries IS
+  'Of a row that was read again because an earlier one was skipped: the how-manieth time (the payload is cut after 14 days, this stays; 507 crm_skipped_to_retry).';
+
 CREATE OR REPLACE FUNCTION public.crm_stage_records(
   p_organization_id text,
   p_connection_id   uuid,
@@ -316,9 +322,10 @@ BEGIN
     RAISE EXCEPTION 'crm_stage_records: no such run in this workspace' USING ERRCODE = 'P0002';
   END IF;
   INSERT INTO public.crm_sync_records (organization_id, connection_id, run_id, object, remote_id, email_norm,
-                                       domain_norm, linkedin_norm, raw_hash, payload)
+                                       domain_norm, linkedin_norm, raw_hash, payload, skip_tries)
   SELECT p_organization_id, p_connection_id, p_run_id, p_object, e->>'remote_id', NULLIF(e->>'email_norm', ''),
-         NULLIF(e->>'domain_norm', ''), NULLIF(e->>'linkedin_norm', ''), e->>'raw_hash', e->'payload'
+         NULLIF(e->>'domain_norm', ''), NULLIF(e->>'linkedin_norm', ''), e->>'raw_hash', e->'payload',
+         CASE WHEN jsonb_typeof(e->'payload'->'skip_tries') = 'number' THEN (e->'payload'->>'skip_tries')::integer END
     FROM jsonb_array_elements(p_rows) AS e;
   GET DIAGNOSTICS v_count = ROW_COUNT;
   RETURN v_count;
@@ -373,7 +380,8 @@ END;
 $$;
 
 -- A person who opted out in one of these contacts opted out in all of them (one human, merged by the remote): Do Not Contact
--- and the unsubscribe are set, never cleared. Answers the contacts changed.
+-- and the unsubscribe are set, never cleared. Called once, at the merge; what is set or taken off later goes by the trigger
+-- below. Answers the contacts changed.
 CREATE OR REPLACE FUNCTION public.crm_carry_opt_out(
   p_organization_id text,
   p_contact_ids     uuid[]
@@ -403,6 +411,66 @@ $$;
 
 CREATE INDEX IF NOT EXISTS idx_crm_external_ids_merged
   ON public.crm_external_ids (connection_id, object, merged_into_remote_id) WHERE merged_into_remote_id IS NOT NULL;
+
+-- Contacts that are one human (merged by the remote) are opted out together and taken off together, whoever writes it: the
+-- app, a person, the reply that takes its "no" back, or a pull. The write itself carries it, nothing comes back later to set a
+-- flag somebody took off. What the write changed is carried (Do Not Contact, the unsubscribe), each by itself; a twin that has
+-- it already is not written, which ends the round. A lock or a deadlock fails the write (it is tried again); any other fault of
+-- a twin never loses the opt-out that is being written.
+CREATE OR REPLACE FUNCTION public.crm_share_opt_out()
+RETURNS trigger
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = public, pg_temp
+AS $$
+DECLARE
+  v_stop boolean := COALESCE(OLD.do_not_contact, false) <> COALESCE(NEW.do_not_contact, false);
+  v_left boolean := (OLD.unsubscribed_at IS NULL) <> (NEW.unsubscribed_at IS NULL);
+  v_twins uuid[];
+BEGIN
+  SELECT array_agg(DISTINCT t.sellton_id) INTO v_twins
+    FROM public.crm_external_ids m
+   CROSS JOIN LATERAL (
+     SELECT o.sellton_id FROM public.crm_external_ids o
+      WHERE o.connection_id = m.connection_id AND o.object = 'person'
+        AND o.remote_id = COALESCE(m.merged_into_remote_id, m.remote_id)
+     UNION ALL
+     SELECT o.sellton_id FROM public.crm_external_ids o
+      WHERE o.connection_id = m.connection_id AND o.object = 'person'
+        AND o.merged_into_remote_id = COALESCE(m.merged_into_remote_id, m.remote_id)
+   ) t
+   WHERE m.organization_id = NEW.organization_id AND m.object = 'person' AND m.sellton_id = NEW.id
+     AND t.sellton_id <> NEW.id;
+  IF v_twins IS NULL THEN
+    RETURN NULL;
+  END IF;
+  BEGIN
+    UPDATE public.contacts ct
+       SET do_not_contact = CASE WHEN v_stop THEN COALESCE(NEW.do_not_contact, false) ELSE ct.do_not_contact END,
+           unsubscribed_at = CASE WHEN NOT v_left THEN ct.unsubscribed_at
+                                  WHEN NEW.unsubscribed_at IS NULL THEN NULL
+                                  ELSE COALESCE(ct.unsubscribed_at, NEW.unsubscribed_at) END,
+           updated_at = now()
+     WHERE ct.organization_id = NEW.organization_id AND ct.id = ANY (v_twins)
+       AND ((v_stop AND COALESCE(ct.do_not_contact, false) <> COALESCE(NEW.do_not_contact, false))
+            OR (v_left AND (ct.unsubscribed_at IS NULL) <> (NEW.unsubscribed_at IS NULL)));
+  EXCEPTION
+    WHEN serialization_failure OR deadlock_detected OR lock_not_available OR query_canceled THEN
+      RAISE;
+    WHEN OTHERS THEN
+      RAISE WARNING 'crm_share_opt_out: contact % not shared: %', NEW.id, SQLSTATE;
+  END;
+  RETURN NULL;
+END;
+$$;
+
+DROP TRIGGER IF EXISTS trg_crm_share_opt_out ON public.contacts;
+CREATE TRIGGER trg_crm_share_opt_out
+  AFTER UPDATE OF do_not_contact, unsubscribed_at ON public.contacts
+  FOR EACH ROW
+  WHEN (COALESCE(OLD.do_not_contact, false) <> COALESCE(NEW.do_not_contact, false)
+        OR (OLD.unsubscribed_at IS NULL) <> (NEW.unsubscribed_at IS NULL))
+  EXECUTE FUNCTION public.crm_share_opt_out();
 
 -- The remote merged p_from into p_into. The survivor is the record of p_into when that is linked; else the record of p_from,
 -- whose link is copied to p_into (no hash: the next read writes it). A survivor that was merged on is followed to its end, and
@@ -726,7 +794,9 @@ $$;
 
 -- What has ended and nobody reads any more, 30 days after it ended, at most p_batch rows of each table a call: done and
 -- failed jobs (not one an import names); webhook runs with their staged rows (a run of which a staged row was never
--- resolved stays, and so does one an audit row names). Never a waiting or running row, never an audit row.
+-- resolved stays, and so does one an audit row names; a row that came after a skipped row of its record stays with it, or the
+-- old skip would be the newest again); attempts of a create (507) whose record is linked, or whose connection ended. Never a
+-- waiting or running row, never an audit row.
 CREATE INDEX IF NOT EXISTS idx_crm_jobs_ended
   ON public.crm_jobs (organization_id, finished_at) WHERE status IN ('done', 'failed');
 CREATE INDEX IF NOT EXISTS idx_crm_sync_runs_webhook_ended
@@ -734,6 +804,9 @@ CREATE INDEX IF NOT EXISTS idx_crm_sync_runs_webhook_ended
 -- the foreign keys of what is deleted
 CREATE INDEX IF NOT EXISTS idx_crm_sync_records_run ON public.crm_sync_records (run_id);
 CREATE INDEX IF NOT EXISTS idx_crm_sync_audit_run ON public.crm_sync_audit (run_id) WHERE run_id IS NOT NULL;
+CREATE INDEX IF NOT EXISTS idx_crm_imports_job ON public.crm_imports (job_id) WHERE job_id IS NOT NULL;
+CREATE INDEX IF NOT EXISTS idx_crm_imports_run ON public.crm_imports (run_id) WHERE run_id IS NOT NULL;
+CREATE INDEX IF NOT EXISTS idx_crm_sync_cursors_run ON public.crm_sync_cursors (run_id) WHERE run_id IS NOT NULL;
 
 CREATE OR REPLACE FUNCTION public.purge_crm_ended(
   p_organization_id text,
@@ -747,7 +820,7 @@ AS $$
 DECLARE
   v_batch integer := LEAST(GREATEST(COALESCE(p_batch, 5000), 1), 50000);
   v_before timestamptz := p_now - interval '30 days';
-  v_jobs integer; v_staged integer; v_runs integer;
+  v_jobs integer; v_staged integer; v_runs integer; v_attempts integer := 0;
 BEGIN
   IF NULLIF(btrim(p_organization_id), '') IS NULL OR p_now IS NULL OR p_now > now() + interval '1 minute' THEN
     RAISE EXCEPTION 'purge_crm_ended: a workspace and a time that is not ahead are required' USING ERRCODE = '22023';
@@ -764,6 +837,9 @@ BEGIN
       JOIN public.crm_sync_records r ON r.run_id = w.id AND r.resolved_at IS NOT NULL
      WHERE w.organization_id = p_organization_id AND w.mode = 'webhook' AND w.status IN ('done', 'failed')
        AND w.finished_at < v_before
+       AND NOT EXISTS (SELECT 1 FROM public.crm_sync_records s
+                        WHERE s.connection_id = r.connection_id AND s.object = r.object AND s.remote_id = r.remote_id
+                          AND s.id < r.id AND s.skip_reason IS NOT NULL)
      LIMIT v_batch);
   GET DIAGNOSTICS v_staged = ROW_COUNT;
 
@@ -775,36 +851,60 @@ BEGIN
        AND NOT EXISTS (SELECT 1 FROM public.crm_sync_audit a WHERE a.run_id = x.id)
      ORDER BY x.finished_at LIMIT v_batch);
   GET DIAGNOSTICS v_runs = ROW_COUNT;
-  RETURN jsonb_build_object('jobs', v_jobs, 'webhook_staged', v_staged, 'webhook_runs', v_runs);
+
+  IF to_regclass('public.crm_create_attempts') IS NOT NULL THEN   -- 507's
+    EXECUTE $q$
+      DELETE FROM public.crm_create_attempts a
+       WHERE a.organization_id = $1 AND a.started_at < $2
+         AND (EXISTS (SELECT 1 FROM public.crm_external_ids x
+                       WHERE x.connection_id = a.connection_id AND x.organization_id = $1 AND x.object = a.object
+                         AND x.sellton_id = a.sellton_id)
+              OR EXISTS (SELECT 1 FROM public.crm_connections c
+                          WHERE c.id = a.connection_id AND c.status = 'disconnected' AND c.disconnected_at < $2))
+    $q$ USING p_organization_id, v_before;
+    GET DIAGNOSTICS v_attempts = ROW_COUNT;
+  END IF;
+  RETURN jsonb_build_object('jobs', v_jobs, 'webhook_staged', v_staged, 'webhook_runs', v_runs, 'create_attempts', v_attempts);
 END;
 $$;
 
--- Every workspace, one batch each; the faults of one never stop the others. Daily by pg_cron.
-CREATE OR REPLACE FUNCTION public.purge_crm_ended_all(p_batch integer DEFAULT 5000)
+-- Every workspace, batch after batch in turn until nothing is left or p_seconds are over (one transaction stays short, the
+-- next run goes on); the faults of one never stop the others. Every five minutes of one hour of the night by pg_cron.
+CREATE OR REPLACE FUNCTION public.purge_crm_ended_all(p_batch integer DEFAULT 1000, p_seconds numeric DEFAULT 5)
 RETURNS integer
 LANGUAGE plpgsql
 SECURITY DEFINER
 SET search_path = public, pg_temp
 AS $$
 DECLARE
+  v_until timestamptz := clock_timestamp() + make_interval(secs => LEAST(GREATEST(COALESCE(p_seconds, 5), 0), 60));
+  v_orgs text[];
+  v_more text[];
   v_org text;
   v_count integer := 0;
+  v_done integer;
 BEGIN
-  FOR v_org IN
-    SELECT o.id FROM public.organization o
-     WHERE EXISTS (SELECT 1 FROM public.crm_jobs j
-                    WHERE j.organization_id = o.id AND j.status IN ('done', 'failed')
-                      AND j.finished_at < now() - interval '30 days')
-        OR EXISTS (SELECT 1 FROM public.crm_sync_runs w
-                    WHERE w.organization_id = o.id AND w.mode = 'webhook' AND w.status IN ('done', 'failed')
-                      AND w.finished_at < now() - interval '30 days')
-  LOOP
-    BEGIN
-      PERFORM public.purge_crm_ended(v_org, now(), p_batch);
-      v_count := v_count + 1;
-    EXCEPTION WHEN OTHERS THEN
-      RAISE WARNING 'purge_crm_ended_all: % %', SQLSTATE, SQLERRM;
-    END;
+  SELECT array_agg(o.id ORDER BY random()) INTO v_orgs FROM public.organization o
+   WHERE EXISTS (SELECT 1 FROM public.crm_jobs j
+                  WHERE j.organization_id = o.id AND j.status IN ('done', 'failed')
+                    AND j.finished_at < now() - interval '30 days')
+      OR EXISTS (SELECT 1 FROM public.crm_sync_runs w
+                  WHERE w.organization_id = o.id AND w.mode = 'webhook' AND w.status IN ('done', 'failed')
+                    AND w.finished_at < now() - interval '30 days');
+  v_count := COALESCE(cardinality(v_orgs), 0);
+  WHILE COALESCE(cardinality(v_orgs), 0) > 0 LOOP
+    v_more := '{}'::text[];
+    FOREACH v_org IN ARRAY v_orgs LOOP
+      BEGIN
+        SELECT sum(e.value::integer) INTO v_done
+          FROM jsonb_each_text(public.purge_crm_ended(v_org, now(), p_batch)) e;
+        IF v_done > 0 THEN v_more := v_more || v_org; END IF;
+      EXCEPTION WHEN OTHERS THEN
+        RAISE WARNING 'purge_crm_ended_all: % %', SQLSTATE, SQLERRM;
+      END;
+      IF clock_timestamp() >= v_until THEN RETURN v_count; END IF;
+    END LOOP;
+    v_orgs := v_more;
   END LOOP;
   RETURN v_count;
 END;
@@ -830,7 +930,8 @@ BEGIN
     'public.crm_deal_is_synced(text, uuid)',
     'public.crm_aged_open_deals(text[], timestamptz, integer, uuid, boolean)',
     'public.purge_crm_ended(text, timestamptz, integer)',
-    'public.purge_crm_ended_all(integer)',
+    'public.purge_crm_ended_all(integer, numeric)',
+    'public.crm_share_opt_out()',
     'public.crm_clear_connection_secret(text, uuid)',
     'public.purge_crm_sync(text, timestamptz, integer)'
   ] LOOP
@@ -855,7 +956,7 @@ BEGIN
   IF EXISTS (SELECT 1 FROM cron.job WHERE jobname = 'sellton-crm-purge-ended') THEN
     PERFORM cron.unschedule('sellton-crm-purge-ended');
   END IF;
-  PERFORM cron.schedule('sellton-crm-purge-ended', '23 3 * * *',
+  PERFORM cron.schedule('sellton-crm-purge-ended', '3-58/5 3 * * *',
                         $cron$SELECT public.purge_crm_ended_all();$cron$);
 END;
 $$;
