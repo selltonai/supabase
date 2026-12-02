@@ -143,3 +143,6 @@ migrations/next-release/485_crm-csv-import-deals-and-undo.sql
 migrations/next-release/473_crm-board-writes.sql
 migrations/next-release/474_crm-sync-guard.sql
 migrations/next-release/475_crm-next-nurture-writes.sql
+migrations/next-release/476_crm-deal-health-writes.sql
+migrations/next-release/477_crm-usage-limits.sql
+migrations/next-release/478_crm-expected-close-activity.sql
