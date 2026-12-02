@@ -396,4 +396,228 @@ BEGIN
   END LOOP;
   RAISE NOTICE '503 contract passed';
 END $$;
+
+-- Key presence (9.6): on a record that exists an absent key leaves Sellton's value, a null empties it where the column
+-- allows (else leaves it); what a create needs; a named deal of another connection, or a tombstoned one, is refused.
+DO $$
+DECLARE
+  a text := 'crm-pd3-k'; c crm_connections; c2 crm_connections; v_run uuid; r record; v jsonb; n integer; nm text;
+  p1 uuid; p2 uuid; s1 uuid; s2 uuid; s3 uuid; co1 uuid; co2 uuid; ct1 uuid; ct2 uuid; l1 uuid; l2 uuid; o1 uuid; o2 uuid;
+  d1 uuid; d2 uuid; d3 uuid; d4 uuid; d5 uuid; d deals; e deals; o offers; st pipeline_stages; b jsonb; t text;
+BEGIN
+  INSERT INTO organization(id) VALUES (a);
+  INSERT INTO user_organizations(user_id, organization_id, role) VALUES ('pd3-u1', a, 'org:admin'), ('pd3-u2', a, 'org:member');
+  c := crm_connect(a, 'pipedrive', '8101', 'api_token', '{}', 'pd3-u1');
+  c2 := crm_connect(a, 'hubspot', '8102', 'oauth', '{}', 'pd3-u1');
+  UPDATE crm_connections SET status = 'active' WHERE id IN (c.id, c2.id);
+  INSERT INTO crm_sync_runs (organization_id, connection_id, mode, objects) VALUES (a, c.id, 'first_import', ARRAY['deal']) RETURNING id INTO v_run;
+
+  -- pipelines: the name is needed; active and sort_order have defaults; a pipeline that exists is never written
+  SELECT x.pipeline_id INTO p1 FROM crm_sync_pipelines(a, '[{"key":"1","name":"K one"}]', c.id) x;
+  SELECT x.skip_reason INTO nm FROM crm_sync_pipelines(a, '[{"key":"2","sort_order":4}]', c.id) x;
+  IF nm IS DISTINCT FROM 'no_name' OR NOT EXISTS (SELECT 1 FROM pipelines WHERE id = p1 AND state = 'active' AND sort_order = 0) THEN RAISE EXCEPTION 'k pipelines: %', nm; END IF;
+  UPDATE pipelines SET sort_order = 7, state = 'closed_to_new', closed_to_new_at = now() WHERE id = p1;
+  PERFORM crm_sync_pipelines(a, '[{"key":"1","name":"K one","sort_order":1,"active":true}]', c.id);
+  IF NOT EXISTS (SELECT 1 FROM pipelines WHERE id = p1 AND state = 'closed_to_new' AND sort_order = 7) THEN RAISE EXCEPTION 'k: a pipeline taken again was written'; END IF;
+  UPDATE pipelines SET state = 'active', closed_to_new_at = NULL WHERE id = p1;
+  INSERT INTO crm_external_ids (organization_id, connection_id, object, sellton_id, remote_id) VALUES (a, c.id, 'pipeline', p1, '1');
+  SELECT x.pipeline_id INTO p2 FROM crm_sync_pipelines(a, '[{"key":"3","name":"K two"}]', c.id) x;
+
+  -- stages: pipeline_id, name, position, meaning needed for a new one; linked: absent or null name and position stay
+  SELECT jsonb_object_agg(x.key, to_jsonb(x)) INTO v FROM crm_sync_pipeline_stages(a, jsonb_build_array(
+    jsonb_build_object('key', '1', 'pipeline_id', p1, 'name', 'First', 'position', 0, 'meaning', 'lead'),
+    jsonb_build_object('key', '2', 'pipeline_id', p1, 'name', 'Second', 'position', 1, 'meaning', 'presentation'),
+    jsonb_build_object('key', '3', 'pipeline_id', p2, 'name', 'Other', 'position', 0, 'meaning', 'lead'),
+    jsonb_build_object('key', '4', 'pipeline_id', p1, 'position', 2, 'meaning', 'lead'),
+    jsonb_build_object('key', '5', 'pipeline_id', p1, 'name', 'No place', 'meaning', 'lead'),
+    jsonb_build_object('key', '6', 'pipeline_id', p1, 'name', 'No meaning', 'position', 2),
+    jsonb_build_object('key', '7', 'name', 'No pipeline', 'position', 2, 'meaning', 'lead'))) x;
+  s1 := (v->'1'->>'stage_id')::uuid; s2 := (v->'2'->>'stage_id')::uuid; s3 := (v->'3'->>'stage_id')::uuid;
+  IF (v->'4'->>'skip_reason' LIKE 'refused:23502%') IS NOT TRUE OR (v->'5'->>'skip_reason' LIKE 'refused:23502%') IS NOT TRUE OR (v->'6'->>'skip_reason' LIKE 'refused:23%') IS NOT TRUE
+     OR v->'7'->>'skip_reason' IS DISTINCT FROM 'pipeline_not_found' THEN RAISE EXCEPTION 'k new stages: %', v; END IF;
+  FOREACH b IN ARRAY ARRAY['{}', '{"name":null,"position":null}', '{"name":" ","meaning":"agreement","probability":1}']::jsonb[] LOOP
+    SELECT x.skip_reason INTO nm FROM crm_sync_pipeline_stages(a, jsonb_build_array(jsonb_build_object('key', '2', 'pipeline_id', p1, 'stage_id', s2) || b)) x;
+    SELECT * INTO st FROM pipeline_stages WHERE id = s2;
+    IF nm IS NOT NULL OR st.name IS DISTINCT FROM 'Second' OR st.position IS DISTINCT FROM 1 OR st.meaning IS DISTINCT FROM 'presentation' OR st.probability IS DISTINCT FROM 50 THEN RAISE EXCEPTION 'k stage %: % %', b, nm, to_jsonb(st); END IF;
+  END LOOP;
+  PERFORM crm_sync_pipeline_stages(a, jsonb_build_array(jsonb_build_object('key', '2', 'pipeline_id', p1, 'stage_id', s2, 'name', 'Renamed')));
+  PERFORM crm_sync_pipeline_stages(a, jsonb_build_array(jsonb_build_object('key', '2', 'pipeline_id', p1, 'stage_id', s2, 'position', 4)));
+  SELECT * INTO st FROM pipeline_stages WHERE id = s2;
+  IF st.name IS DISTINCT FROM 'Renamed' OR st.position IS DISTINCT FROM 4 THEN RAISE EXCEPTION 'k stage one key at a time: %', to_jsonb(st); END IF;
+  SELECT x.stage_id::text INTO nm FROM crm_sync_pipeline_stages(a, jsonb_build_array(jsonb_build_object('key', '1', 'pipeline_id', p1, 'name', 'First', 'meaning', 'lead'))) x;
+  IF nm IS DISTINCT FROM s1::text OR (SELECT position FROM pipeline_stages WHERE id = s1) IS DISTINCT FROM 0 THEN RAISE EXCEPTION 'k: the left-over stage lost its place'; END IF;
+
+  -- offers: the name is needed; linked: each of price, currency, is_active alone
+  SELECT jsonb_object_agg(x.key, to_jsonb(x)) INTO v FROM crm_sync_offers(a, '[{"key":"1","name":"K seat","price":"15","currency":"USD"},{"key":"2","name":"K free"},{"key":"3","price":"1","currency":"USD"}]') x;
+  o1 := (v->'1'->>'offer_id')::uuid; o2 := (v->'2'->>'offer_id')::uuid;
+  IF (v->'3'->>'skip_reason' LIKE 'refused:23502%') IS NOT TRUE OR NOT (SELECT is_active FROM offers WHERE id = o2) THEN RAISE EXCEPTION 'k new offers: %', v; END IF;
+  UPDATE offers SET is_active = false WHERE id = o1;
+  b := jsonb_build_object('key', '1', 'offer_id', o1);
+  FOR r IN SELECT * FROM (VALUES
+      (1, '{}', 15::numeric, 'USD', false), (2, '{"name":"Other name"}', 15, 'USD', false),
+      (3, '{"currency":null}', 15, 'USD', false), (4, '{"is_active":null}', 15, 'USD', false),
+      (5, '{"is_active":true}', 15, 'USD', true), (6, '{"currency":"eur"}', 15, 'EUR', true), (7, '{"price":"20"}', 20, 'EUR', true),
+      (8, '{"price":null}', NULL, 'EUR', true), (9, '{"currency":"GBP"}', NULL, 'GBP', true), (10, '{"currency":null}', NULL, NULL, true),
+      (11, '{"price":"3","currency":"usd"}', 3, 'USD', true), (12, '{"price":null,"currency":"EUR"}', NULL, NULL, true)) q(i, j, price, cur, act) ORDER BY 1 LOOP
+    SELECT x.skip_reason INTO nm FROM crm_sync_offers(a, jsonb_build_array(b || r.j::jsonb)) x;
+    SELECT * INTO o FROM offers WHERE id = o1;
+    IF nm IS NOT NULL OR o.price IS DISTINCT FROM r.price OR o.currency IS DISTINCT FROM r.cur OR o.is_active IS DISTINCT FROM r.act OR o.name IS DISTINCT FROM 'K seat' THEN
+      RAISE EXCEPTION 'k offer %: % %', r.j, nm, to_jsonb(o); END IF;
+  END LOOP;
+  SELECT x.skip_reason INTO nm FROM crm_sync_offers(a, jsonb_build_array(b || '{"price":"3"}')) x;
+  IF (nm LIKE 'refused:23514%') IS NOT TRUE THEN RAISE EXCEPTION 'k: a price without any currency: %', nm; END IF;
+
+  -- labels: the name is needed; one that exists is never written
+  SELECT jsonb_object_agg(x.key, to_jsonb(x)) INTO v FROM crm_sync_deal_labels(a, '[{"key":"1","name":"K hot","color":"#ff0000"},{"key":"2","name":"K cold"},{"key":"3","color":"#ff0000"}]') x;
+  l1 := (v->'1'->>'label_id')::uuid; l2 := (v->'2'->>'label_id')::uuid;
+  IF (v->'3'->>'skip_reason' LIKE 'refused:23502%') IS NOT TRUE THEN RAISE EXCEPTION 'k labels: %', v; END IF;
+  PERFORM crm_sync_deal_labels(a, '[{"key":"1","name":"K hot"}]');
+  PERFORM crm_sync_deal_labels(a, '[{"key":"1","name":"K hot","color":null}]');
+  IF (SELECT color FROM deal_labels WHERE id = l1) IS DISTINCT FROM '#ff0000' THEN RAISE EXCEPTION 'k: a label that exists was written'; END IF;
+
+  -- deals: a create needs company_id and pipeline_id, the rest has defaults
+  INSERT INTO companies (organization_id, name) VALUES (a, 'K Acme') RETURNING id INTO co1;
+  INSERT INTO companies (organization_id, name) VALUES (a, 'K Beta') RETURNING id INTO co2;
+  INSERT INTO contacts (organization_id, name, email) VALUES (a, 'Kim', 'kim@example.com') RETURNING id INTO ct1;
+  INSERT INTO contacts (organization_id, name, email) VALUES (a, 'Kay', 'kay@example.com') RETURNING id INTO ct2;
+  INSERT INTO company_contacts (organization_id, company_id, contact_id) VALUES (a, co1, ct1), (a, co1, ct2);
+  SELECT jsonb_object_agg(x.key, to_jsonb(x)) INTO v FROM crm_sync_deals(a, c.id, v_run, jsonb_build_array(
+    jsonb_build_object('key', 'n1', 'pipeline_id', p1), jsonb_build_object('key', 'n2', 'company_id', co1),
+    jsonb_build_object('key', 'n3', 'company_id', co1, 'pipeline_id', NULL), jsonb_build_object('key', 'k1', 'company_id', co1, 'pipeline_id', p1))) x;
+  d1 := (v->'k1'->>'deal_id')::uuid;
+  IF v->'n1'->>'skip_reason' IS DISTINCT FROM 'company_not_found' OR v->'n2'->>'skip_reason' IS DISTINCT FROM 'pipeline_not_found' OR v->'n3'->>'skip_reason' IS DISTINCT FROM 'pipeline_not_found' THEN RAISE EXCEPTION 'k new deals: %', v; END IF;
+  SELECT * INTO d FROM deals WHERE id = d1;
+  IF d.name IS DISTINCT FROM 'K Acme' OR d.stage IS DISTINCT FROM 'LEAD' OR d.amount IS NOT NULL OR d.currency IS DISTINCT FROM 'USD' OR d.owner_user_id IS NOT NULL OR d.expected_close_date IS NOT NULL THEN
+    RAISE EXCEPTION 'k defaults of a new deal: %', to_jsonb(d); END IF;
+  -- a deal with everything set
+  b := jsonb_build_object('key', 'k1', 'deal_id', d1);
+  PERFORM crm_sync_deals(a, c.id, v_run, jsonb_build_array(b || jsonb_build_object('company_id', co1, 'pipeline_id', p1, 'pipeline_stage_id', s2,
+    'contact_ids', jsonb_build_array(ct1, ct2), 'status', 'open', 'name', 'K deal', 'amount', '10.50', 'currency', 'EUR', 'owner_user_id', 'pd3-u1',
+    'write_owner', true, 'expected_close_date', '2027-01-31', 'label_ids', jsonb_build_array(l1, l2))));
+  SELECT * INTO e FROM deals WHERE id = d1;
+  IF e.amount IS DISTINCT FROM 10.50 OR e.owner_user_id IS DISTINCT FROM 'pd3-u1' OR e.stage IS DISTINCT FROM 'PRESENTATION' OR e.primary_contact_id IS DISTINCT FROM ct1 THEN RAISE EXCEPTION 'k1 set: %', to_jsonb(e); END IF;
+  -- no key: nothing changes; a null on a column that cannot be empty: nothing changes either
+  FOREACH v IN ARRAY ARRAY['{}', '{"write_owner":true}', '{"name":null,"currency":null,"status":null,"closed_at":null,"pipeline_stage_id":null,"contact_ids":null,"created_at":null}',
+                           '{"close_reason_code":"price","close_reason_text":"x","closed_at":"2026-01-01T00:00:00Z"}']::jsonb[] LOOP
+    SELECT * INTO r FROM crm_sync_deals(a, c.id, v_run, jsonb_build_array(b || v)) x;
+    SELECT * INTO d FROM deals WHERE id = d1;
+    IF r.deal_id IS DISTINCT FROM d1 OR NOT r.updated OR to_jsonb(d) - 'updated_at' IS DISTINCT FROM to_jsonb(e) - 'updated_at' THEN RAISE EXCEPTION 'k1 %: % %', v, r, to_jsonb(d); END IF;
+    SELECT count(*) INTO n FROM deal_label_links WHERE deal_id = d1;
+    IF n IS DISTINCT FROM 2 OR (SELECT count(*) FROM deal_people WHERE deal_id = d1) IS DISTINCT FROM 2 THEN RAISE EXCEPTION 'k1 labels or people by %', v; END IF;
+  END LOOP;
+  -- the same without a deal_id (by the link)
+  PERFORM crm_sync_deals(a, c.id, v_run, '[{"key":"k1"}]');
+  SELECT * INTO d FROM deals WHERE id = d1;
+  IF to_jsonb(d) - 'updated_at' IS DISTINCT FROM to_jsonb(e) - 'updated_at' THEN RAISE EXCEPTION 'k1 by its link: %', to_jsonb(d); END IF;
+  -- each key alone
+  FOR r IN SELECT * FROM (VALUES
+      (1, '{"amount":"7"}', 'amount', '7.00'), (2, '{"amount":null}', 'amount', NULL), (3, '{"currency":"usd"}', 'currency', 'USD'), (4, '{"name":"K two"}', 'name', 'K two'),
+      (5, '{"expected_close_date":"2027-03-03"}', 'expected_close_date', '2027-03-03'), (6, '{"expected_close_date":null}', 'expected_close_date', NULL),
+      (7, '{"owner_user_id":"pd3-u2"}', 'owner_user_id', 'pd3-u1'), (8, '{"owner_user_id":"pd3-u2","write_owner":true}', 'owner_user_id', 'pd3-u2'),
+      (9, '{"owner_user_id":null,"write_owner":false}', 'owner_user_id', 'pd3-u2'), (10, '{"owner_user_id":null,"write_owner":true}', 'owner_user_id', NULL),
+      (11, '{"write_owner":true}', 'owner_user_id', NULL)) q(i, j, col, want) ORDER BY 1 LOOP
+    SELECT * INTO e FROM deals WHERE id = d1;
+    PERFORM crm_sync_deals(a, c.id, v_run, jsonb_build_array(b || r.j::jsonb));
+    SELECT * INTO d FROM deals WHERE id = d1;
+    IF to_jsonb(d)->>r.col IS DISTINCT FROM r.want OR (to_jsonb(d) - r.col) - 'updated_at' IS DISTINCT FROM (to_jsonb(e) - r.col) - 'updated_at' THEN
+      RAISE EXCEPTION 'k1 %: %', r.j, to_jsonb(d); END IF;
+  END LOOP;
+  PERFORM crm_sync_deals(a, c.id, v_run, jsonb_build_array(b || jsonb_build_object('pipeline_stage_id', s1)));
+  SELECT * INTO d FROM deals WHERE id = d1;
+  IF d.stage IS DISTINCT FROM 'LEAD' OR d.pipeline_stage_id IS DISTINCT FROM s1 OR d.company_id IS DISTINCT FROM co1 OR d.pipeline_id IS DISTINCT FROM p1 THEN RAISE EXCEPTION 'k1 stage alone: %', to_jsonb(d); END IF;
+  SELECT x.skip_reason INTO nm FROM crm_sync_deals(a, c.id, v_run, jsonb_build_array(b || jsonb_build_object('pipeline_stage_id', s3))) x;
+  IF nm IS DISTINCT FROM 'stage_not_in_pipeline' THEN RAISE EXCEPTION 'k1 a stage of another pipeline: %', nm; END IF;
+  PERFORM crm_sync_deals(a, c.id, v_run, jsonb_build_array(b || jsonb_build_object('contact_ids', jsonb_build_array(ct2))));
+  IF (SELECT primary_contact_id FROM deals WHERE id = d1) IS DISTINCT FROM ct2 THEN RAISE EXCEPTION 'k1 people alone'; END IF;
+  PERFORM crm_sync_deals(a, c.id, v_run, jsonb_build_array(b || jsonb_build_object('company_id', NULL)));
+  SELECT x.skip_reason INTO nm FROM crm_sync_deals(a, c.id, v_run, jsonb_build_array(b || jsonb_build_object('company_id', NULL))) x;
+  SELECT x.skip_reason INTO t FROM crm_sync_deals(a, c.id, v_run, jsonb_build_array(b || jsonb_build_object('pipeline_id', NULL))) x;
+  IF nm IS DISTINCT FROM 'company_not_found' OR t IS DISTINCT FROM 'pipeline_not_found' THEN RAISE EXCEPTION 'k1 unresolved: % %', nm, t; END IF;
+  PERFORM crm_sync_deals(a, c.id, v_run, jsonb_build_array(b || jsonb_build_object('label_ids', jsonb_build_array(l2))));
+  SELECT string_agg(label_id::text, ',') INTO nm FROM deal_label_links WHERE deal_id = d1;
+  IF nm IS DISTINCT FROM l2::text THEN RAISE EXCEPTION 'k1 labels: %', nm; END IF;
+  PERFORM crm_sync_deals(a, c.id, v_run, jsonb_build_array(b || jsonb_build_object('label_ids', NULL)));
+  IF EXISTS (SELECT 1 FROM deal_label_links WHERE deal_id = d1) THEN RAISE EXCEPTION 'k1: null did not empty the labels'; END IF;
+
+  -- a closed deal: a short row does not reopen it and loses nothing; close keys one at a time; a new outcome drops the old reason
+  PERFORM crm_sync_deals(a, c.id, v_run, jsonb_build_array(b || jsonb_build_object('status', 'lost', 'amount', '10', 'closed_at', '2026-11-30T09:00:00Z',
+    'close_reason_code', 'price', 'close_reason_text', 'Too dear')));
+  SELECT * INTO e FROM deals WHERE id = d1;
+  IF e.stage IS DISTINCT FROM 'LOST' OR e.close_reason_code IS DISTINCT FROM 'price' THEN RAISE EXCEPTION 'k1 lost: %', to_jsonb(e); END IF;
+  FOREACH v IN ARRAY ARRAY['{}', '{"status":null}', '{"status":"lost"}', '{"closed_at":null}', '{"close_reason_code":null}', '{"close_reason_text":null}',
+                           '{"status":"lost","close_reason_code":"crm_reason","close_reason_text":null}']::jsonb[] LOOP
+    PERFORM crm_sync_deals(a, c.id, v_run, jsonb_build_array(b || v));
+    SELECT * INTO d FROM deals WHERE id = d1;
+    IF to_jsonb(d) - 'updated_at' IS DISTINCT FROM to_jsonb(e) - 'updated_at' THEN RAISE EXCEPTION 'k1 closed %: %', v, to_jsonb(d); END IF;
+  END LOOP;
+  PERFORM crm_sync_deals(a, c.id, v_run, jsonb_build_array(b || '{"close_reason_text":"Far too dear"}'));
+  SELECT * INTO d FROM deals WHERE id = d1;
+  IF d.close_reason_code IS DISTINCT FROM 'price' OR d.close_reason_id IS DISTINCT FROM e.close_reason_id OR d.close_reason_text IS DISTINCT FROM 'Far too dear' THEN RAISE EXCEPTION 'k1 text alone: %', to_jsonb(d); END IF;
+  PERFORM crm_sync_deals(a, c.id, v_run, jsonb_build_array(b || '{"close_reason_code":"timing"}'));
+  SELECT * INTO d FROM deals WHERE id = d1;
+  IF d.close_reason_code IS DISTINCT FROM 'timing' OR d.close_reason_text IS DISTINCT FROM 'Far too dear' THEN RAISE EXCEPTION 'k1 code alone: %', to_jsonb(d); END IF;
+  PERFORM crm_sync_deals(a, c.id, v_run, jsonb_build_array(b || '{"closed_at":"2026-11-01T09:00:00Z"}'));
+  SELECT * INTO d FROM deals WHERE id = d1;
+  IF d.closed_at IS DISTINCT FROM '2026-11-01T09:00:00Z' OR d.stage IS DISTINCT FROM 'LOST' THEN RAISE EXCEPTION 'k1 close time alone: %', to_jsonb(d); END IF;
+  PERFORM crm_sync_deals(a, c.id, v_run, jsonb_build_array(b || '{"status":"won"}'));
+  SELECT * INTO d FROM deals WHERE id = d1;
+  IF d.stage IS DISTINCT FROM 'WON' OR d.close_reason_code IS NOT NULL OR d.close_reason_text IS NOT NULL OR d.amount IS DISTINCT FROM 10 OR d.closed_at IS NULL THEN RAISE EXCEPTION 'k1 won by status alone: %', to_jsonb(d); END IF;
+  PERFORM crm_sync_deals(a, c.id, v_run, jsonb_build_array(b || '{"amount":"11"}'));
+  SELECT * INTO d FROM deals WHERE id = d1;
+  IF d.stage IS DISTINCT FROM 'WON' OR d.amount IS DISTINCT FROM 11 THEN RAISE EXCEPTION 'k1: a short row reopened a won deal: %', to_jsonb(d); END IF;
+  PERFORM crm_sync_deals(a, c.id, v_run, jsonb_build_array(b || '{"status":"open"}'));
+  SELECT * INTO d FROM deals WHERE id = d1;
+  IF d.stage IN ('WON', 'LOST') OR d.closed_at IS NOT NULL OR d.amount IS DISTINCT FROM 11 THEN RAISE EXCEPTION 'k1 reopened: %', to_jsonb(d); END IF;
+  PERFORM crm_sync_deals(a, c.id, v_run, jsonb_build_array(b || '{"status":"lost","close_reason_text":"Board said no"}'));
+  SELECT * INTO d FROM deals WHERE id = d1;
+  IF d.close_reason_code IS DISTINCT FROM 'crm_reason' OR d.close_reason_text IS DISTINCT FROM 'Board said no' THEN RAISE EXCEPTION 'k1 closed with a text alone: %', to_jsonb(d); END IF;
+
+  -- lines: no key leaves them, null and [] empty them; a line's absent keys are a new line's defaults
+  FOR n IN 1..2 LOOP
+    PERFORM crm_sync_deal_lines(a, jsonb_build_array(jsonb_build_object('deal_id', d1, 'lines', jsonb_build_array(
+      jsonb_build_object('offer_id', o1, 'unit_price', '30'), jsonb_build_object('name', 'Only a name')))));
+    IF (SELECT string_agg(l.name || ':' || l.quantity || ':' || l.unit_price || ':' || l.discount_percent, ',' ORDER BY l.position) FROM deal_lines l WHERE l.deal_id = d1)
+       IS DISTINCT FROM 'K seat:1.000:30.00:0.00,Only a name:1.000:0.00:0.00' THEN RAISE EXCEPTION 'k lines'; END IF;
+    SELECT * INTO e FROM deals WHERE id = d1;
+    SELECT string_agg(l.id::text, ',' ORDER BY l.id) INTO nm FROM deal_lines l WHERE l.deal_id = d1;
+    SELECT * INTO r FROM crm_sync_deal_lines(a, jsonb_build_array(jsonb_build_object('deal_id', d1))) x;
+    SELECT * INTO d FROM deals WHERE id = d1;
+    IF r.deal_id IS DISTINCT FROM d1 OR r.lines IS DISTINCT FROM 2 OR r.skip_reason IS NOT NULL OR to_jsonb(d) IS DISTINCT FROM to_jsonb(e)
+       OR nm IS DISTINCT FROM (SELECT string_agg(l.id::text, ',' ORDER BY l.id) FROM deal_lines l WHERE l.deal_id = d1) THEN RAISE EXCEPTION 'k: lines not sent: %', r; END IF;
+    PERFORM crm_sync_deals(a, c.id, v_run, jsonb_build_array(b || '{"amount":null}'));
+    IF (SELECT amount FROM deals WHERE id = d1) IS DISTINCT FROM 30 THEN RAISE EXCEPTION 'k: a null amount beat the lines'; END IF;
+    PERFORM crm_sync_deal_lines(a, jsonb_build_array(jsonb_build_object('deal_id', d1, 'lines', CASE WHEN n = 1 THEN NULL::jsonb ELSE '[]'::jsonb END)));
+    IF EXISTS (SELECT 1 FROM deal_lines WHERE deal_id = d1) OR (SELECT amount FROM deals WHERE id = d1) IS DISTINCT FROM 30 THEN RAISE EXCEPTION 'k: lines emptied, round %', n; END IF;
+  END LOOP;
+
+  -- an explicit deal_id: this connection's deal, or one linked to none
+  SELECT x.deal_id INTO d2 FROM crm_sync_deals(a, c2.id, NULL, jsonb_build_array(jsonb_build_object('key', 'h1', 'company_id', co2, 'pipeline_id', p1, 'amount', '5'))) x;
+  SELECT x.deal_id INTO d3 FROM crm_sync_deals(a, c.id, v_run, jsonb_build_array(jsonb_build_object('key', 'k3', 'company_id', co2, 'pipeline_id', p2, 'amount', '5'))) x;
+  INSERT INTO deals (organization_id, company_id, name, stage, amount, pipeline_id) VALUES (a, co1, 'Ours', 'LEAD', 5, p2) RETURNING id INTO d4;
+  FOR r IN SELECT * FROM (VALUES ('other connection, new key', 'z1', 1, 'deal_not_linked'), ('other connection, our key', 'k3', 1, 'deal_not_linked'),
+      ('our key, another deal of ours', 'k3', 2, 'deal_not_linked'), ('linked to none', 'z4', 4, NULL), ('its own key', 'k3', 3, NULL),
+      ('ours by another key', 'z5', 3, NULL)) q(what, key, i, want) LOOP
+    SELECT x.skip_reason INTO nm FROM crm_sync_deals(a, c.id, v_run, jsonb_build_array(jsonb_build_object('key', r.key,
+      'deal_id', CASE r.i WHEN 1 THEN d2 WHEN 2 THEN d1 WHEN 3 THEN d3 ELSE d4 END, 'amount', '99'))) x;
+    IF nm IS DISTINCT FROM r.want THEN RAISE EXCEPTION 'k %: %', r.what, nm; END IF;
+  END LOOP;
+  IF (SELECT amount FROM deals WHERE id = d2) IS DISTINCT FROM 5 OR (SELECT amount FROM deals WHERE id = d1) IS DISTINCT FROM 30 OR (SELECT amount FROM deals WHERE id = d4) IS DISTINCT FROM 99 THEN RAISE EXCEPTION 'k: a refused row was written'; END IF;
+  -- linked to both connections: both may write it
+  INSERT INTO crm_external_ids (organization_id, connection_id, object, sellton_id, remote_id) VALUES (a, c.id, 'deal', d2, 'k2');
+  SELECT x.skip_reason INTO nm FROM crm_sync_deals(a, c.id, v_run, jsonb_build_array(jsonb_build_object('key', 'k2', 'deal_id', d2, 'amount', '6'))) x;
+  IF nm IS NOT NULL OR (SELECT amount FROM deals WHERE id = d2) IS DISTINCT FROM 6 THEN RAISE EXCEPTION 'k: linked to both: %', nm; END IF;
+  -- tombstoned here: refused by the key's link, and by the deal's only link of this connection; the other connection still writes
+  UPDATE crm_external_ids SET tombstoned_at = now() WHERE connection_id = c.id AND object = 'deal' AND remote_id = 'k2';
+  SELECT x.skip_reason INTO nm FROM crm_sync_deals(a, c.id, v_run, jsonb_build_array(jsonb_build_object('key', 'k2', 'deal_id', d2, 'amount', '7'))) x;
+  SELECT x.skip_reason INTO t FROM crm_sync_deals(a, c.id, v_run, jsonb_build_array(jsonb_build_object('key', 'z6', 'deal_id', d2, 'amount', '7'))) x;
+  IF nm IS DISTINCT FROM 'tombstoned' OR t IS DISTINCT FROM 'tombstoned' OR (SELECT amount FROM deals WHERE id = d2) IS DISTINCT FROM 6 THEN RAISE EXCEPTION 'k tombstoned: % %', nm, t; END IF;
+  INSERT INTO crm_external_ids (organization_id, connection_id, object, sellton_id, remote_id) VALUES (a, c.id, 'deal', d2, 'k2b');
+  SELECT x.skip_reason INTO nm FROM crm_sync_deals(a, c.id, v_run, jsonb_build_array(jsonb_build_object('key', 'k2', 'deal_id', d2, 'amount', '7'))) x;
+  IF nm IS DISTINCT FROM 'tombstoned' THEN RAISE EXCEPTION 'k: a tombstoned key of a deal linked again: %', nm; END IF;
+  SELECT x.skip_reason INTO nm FROM crm_sync_deals(a, c2.id, NULL, jsonb_build_array(jsonb_build_object('key', 'h1', 'deal_id', d2, 'amount', '8'))) x;
+  IF nm IS NOT NULL OR (SELECT amount FROM deals WHERE id = d2) IS DISTINCT FROM 8 THEN RAISE EXCEPTION 'k: the other connection: %', nm; END IF;
+  SELECT x.skip_reason INTO nm FROM crm_sync_deals(a, c.id, v_run, jsonb_build_array(jsonb_build_object('key', 'z7', 'deal_id', gen_random_uuid()))) x;
+  IF nm IS DISTINCT FROM 'deal_not_found' THEN RAISE EXCEPTION 'k: no such deal: %', nm; END IF;
+  RAISE NOTICE '503 key presence passed';
+END $$;
 ROLLBACK;
