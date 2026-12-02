@@ -1,5 +1,8 @@
 -- Reverses 506: 502's and 501's function bodies come back; the new columns, functions and the schedule go. Deliveries
 -- nobody has read (rows without an object) are deleted: 502's table cannot hold them, and the poll reads their changes.
+-- The opt-outs that are noted and not carried yet are carried first (crm_carry_opt_out_note, every open note); one that cannot be
+-- carried now (a locked contact, a disconnected connection) is named in a warning and lost with the table: run this again
+-- before it is committed, or write the named contacts by hand.
 SET LOCAL lock_timeout = '10s';
 
 DO $$
@@ -195,10 +198,32 @@ DROP FUNCTION IF EXISTS public.crm_stage_records(text, uuid, uuid, text, jsonb);
 DROP FUNCTION IF EXISTS public.crm_set_links_deleted(text, uuid, uuid, text, text[], boolean);
 DROP FUNCTION IF EXISTS public.crm_move_link(text, uuid, uuid, text, text, text);
 DROP TRIGGER IF EXISTS trg_crm_note_opt_out ON public.contacts;
+DROP TRIGGER IF EXISTS trg_crm_reopen_opt_out_notes ON public.crm_connections;
+DO $$
+DECLARE
+  r record;
+BEGIN
+  IF to_regclass('public.crm_opt_out_notes') IS NULL THEN
+    RETURN;
+  END IF;
+  FOR r IN SELECT n.id, n.contact_id FROM public.crm_opt_out_notes n WHERE n.done_at IS NULL ORDER BY n.id LOOP
+    BEGIN
+      PERFORM public.crm_carry_opt_out_note(r.id);
+    EXCEPTION WHEN OTHERS THEN
+      RAISE WARNING '506 rollback: note of contact %: %', r.contact_id, SQLSTATE;
+    END;
+  END LOOP;
+  FOR r IN SELECT DISTINCT n.contact_id, n.flag FROM public.crm_opt_out_notes n WHERE n.done_at IS NULL OR n.missed IS NOT NULL LOOP
+    RAISE WARNING '506 rollback: the opt-out of contact % (%) is not with every contact of that person', r.contact_id, r.flag;
+  END LOOP;
+END;
+$$;
 DROP FUNCTION IF EXISTS public.crm_note_opt_out();
+DROP FUNCTION IF EXISTS public.crm_reopen_opt_out_notes();
 DROP PROCEDURE IF EXISTS public.crm_carry_opt_outs(integer, numeric);
 DROP FUNCTION IF EXISTS public.crm_carry_opt_out_note(bigint);
-DROP FUNCTION IF EXISTS public.crm_opt_out_twins(text, uuid);
+DROP FUNCTION IF EXISTS public.crm_opt_out_note_failed(bigint, text);
+DROP FUNCTION IF EXISTS public.crm_opt_out_group(text, uuid, boolean);
 DROP TABLE IF EXISTS public.crm_opt_out_notes;
 DROP INDEX IF EXISTS public.idx_crm_sync_records_org_skips;
 DROP INDEX IF EXISTS public.idx_crm_imports_job;

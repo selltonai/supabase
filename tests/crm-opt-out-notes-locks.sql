@@ -1,7 +1,6 @@
 -- Disposable database only, after migration 506; this suite commits (it uses several sessions, through dblink). The third check's
 -- T1: whoever opts out a contact is stored at once, whatever happens to the contacts the remote merged it with; those follow.
 CREATE EXTENSION IF NOT EXISTS dblink;
-ALTER TABLE contacts ADD COLUMN IF NOT EXISTS automation_hold_at timestamptz;
 INSERT INTO organization(id) VALUES ('lk-a') ON CONFLICT DO NOTHING;
 INSERT INTO crm_providers(provider, display_name, is_crm) VALUES ('lock_crm', 'Lock CRM', true) ON CONFLICT DO NOTHING;
 CREATE TABLE lk (name text PRIMARY KEY, id uuid);
@@ -89,6 +88,75 @@ BEGIN
   IF n <> 0 THEN RAISE EXCEPTION 'notes left: %', n; END IF;
 END $$;
 
+-- an opt-out that is written while the two are merged: its trigger sees no merge, the merge no flag; a minute later it is seen (F3)
+SELECT lk_connect('holder');
+DO $$
+DECLARE c uuid := (SELECT id FROM crm_connections WHERE organization_id = 'lk-a'); k uuid;
+BEGIN
+  FOR i IN 1..2 LOOP
+    INSERT INTO contacts (organization_id, name) VALUES ('lk-a', 'R' || i) RETURNING id INTO k;
+    INSERT INTO lk VALUES ('R' || i, k);
+    INSERT INTO crm_external_ids (organization_id, connection_id, object, sellton_id, remote_id) VALUES ('lk-a', c, 'person', k, 'r' || i);
+  END LOOP;
+END $$;
+SELECT dblink_exec('holder', 'BEGIN');
+SELECT dblink_exec('holder', format('UPDATE contacts SET do_not_contact = true WHERE id = %L', lk_id('R1')));
+SELECT crm_move_link('lk-a', (SELECT id FROM crm_connections WHERE organization_id = 'lk-a'), NULL, 'person', 'r1', 'r2');
+SELECT dblink_exec('holder', 'COMMIT');
+CALL crm_carry_opt_outs();
+DO $$
+BEGIN
+  IF (SELECT do_not_contact FROM contacts WHERE id = lk_id('R2')) OR (SELECT count(*) FROM crm_opt_out_notes WHERE done_at IS NULL AND flag = 'check') <> 2 THEN RAISE EXCEPTION 'before the minute'; END IF;
+END $$;
+UPDATE crm_opt_out_notes SET run_after = now() WHERE done_at IS NULL;   -- a minute later
+CALL crm_carry_opt_outs();
+DO $$
+BEGIN
+  IF NOT (SELECT do_not_contact FROM contacts WHERE id = lk_id('R2')) OR EXISTS (SELECT 1 FROM crm_opt_out_notes WHERE done_at IS NULL) THEN RAISE EXCEPTION 'the race was lost'; END IF;
+END $$;
+-- noted since by its own trigger and cleared by a person on the other one: the look finds nothing to add
+UPDATE contacts SET do_not_contact = false WHERE id IN (lk_id('R1'), lk_id('R2'));
+INSERT INTO crm_opt_out_notes (organization_id, contact_id, flag, targets) VALUES ('lk-a', lk_id('R1'), 'check', ARRAY[lk_id('R2')]);
+UPDATE contacts SET do_not_contact = true WHERE id = lk_id('R1');
+SELECT crm_carry_opt_out_note(id) FROM crm_opt_out_notes WHERE done_at IS NULL AND flag = 'do_not_contact';
+UPDATE contacts SET do_not_contact = false WHERE id = lk_id('R2');
+CALL crm_carry_opt_outs();
+DO $$
+BEGIN
+  IF (SELECT do_not_contact FROM contacts WHERE id = lk_id('R2')) OR EXISTS (SELECT 1 FROM crm_opt_out_notes WHERE done_at IS NULL) THEN RAISE EXCEPTION 'set again by a look'; END IF;
+END $$;
+
+-- a note that fails altogether stops no other one, waits longer each time and is never lost (F5)
+CREATE FUNCTION lk_bad() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'bad note'; END $$;
+DO $$
+BEGIN
+  UPDATE contacts SET do_not_contact = true WHERE id IN (lk_id('A52'), lk_id('A53'));
+  EXECUTE format('CREATE TRIGGER lk_bad BEFORE UPDATE ON crm_opt_out_notes FOR EACH ROW WHEN (NEW.contact_id = %L AND NEW.result = ''carried'') EXECUTE FUNCTION lk_bad()', lk_id('A52'));
+END $$;
+CALL crm_carry_opt_outs();
+DO $$
+BEGIN
+  IF NOT (SELECT do_not_contact FROM contacts WHERE id = lk_id('B53')) OR (SELECT do_not_contact FROM contacts WHERE id = lk_id('B52'))
+     OR (SELECT count(*) FROM crm_opt_out_notes WHERE done_at IS NULL AND tries = 1 AND error_code = 'P0001' AND run_after > now()) <> 1 THEN RAISE EXCEPTION 'a bad note'; END IF;
+END $$;
+DROP TRIGGER lk_bad ON crm_opt_out_notes;
+-- not even one that cannot be put back
+DO $$
+BEGIN
+  UPDATE crm_opt_out_notes SET run_after = now() WHERE done_at IS NULL;
+  UPDATE contacts SET do_not_contact = true WHERE id = lk_id('A54');
+  EXECUTE format('CREATE TRIGGER lk_bad BEFORE UPDATE ON crm_opt_out_notes FOR EACH ROW WHEN (NEW.contact_id = %L) EXECUTE FUNCTION lk_bad()', lk_id('A52'));
+END $$;
+CALL crm_carry_opt_outs();
+DROP TRIGGER lk_bad ON crm_opt_out_notes;
+CALL crm_carry_opt_outs();
+DO $$
+BEGIN
+  IF NOT (SELECT bool_and(do_not_contact) FROM contacts WHERE id IN (lk_id('B52'), lk_id('B54'))) OR EXISTS (SELECT 1 FROM crm_opt_out_notes WHERE done_at IS NULL) THEN RAISE EXCEPTION 'not carried later'; END IF;
+END $$;
+
+SELECT dblink_disconnect('holder');
+
 -- many at once are carried within a run, and one run at a time
 DO $$
 BEGIN
@@ -115,9 +183,11 @@ BEGIN
   UPDATE contacts SET do_not_contact = true WHERE organization_id = 'lk-a' AND name LIKE 'C%';
   off := extract(epoch FROM clock_timestamp() - t0) * 1000;
   ALTER TABLE contacts ENABLE TRIGGER trg_crm_note_opt_out;
-  t0 := clock_timestamp();
   UPDATE contacts SET do_not_contact = false WHERE organization_id = 'lk-a' AND name LIKE 'C%';
+  t0 := clock_timestamp();
+  UPDATE contacts SET do_not_contact = true WHERE organization_id = 'lk-a' AND name LIKE 'C%';
   onn := extract(epoch FROM clock_timestamp() - t0) * 1000;
+  UPDATE contacts SET do_not_contact = false WHERE organization_id = 'lk-a' AND name LIKE 'C%';
   UPDATE crm_external_ids SET merged_into_remote_id = 'C' || (substr(remote_id, 2)::int + 1), remote_deleted_at = now()
    WHERE connection_id = c AND remote_id ~ '^C[0-9]+$' AND substr(remote_id, 2)::int <= 20000 AND substr(remote_id, 2)::int % 2 = 1;
   t0 := clock_timestamp();

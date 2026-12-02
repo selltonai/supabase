@@ -24,7 +24,8 @@
 --                 link still counts as synced for D33 (crm_deal_is_synced, crm_aged_open_deals: 505's bodies, one condition
 --                 more). This changes D23's sentence "A merge points both Pipedrive ids at the surviving Sellton record"
 --                 for that one case. An opt-out of either contact holds for both: crm_opt_out_notes, written at the merge and
---                 by a trigger on contacts when a flag changes later, carried by crm_carry_opt_outs (pg_cron, every minute).
+--                 by a trigger on contacts when a flag is set later, carried by crm_carry_opt_outs (pg_cron, every minute).
+--                 That an opt-out was taken off is never shared.
 --              8. crm_sync_records.skip_tries: the tries of a skipped record outlive the payload.
 --            The cap of 256 KB: a delivery carries one record or a list of ids. 256 KB holds a record of 400 fields of
 --            640 bytes; a claim of 100 deliveries at the cap is 25 MB in one worker call. A larger one is ended
@@ -375,19 +376,21 @@ BEGIN
 END;
 $$;
 
--- Contacts that are one human (the remote merged them) are opted out together, also when the flag is set or taken off later. A
--- write on a contact never touches another one: a trigger notes that a flag changed (nothing else, and whatever happens to the
--- note the person's own write stands), and crm_carry_opt_outs (pg_cron, every minute) carries the notes to the others, each note
--- in a transaction of its own. Sharing ends with the connection that merged them: a note of a disconnected one is not carried.
+-- Contacts that are one human (the remote merged them) are opted out together. Only an opt-out is shared, never that one was
+-- taken off: who takes it off a contact takes it off that contact, and nothing sets it there again but a new opt-out. A write on
+-- a contact never touches another one: a trigger notes that a flag was set (nothing else, and whatever happens to the note the
+-- person's own write stands), and crm_carry_opt_outs (pg_cron, every minute) carries the notes to the others, each note in a
+-- transaction of its own. A contact the group only reaches through a disconnected connection is left out; the note remembers it
+-- (missed) and is opened again when the connection comes back.
 CREATE TABLE IF NOT EXISTS public.crm_opt_out_notes (
   id              bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
   organization_id text NOT NULL,
   contact_id      uuid NOT NULL,
-  flag            text NOT NULL CHECK (flag IN ('do_not_contact', 'unsubscribed_at')),
-  value           boolean NOT NULL,
-  flag_at         timestamptz,
+  flag            text NOT NULL CHECK (flag IN ('do_not_contact', 'unsubscribed_at', 'check')),
+  seen            text[] NOT NULL DEFAULT '{}'::text[],
+  targets         uuid[],
+  missed          uuid[],
   at              timestamptz NOT NULL DEFAULT clock_timestamp(),
-  tx              bigint NOT NULL DEFAULT txid_current(),
   done_at         timestamptz,
   result          text,
   tries           integer NOT NULL DEFAULT 0,
@@ -395,37 +398,47 @@ CREATE TABLE IF NOT EXISTS public.crm_opt_out_notes (
   error_code      text
 );
 CREATE INDEX IF NOT EXISTS idx_crm_opt_out_notes_open ON public.crm_opt_out_notes (id) WHERE done_at IS NULL;
-CREATE INDEX IF NOT EXISTS idx_crm_opt_out_notes_contact ON public.crm_opt_out_notes (contact_id, flag, at) WHERE value;
+CREATE INDEX IF NOT EXISTS idx_crm_opt_out_notes_contact ON public.crm_opt_out_notes (contact_id, flag, id);
 CREATE INDEX IF NOT EXISTS idx_crm_opt_out_notes_done ON public.crm_opt_out_notes (done_at) WHERE done_at IS NOT NULL;
+CREATE INDEX IF NOT EXISTS idx_crm_opt_out_notes_missed ON public.crm_opt_out_notes (organization_id) WHERE missed IS NOT NULL;
 ALTER TABLE public.crm_opt_out_notes ENABLE ROW LEVEL SECURITY;
 REVOKE ALL ON public.crm_opt_out_notes FROM PUBLIC, anon, authenticated;
 GRANT SELECT, INSERT, UPDATE, DELETE ON public.crm_opt_out_notes TO service_role;
 COMMENT ON TABLE public.crm_opt_out_notes IS
-  'A contact that the remote merged with others changed Do Not Contact or its unsubscribe (value: set or cleared); crm_carry_opt_outs carries it to the others. Kept 30 days after it was done.';
+  'A contact that the remote merged with others was opted out (Do Not Contact or the unsubscribe was set); crm_carry_opt_outs carries it to the others. flag check: looked at a minute after a merge, for an opt-out that was written while it was merged (seen: what any of them had then). targets: only these contacts. Kept 30 days after it was done (missed: a year).';
 
--- The other contacts of the human this one is, through the links of connections that are not disconnected; NULL when it is
--- not merged with any. Reads links only.
-CREATE OR REPLACE FUNCTION public.crm_opt_out_twins(p_organization_id text, p_contact_id uuid)
+-- The other contacts of the human this one is: all that are joined to it by merged links, over every connection of the
+-- workspace (p_all false: not over disconnected ones). NULL when it is joined to none. Reads links only.
+CREATE OR REPLACE FUNCTION public.crm_opt_out_group(p_organization_id text, p_contact_id uuid, p_all boolean)
 RETURNS uuid[]
-LANGUAGE sql
+LANGUAGE plpgsql
 STABLE
 SECURITY DEFINER
 SET search_path = public, pg_temp
 AS $$
-  SELECT array_agg(DISTINCT t.sellton_id)
-    FROM public.crm_external_ids m
-    JOIN public.crm_connections c ON c.id = m.connection_id AND c.status <> 'disconnected'
-   CROSS JOIN LATERAL (
-     SELECT o.sellton_id FROM public.crm_external_ids o
-      WHERE o.connection_id = m.connection_id AND o.object = 'person'
-        AND o.remote_id = COALESCE(m.merged_into_remote_id, m.remote_id)
-     UNION ALL
-     SELECT o.sellton_id FROM public.crm_external_ids o
-      WHERE o.connection_id = m.connection_id AND o.object = 'person'
-        AND o.merged_into_remote_id = COALESCE(m.merged_into_remote_id, m.remote_id)
-   ) t
-   WHERE m.organization_id = p_organization_id AND m.object = 'person' AND m.sellton_id = p_contact_id
-     AND t.sellton_id <> p_contact_id;
+DECLARE
+  v_group uuid[] := ARRAY[p_contact_id];
+  v_new uuid[] := ARRAY[p_contact_id];
+BEGIN
+  WHILE v_new IS NOT NULL AND cardinality(v_group) < 500 LOOP
+    SELECT array_agg(DISTINCT t.sellton_id) INTO v_new
+      FROM public.crm_external_ids m
+      JOIN public.crm_connections c ON c.id = m.connection_id AND (p_all OR c.status <> 'disconnected')
+     CROSS JOIN LATERAL (
+       SELECT o.sellton_id FROM public.crm_external_ids o
+        WHERE o.connection_id = m.connection_id AND o.object = 'person'
+          AND o.remote_id = COALESCE(m.merged_into_remote_id, m.remote_id)
+       UNION ALL
+       SELECT o.sellton_id FROM public.crm_external_ids o
+        WHERE o.connection_id = m.connection_id AND o.object = 'person'
+          AND o.merged_into_remote_id = COALESCE(m.merged_into_remote_id, m.remote_id)
+     ) t
+     WHERE m.organization_id = p_organization_id AND m.object = 'person' AND m.sellton_id = ANY (v_new)
+       AND NOT t.sellton_id = ANY (v_group);
+    v_group := v_group || v_new;
+  END LOOP;
+  RETURN CASE WHEN cardinality(v_group) > 1 THEN array_remove(v_group, p_contact_id) END;
+END;
 $$;
 
 CREATE OR REPLACE FUNCTION public.crm_note_opt_out()
@@ -437,20 +450,17 @@ AS $$
 BEGIN
   IF current_setting('app.crm_opt_out_carry', true) = 'on' OR NOT EXISTS (
     SELECT 1 FROM public.crm_external_ids m
-      JOIN public.crm_connections c ON c.id = m.connection_id AND c.status <> 'disconnected'
      WHERE m.organization_id = NEW.organization_id AND m.object = 'person' AND m.sellton_id = NEW.id
        AND (m.merged_into_remote_id IS NOT NULL OR EXISTS (
              SELECT 1 FROM public.crm_external_ids o
               WHERE o.connection_id = m.connection_id AND o.object = 'person' AND o.merged_into_remote_id = m.remote_id))) THEN
     RETURN NULL;
   END IF;
-  INSERT INTO public.crm_opt_out_notes (organization_id, contact_id, flag, value, flag_at)
-  SELECT NEW.organization_id, NEW.id, f.flag, f.value, f.flag_at
-    FROM (VALUES ('do_not_contact', COALESCE(NEW.do_not_contact, false), NULL::timestamptz,
-                  COALESCE(OLD.do_not_contact, false) <> COALESCE(NEW.do_not_contact, false)),
-                 ('unsubscribed_at', NEW.unsubscribed_at IS NOT NULL, NEW.unsubscribed_at,
-                  (OLD.unsubscribed_at IS NULL) <> (NEW.unsubscribed_at IS NULL))) AS f(flag, value, flag_at, changed)
-   WHERE f.changed;
+  INSERT INTO public.crm_opt_out_notes (organization_id, contact_id, flag)
+  SELECT NEW.organization_id, NEW.id, f.flag
+    FROM (VALUES ('do_not_contact', COALESCE(NEW.do_not_contact, false) AND NOT COALESCE(OLD.do_not_contact, false)),
+                 ('unsubscribed_at', NEW.unsubscribed_at IS NOT NULL AND OLD.unsubscribed_at IS NULL)) AS f(flag, was_set)
+   WHERE f.was_set;
   RETURN NULL;
 EXCEPTION WHEN query_canceled OR OTHERS THEN   -- the person's own write stands, whatever becomes of the note
   RAISE WARNING 'crm_note_opt_out: contact % not noted: %', NEW.id, SQLSTATE;
@@ -458,12 +468,37 @@ EXCEPTION WHEN query_canceled OR OTHERS THEN   -- the person's own write stands,
 END;
 $$;
 
--- One note. The contact must still be what the note says (a set that was taken back, a clear that was set again: nothing). A set
--- goes to every other contact. A clear (Do Not Contact only) goes to those no person holds (automation_hold_at) and that did
--- not unsubscribe, and to none when one of them all was set at the same moment or later. A contact that cannot be written now
--- (locked, refused; it waits a tenth of a second for a lock, so a person's own write is never the victim of a deadlock, which is
--- looked for after a second) makes the note wait: half a minute, twice as long each time, at most an hour; a clear is given up after 20
--- tries, a set never. Answers what became of it.
+-- A note that could not be carried waits: half a minute, twice as long each time, at most an hour, and never ends by itself. The
+-- fifth time it is listed for the screen.
+CREATE OR REPLACE FUNCTION public.crm_opt_out_note_failed(p_id bigint, p_code text)
+RETURNS void
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = public, pg_temp
+AS $$
+DECLARE
+  v public.crm_opt_out_notes;
+BEGIN
+  UPDATE public.crm_opt_out_notes n
+     SET tries = n.tries + 1, error_code = left(p_code, 100),
+         run_after = now() + LEAST(interval '30 seconds' * power(2, LEAST(n.tries, 10)), interval '1 hour')
+   WHERE n.id = p_id AND n.done_at IS NULL
+  RETURNING * INTO v;
+  IF v.tries = 5 THEN
+    INSERT INTO public.crm_sync_issues (organization_id, connection_id, object, remote_id, kind, reason, sellton_id)
+    SELECT v.organization_id, x.connection_id, 'person', x.remote_id, 'skipped',
+           left(format('opt_out_not_shared: an opt-out is not yet with every contact of this person (%s)', p_code), 300), v.contact_id
+      FROM public.crm_external_ids x
+     WHERE x.organization_id = v.organization_id AND x.object = 'person' AND x.sellton_id = v.contact_id
+     ORDER BY x.id LIMIT 1;
+  END IF;
+END;
+$$;
+
+-- One note. The contact must still be opted out (taken off meanwhile: nothing). Every other contact of the group gets the flag, or
+-- only the note's targets; one that cannot be written now (locked, refused; a tenth of a second for a lock, so that a person's own
+-- write is never the victim of a deadlock, which is looked for after a second) makes the note wait for that one alone. Answers
+-- what became of it.
 CREATE OR REPLACE FUNCTION public.crm_carry_opt_out_note(p_id bigint)
 RETURNS text
 LANGUAGE plpgsql
@@ -474,9 +509,14 @@ SET app.crm_opt_out_carry = 'on'
 AS $$
 DECLARE
   v public.crm_opt_out_notes;
-  v_now boolean;
-  v_twins uuid[];
-  v_twin uuid;
+  v_contact record;
+  v_flags text[];
+  v_all uuid[];
+  v_want uuid[];
+  v_live uuid[];
+  v_missed uuid[];
+  v_failed uuid[] := '{}'::uuid[];
+  v_one uuid;
   v_error text;
   v_result text;
 BEGIN
@@ -484,54 +524,61 @@ BEGIN
   IF v.id IS NULL THEN
     RETURN 'not_open';
   END IF;
-  SELECT CASE v.flag WHEN 'do_not_contact' THEN COALESCE(ct.do_not_contact, false) ELSE ct.unsubscribed_at IS NOT NULL END
-    INTO v_now FROM public.contacts ct WHERE ct.id = v.contact_id AND ct.organization_id = v.organization_id;
-  v_twins := public.crm_opt_out_twins(v.organization_id, v.contact_id);
-  IF v_now IS NULL THEN
+  SELECT COALESCE(ct.do_not_contact, false) AS stop, ct.unsubscribed_at AS left_at INTO v_contact
+    FROM public.contacts ct WHERE ct.id = v.contact_id AND ct.organization_id = v.organization_id;
+  IF NOT FOUND THEN
     v_result := 'contact_gone';
-  ELSIF v_twins IS NULL THEN
-    v_result := 'not_merged';
-  ELSIF v_now <> v.value THEN
-    v_result := 'superseded';
-  ELSIF NOT v.value AND v.flag = 'unsubscribed_at' THEN
-    v_result := 'kept';   -- who unsubscribed stays so: only Do Not Contact is cleared for another contact
-  ELSIF NOT v.value AND EXISTS (
-    SELECT 1 FROM public.crm_opt_out_notes n
-      JOIN public.contacts ct ON ct.id = n.contact_id AND ct.organization_id = v.organization_id AND COALESCE(ct.do_not_contact, false)
-     WHERE n.contact_id = ANY (v_twins) AND n.flag = v.flag AND n.value AND (n.at >= v.at OR n.tx = v.tx)) THEN
-    v_result := 'set_wins';
   ELSE
-    FOR v_twin IN SELECT t FROM unnest(v_twins) t ORDER BY t LOOP
-      BEGIN
-        IF NOT v.value THEN
-          UPDATE public.contacts ct SET do_not_contact = false, updated_at = now()
-           WHERE ct.id = v_twin AND ct.organization_id = v.organization_id AND ct.do_not_contact
-             AND ct.automation_hold_at IS NULL AND ct.unsubscribed_at IS NULL;
-        ELSIF v.flag = 'do_not_contact' THEN
-          UPDATE public.contacts ct SET do_not_contact = true, updated_at = now()
-           WHERE ct.id = v_twin AND ct.organization_id = v.organization_id AND ct.do_not_contact IS DISTINCT FROM true;
-        ELSE
-          UPDATE public.contacts ct SET unsubscribed_at = COALESCE(v.flag_at, v.at), updated_at = now()
-           WHERE ct.id = v_twin AND ct.organization_id = v.organization_id AND ct.unsubscribed_at IS NULL;
-        END IF;
-      EXCEPTION WHEN query_canceled OR OTHERS THEN   -- the others are carried; the note waits for this one
-        v_error := SQLSTATE;
-      END;
-    END LOOP;
-    v_result := CASE WHEN v_error IS NULL THEN 'carried' WHEN NOT v.value AND v.tries >= 19 THEN 'given_up' END;
+    v_all := public.crm_opt_out_group(v.organization_id, v.contact_id, true);
+    v_live := public.crm_opt_out_group(v.organization_id, v.contact_id, false);
+    -- a look: what was not there at the merge and what no note of this person has brought since
+    SELECT COALESCE(array_agg(f.flag), '{}'::text[]) INTO v_flags
+      FROM (VALUES ('do_not_contact', v_contact.stop), ('unsubscribed_at', v_contact.left_at IS NOT NULL)) AS f(flag, holds)
+     WHERE f.holds AND (f.flag = v.flag OR (v.flag = 'check' AND NOT f.flag = ANY (v.seen) AND NOT EXISTS (
+             SELECT 1 FROM public.crm_opt_out_notes n
+              WHERE n.contact_id = ANY (v.contact_id || COALESCE(v_all, '{}'::uuid[])) AND n.flag = f.flag AND n.id > v.id)));
+    v_want := ARRAY(SELECT t FROM unnest(COALESCE(v.targets, v_all)) t WHERE t = ANY (v_all) ORDER BY t);
+    v_missed := ARRAY(SELECT t FROM unnest(v_want) t WHERE NOT COALESCE(t = ANY (v_live), false));
+    IF cardinality(v_flags) = 0 THEN
+      v_result := CASE v.flag WHEN 'check' THEN 'nothing' ELSE 'superseded' END;
+      v_missed := '{}'::uuid[];
+    ELSIF cardinality(v_want) = 0 THEN
+      v_result := 'not_merged';
+    ELSE
+      FOREACH v_one IN ARRAY v_want LOOP
+        CONTINUE WHEN v_one = ANY (v_missed);
+        BEGIN
+          UPDATE public.contacts ct
+             SET do_not_contact = ct.do_not_contact OR 'do_not_contact' = ANY (v_flags),
+                 unsubscribed_at = COALESCE(ct.unsubscribed_at, CASE WHEN 'unsubscribed_at' = ANY (v_flags) THEN v_contact.left_at END),
+                 updated_at = now()
+           WHERE ct.id = v_one AND ct.organization_id = v.organization_id
+             AND (('do_not_contact' = ANY (v_flags) AND ct.do_not_contact IS DISTINCT FROM true)
+                  OR ('unsubscribed_at' = ANY (v_flags) AND ct.unsubscribed_at IS NULL));
+        EXCEPTION WHEN query_canceled OR OTHERS THEN   -- the others are carried; the note waits for this one
+          v_failed := v_failed || v_one;
+          v_error := SQLSTATE;
+        END;
+      END LOOP;
+      v_result := CASE WHEN cardinality(v_failed) > 0 THEN NULL
+                       WHEN cardinality(v_missed) = cardinality(v_want) THEN 'disconnected' ELSE 'carried' END;
+    END IF;
   END IF;
   UPDATE public.crm_opt_out_notes n
-     SET done_at = CASE WHEN v_result IS NOT NULL THEN now() END, result = v_result, error_code = v_error,
-         tries = n.tries + CASE WHEN v_error IS NULL THEN 0 ELSE 1 END,
-         run_after = CASE WHEN v_result IS NULL
-                          THEN now() + LEAST(interval '30 seconds' * power(2, LEAST(n.tries, 10)), interval '1 hour') ELSE n.run_after END
+     SET done_at = CASE WHEN v_result IS NOT NULL THEN now() END, result = v_result,
+         targets = CASE WHEN v_result IS NULL THEN v_failed ELSE n.targets END,
+         missed = NULLIF(ARRAY(SELECT DISTINCT t FROM unnest(COALESCE(n.missed, '{}'::uuid[]) || COALESCE(v_missed, '{}'::uuid[])) t),
+                         '{}'::uuid[])
    WHERE n.id = v.id;
+  IF v_result IS NULL THEN
+    PERFORM public.crm_opt_out_note_failed(v.id, v_error);
+  END IF;
   RETURN COALESCE(v_result, 'waits');
 END;
 $$;
 
 -- The open notes in their order, each in a transaction of its own, at most p_limit of them and p_seconds a run; one run at a
--- time. What was done 30 days ago goes.
+-- time. A note that fails altogether stops none of the others. What was done 30 days ago goes.
 CREATE OR REPLACE PROCEDURE public.crm_carry_opt_outs(p_limit integer DEFAULT 500, p_seconds numeric DEFAULT 20)
 LANGUAGE plpgsql
 AS $$
@@ -547,14 +594,49 @@ BEGIN
     SELECT n.id INTO v_id FROM public.crm_opt_out_notes n
      WHERE n.done_at IS NULL AND n.run_after <= clock_timestamp() AND n.id > v_id ORDER BY n.id LIMIT 1;
     EXIT WHEN v_id IS NULL;
-    PERFORM public.crm_carry_opt_out_note(v_id);
+    BEGIN
+      PERFORM public.crm_carry_opt_out_note(v_id);
+    EXCEPTION WHEN query_canceled OR OTHERS THEN
+      RAISE WARNING 'crm_carry_opt_outs: note % not carried: %', v_id, SQLSTATE;
+      BEGIN
+        PERFORM public.crm_opt_out_note_failed(v_id, SQLSTATE);
+      EXCEPTION WHEN query_canceled OR OTHERS THEN   -- it stays open and due
+        RAISE WARNING 'crm_carry_opt_outs: note % not put back: %', v_id, SQLSTATE;
+      END;
+    END;
     COMMIT;
     EXIT WHEN clock_timestamp() >= v_until;
   END LOOP;
   DELETE FROM public.crm_opt_out_notes d WHERE d.id IN (
-    SELECT n.id FROM public.crm_opt_out_notes n WHERE n.done_at < now() - interval '30 days' LIMIT 1000);
+    SELECT n.id FROM public.crm_opt_out_notes n
+     WHERE n.done_at < now() - interval '30 days' AND (n.missed IS NULL OR n.done_at < now() - interval '1 year') LIMIT 1000);
   COMMIT;
   PERFORM pg_advisory_unlock(v_lock);
+END;
+$$;
+
+-- A connection that comes back (crm_connect, D37) joins its contacts again: what was opted out meanwhile, and still is, is
+-- carried now to those it left out.
+CREATE OR REPLACE FUNCTION public.crm_reopen_opt_out_notes()
+RETURNS trigger
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = public, pg_temp
+AS $$
+BEGIN
+  UPDATE public.crm_opt_out_notes n
+     SET done_at = CASE WHEN o.still THEN NULL ELSE n.done_at END, result = CASE WHEN o.still THEN NULL ELSE 'superseded' END,
+         tries = 0, run_after = now(), targets = n.missed, missed = NULL
+    FROM (SELECT w.id, COALESCE(CASE w.flag WHEN 'do_not_contact' THEN ct.do_not_contact
+                                            WHEN 'unsubscribed_at' THEN ct.unsubscribed_at IS NOT NULL ELSE true END, false) AS still
+            FROM public.crm_opt_out_notes w
+            LEFT JOIN public.contacts ct ON ct.id = w.contact_id AND ct.organization_id = w.organization_id
+           WHERE w.organization_id = NEW.organization_id AND w.missed IS NOT NULL AND w.done_at IS NOT NULL) o
+   WHERE n.id = o.id;
+  RETURN NULL;
+EXCEPTION WHEN OTHERS THEN   -- the sign-in stands
+  RAISE WARNING 'crm_reopen_opt_out_notes: %: %', NEW.id, SQLSTATE;
+  RETURN NULL;
 END;
 $$;
 
@@ -583,6 +665,8 @@ DECLARE
   v_target text := p_into;
   v_next text;
   v_note bigint;
+  v_side_from uuid[];
+  v_side_into uuid[];
   v_answer text := 'joined';
 BEGIN
   PERFORM public.crm_connection_of(p_organization_id, p_connection_id);
@@ -637,6 +721,10 @@ BEGIN
     UPDATE public.crm_external_ids x SET remote_deleted_at = NULL, field_hash = NULL, updated_at = now()
      WHERE x.id = v_into.id AND x.remote_deleted_at IS NOT NULL;
   END IF;
+  IF p_object = 'person' THEN   -- the two humans as they were, before they are joined
+    v_side_from := v_from.sellton_id || COALESCE(public.crm_opt_out_group(p_organization_id, v_from.sellton_id, true), '{}'::uuid[]);
+    v_side_into := v_into.sellton_id || COALESCE(public.crm_opt_out_group(p_organization_id, v_into.sellton_id, true), '{}'::uuid[]);
+  END IF;
   IF v_into.sellton_id <> v_from.sellton_id THEN
     INSERT INTO public.crm_sync_issues (organization_id, connection_id, run_id, object, remote_id, kind, reason,
                                         sellton_id)
@@ -649,22 +737,35 @@ BEGIN
    WHERE x.id = v_from.id;
   UPDATE public.crm_external_ids x SET merged_into_remote_id = v_target, updated_at = now()
    WHERE x.connection_id = p_connection_id AND x.object = p_object AND x.merged_into_remote_id = p_from;
-  IF p_object = 'person' THEN
+  IF p_object = 'person' AND NOT v_side_into && v_side_from THEN
+    -- what either side holds now goes to the other side; a minute later both are looked at once more, for an opt-out that was
+    -- being written while the two were joined (its trigger saw no merge, and this call not its flag)
     FOR v_note IN
-      WITH made AS (
-        INSERT INTO public.crm_opt_out_notes (organization_id, contact_id, flag, value, flag_at)
-        SELECT p_organization_id, ct.id, f.flag, true, f.flag_at
-          FROM public.contacts ct
-         CROSS JOIN LATERAL (VALUES ('do_not_contact', COALESCE(ct.do_not_contact, false), NULL::timestamptz),
-                                    ('unsubscribed_at', ct.unsubscribed_at IS NOT NULL, ct.unsubscribed_at)) AS f(flag, holds, flag_at)
-         WHERE ct.organization_id = p_organization_id AND f.holds AND ct.id IN (
-                 SELECT x.sellton_id FROM public.crm_external_ids x
-                  WHERE x.connection_id = p_connection_id AND x.object = 'person'
-                    AND (x.remote_id = v_target OR x.merged_into_remote_id = v_target))
-        RETURNING id)
-      SELECT m.id FROM made m ORDER BY m.id
+      WITH sides AS (
+        SELECT t AS id, v_side_into AS others FROM unnest(v_side_from) t
+        UNION ALL SELECT t, v_side_from FROM unnest(v_side_into) t
+      ), made AS (
+        INSERT INTO public.crm_opt_out_notes (organization_id, contact_id, flag, seen, targets, run_after)
+        SELECT p_organization_id, ct.id, f.flag,
+               CASE WHEN f.flag = 'check' THEN (SELECT array_remove(ARRAY[
+                 CASE WHEN bool_or(h.do_not_contact) THEN 'do_not_contact' END,
+                 CASE WHEN bool_or(h.unsubscribed_at IS NOT NULL) THEN 'unsubscribed_at' END], NULL)
+                   FROM public.contacts h WHERE h.organization_id = p_organization_id AND h.id = ANY (v_side_from || v_side_into))
+                    ELSE '{}'::text[] END,
+               s.others, CASE WHEN f.flag = 'check' THEN now() + interval '1 minute' ELSE now() END
+          FROM sides s
+          JOIN public.contacts ct ON ct.id = s.id AND ct.organization_id = p_organization_id
+         CROSS JOIN LATERAL (VALUES ('do_not_contact', COALESCE(ct.do_not_contact, false)),
+                                    ('unsubscribed_at', ct.unsubscribed_at IS NOT NULL), ('check', true)) AS f(flag, holds)
+         WHERE f.holds
+        RETURNING id, flag)
+      SELECT m.id FROM made m WHERE m.flag <> 'check' ORDER BY m.id
     LOOP
-      PERFORM public.crm_carry_opt_out_note(v_note);
+      BEGIN
+        PERFORM public.crm_carry_opt_out_note(v_note);
+      EXCEPTION WHEN query_canceled OR OTHERS THEN   -- the next run carries it
+        RAISE WARNING 'crm_move_link: opt-out note % not carried: %', v_note, SQLSTATE;
+      END;
     END LOOP;
   END IF;
   RETURN v_answer;
@@ -1033,7 +1134,9 @@ BEGIN
     'public.purge_crm_ended(text, timestamptz, integer)',
     'public.purge_crm_ended_all(integer, numeric)',
     'public.crm_note_opt_out()',
-    'public.crm_opt_out_twins(text, uuid)',
+    'public.crm_opt_out_group(text, uuid, boolean)',
+    'public.crm_opt_out_note_failed(bigint, text)',
+    'public.crm_reopen_opt_out_notes()',
     'public.crm_carry_opt_out_note(bigint)',
     'public.crm_clear_connection_secret(text, uuid)',
     'public.purge_crm_sync(text, timestamptz, integer)'
@@ -1043,6 +1146,9 @@ BEGIN
   END LOOP;
 END;
 $$;
+
+REVOKE ALL ON PROCEDURE public.crm_carry_opt_outs(integer, numeric) FROM PUBLIC, anon, authenticated;
+GRANT EXECUTE ON PROCEDURE public.crm_carry_opt_outs(integer, numeric) TO service_role;
 
 -- The schedule (idempotent; as 487).
 DO $$
@@ -1068,7 +1174,7 @@ BEGIN
 END;
 $$;
 
--- Last: what takes a lock on a table others write (each index build blocks its writers, the trigger the writers of contacts), so
+-- Last: what takes a lock on a table others write (each index build blocks its writers, a trigger the writers of its table), so
 -- that no lock is held while the rest of this file runs.
 CREATE INDEX IF NOT EXISTS idx_crm_webhook_events_raw
   ON public.crm_webhook_events (organization_id, processed_at) WHERE raw IS NOT NULL;
@@ -1092,8 +1198,15 @@ DROP TRIGGER IF EXISTS trg_crm_note_opt_out ON public.contacts;
 CREATE TRIGGER trg_crm_note_opt_out
   AFTER UPDATE OF do_not_contact, unsubscribed_at ON public.contacts
   FOR EACH ROW
-  WHEN (COALESCE(OLD.do_not_contact, false) <> COALESCE(NEW.do_not_contact, false)
-        OR (OLD.unsubscribed_at IS NULL) <> (NEW.unsubscribed_at IS NULL))
+  WHEN ((COALESCE(NEW.do_not_contact, false) AND NOT COALESCE(OLD.do_not_contact, false))
+        OR (NEW.unsubscribed_at IS NOT NULL AND OLD.unsubscribed_at IS NULL))
   EXECUTE FUNCTION public.crm_note_opt_out();
+
+DROP TRIGGER IF EXISTS trg_crm_reopen_opt_out_notes ON public.crm_connections;
+CREATE TRIGGER trg_crm_reopen_opt_out_notes
+  AFTER UPDATE OF status ON public.crm_connections
+  FOR EACH ROW
+  WHEN (OLD.status = 'disconnected' AND NEW.status <> 'disconnected')
+  EXECUTE FUNCTION public.crm_reopen_opt_out_notes();
 
 NOTIFY pgrst, 'reload schema';

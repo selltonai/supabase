@@ -12,7 +12,7 @@ DO $$
 DECLARE
   a text := 'crm-wh-a'; b text := 'crm-wh-b';
   c crm_connections; e crm_webhook_events; co uuid; co2 uuid; pl uuid; d uuid; d2 uuid; n integer; m integer; t text;
-  v jsonb; v_run uuid; v_run2 uuid; v_contact uuid; j crm_jobs; x crm_external_ids; big text;
+  v jsonb; v_run uuid; v_run2 uuid; v_contact uuid; v_second uuid; c2 crm_connections; j crm_jobs; x crm_external_ids; big text;
 BEGIN
   -- the registry: one connector's own headers; a credential header is refused
   INSERT INTO crm_providers (provider, display_name, is_crm, webhook_headers)
@@ -262,108 +262,138 @@ BEGIN
   PERFORM crm_move_link(a, c.id, v_run, 'person', 'p2', 'p3');
   SELECT count(*) INTO n FROM contacts WHERE organization_id = a AND name LIKE 'Merge p%' AND do_not_contact AND unsubscribed_at = '2026-11-01T00:00:00Z';
   IF n <> 3 THEN RAISE EXCEPTION 'the opt-out was lost in the chain: %', n; END IF;
-  IF EXISTS (SELECT 1 FROM crm_opt_out_notes WHERE organization_id = a AND done_at IS NULL) THEN RAISE EXCEPTION 'the merge left a note'; END IF;
-  -- later: a write notes it and touches no other contact; the note is carried, a clear by a person stays cleared (N2, N3, T1, T2)
-  ALTER TABLE contacts ADD COLUMN IF NOT EXISTS automation_hold_at timestamptz;
+  SELECT count(*) INTO n FROM crm_opt_out_notes WHERE organization_id = a AND done_at IS NULL;
+  SELECT count(*) INTO m FROM crm_opt_out_notes WHERE organization_id = a AND done_at IS NULL AND flag = 'check' AND run_after = now() + interval '1 minute';
+  IF n <> 5 OR m <> 5 THEN RAISE EXCEPTION 'one look a contact a minute after each merge: % %', n, m; END IF;
+  UPDATE contacts SET do_not_contact = false WHERE organization_id = a AND name = 'Merge p1';   -- within the minute
+  PERFORM crm_carry_opt_out_note(id) FROM crm_opt_out_notes WHERE done_at IS NULL ORDER BY id;
+  IF (SELECT do_not_contact FROM contacts WHERE organization_id = a AND name = 'Merge p1') THEN RAISE EXCEPTION 'a look set it again'; END IF;
+  UPDATE contacts SET do_not_contact = true WHERE organization_id = a AND name = 'Merge p1';
+  PERFORM crm_carry_opt_out_note(id) FROM crm_opt_out_notes WHERE done_at IS NULL ORDER BY id;
+  IF EXISTS (SELECT 1 FROM crm_opt_out_notes WHERE flag = 'check' AND result IS DISTINCT FROM 'nothing') THEN RAISE EXCEPTION 'a look that found what was there'; END IF;
+  -- only a flag that is set makes a note; a clear is this contact's alone, and nothing sets it there again
   DELETE FROM crm_opt_out_notes;
-  UPDATE contacts SET do_not_contact = false WHERE organization_id = a AND name = 'Merge p2';
-  SELECT count(*) INTO n FROM contacts WHERE organization_id = a AND name IN ('Merge p1', 'Merge p3') AND do_not_contact;
-  IF n <> 2 THEN RAISE EXCEPTION 'a write touched another contact'; END IF;
-  SELECT count(*) INTO n FROM crm_opt_out_notes WHERE flag = 'do_not_contact' AND NOT value AND done_at IS NULL;
-  IF n <> 1 THEN RAISE EXCEPTION 'notes: %', n; END IF;
-  -- T2: who unsubscribed stays, so does one a person holds
-  IF crm_carry_opt_out_note((SELECT max(id) FROM crm_opt_out_notes)) <> 'carried' THEN RAISE EXCEPTION 'clear'; END IF;
-  SELECT count(*) INTO n FROM contacts WHERE organization_id = a AND name IN ('Merge p1', 'Merge p3') AND do_not_contact;
-  IF n <> 2 THEN RAISE EXCEPTION 'a clear went to one that unsubscribed: %', n; END IF;
-  UPDATE contacts SET unsubscribed_at = NULL WHERE organization_id = a AND name LIKE 'Merge p%';
-  PERFORM crm_carry_opt_out_note(id) FROM crm_opt_out_notes WHERE done_at IS NULL ORDER BY id;
-  SELECT count(*) INTO n FROM crm_opt_out_notes WHERE flag = 'unsubscribed_at' AND result = 'kept';
-  IF n <> 3 OR EXISTS (SELECT 1 FROM contacts WHERE organization_id = a AND name LIKE 'Merge p%' AND unsubscribed_at IS NOT NULL) THEN RAISE EXCEPTION 'the unsubscribe came back: %', n; END IF;
-  UPDATE contacts SET do_not_contact = true, automation_hold_at = CASE WHEN name = 'Merge p3' THEN now() END WHERE organization_id = a AND name LIKE 'Merge p%';
-  PERFORM crm_carry_opt_out_note(id) FROM crm_opt_out_notes WHERE done_at IS NULL ORDER BY id;
-  UPDATE crm_opt_out_notes SET at = at - interval '1 minute', tx = 1;
-  UPDATE contacts SET do_not_contact = false WHERE organization_id = a AND name = 'Merge p1';
-  PERFORM crm_carry_opt_out_note(id) FROM crm_opt_out_notes WHERE done_at IS NULL ORDER BY id;
-  SELECT array_agg(name ORDER BY name)::text INTO t FROM contacts WHERE organization_id = a AND name LIKE 'Merge p%' AND do_not_contact;
-  IF t IS DISTINCT FROM '{"Merge p3"}' THEN RAISE EXCEPTION 'a clear and a hold: %', t; END IF;
-  -- nothing sets it again: a sweep, the merge told again, the notes
+  UPDATE contacts SET do_not_contact = false, unsubscribed_at = NULL WHERE organization_id = a AND name = 'Merge p2';
+  IF EXISTS (SELECT 1 FROM crm_opt_out_notes) THEN RAISE EXCEPTION 'a clear was noted'; END IF;
   PERFORM crm_outbox_sweep(a, c.id, 1000);
   PERFORM crm_move_link(a, c.id, v_run, 'person', 'p1', 'p3');
   PERFORM crm_carry_opt_out_note(id) FROM crm_opt_out_notes ORDER BY id;
-  SELECT array_agg(name ORDER BY name)::text INTO t FROM contacts WHERE organization_id = a AND name LIKE 'Merge p%' AND do_not_contact;
-  IF t IS DISTINCT FROM '{"Merge p3"}' THEN RAISE EXCEPTION 'set again by itself: %', t; END IF;
-  -- one statement that sets one and clears another: the set wins, in whichever order
-  UPDATE contacts SET automation_hold_at = NULL WHERE organization_id = a;
-  FOR i IN 1..2 LOOP
-    ALTER TABLE contacts DISABLE TRIGGER trg_crm_note_opt_out;
-    UPDATE contacts SET do_not_contact = (name = 'Merge p3') WHERE organization_id = a AND name LIKE 'Merge p%';
-    ALTER TABLE contacts ENABLE TRIGGER trg_crm_note_opt_out;
-    UPDATE contacts SET do_not_contact = (name = 'Merge p1') WHERE organization_id = a AND name LIKE 'Merge p%';
-    SELECT count(*) INTO n FROM crm_opt_out_notes WHERE done_at IS NULL;
-    IF i = 1 THEN PERFORM crm_carry_opt_out_note(id) FROM (SELECT id FROM crm_opt_out_notes WHERE done_at IS NULL ORDER BY value, id) q;
-    ELSE PERFORM crm_carry_opt_out_note(id) FROM (SELECT id FROM crm_opt_out_notes WHERE done_at IS NULL ORDER BY value DESC, id) q; END IF;
-    SELECT count(*) INTO m FROM contacts WHERE organization_id = a AND name LIKE 'Merge p%' AND do_not_contact;
-    IF n <> 2 OR m <> 3 THEN RAISE EXCEPTION 'one set, one cleared (%): % %', i, n, m; END IF;
-    UPDATE crm_opt_out_notes SET at = at - interval '1 minute', tx = 1;
-  END LOOP;
-  UPDATE crm_opt_out_notes SET at = at - interval '1 minute', tx = 1;
-  UPDATE contacts SET do_not_contact = (name <> 'Merge p1') WHERE organization_id = a AND name IN ('Merge p1', 'Merge p2');
-  UPDATE contacts SET do_not_contact = true WHERE organization_id = a AND name = 'Merge p1';   -- taken back at once: superseded
+  SELECT array_agg(name ORDER BY name)::text INTO t FROM contacts WHERE organization_id = a AND name LIKE 'Merge p%' AND do_not_contact AND unsubscribed_at IS NOT NULL;
+  IF t IS DISTINCT FROM '{"Merge p1","Merge p3"}' OR (SELECT do_not_contact FROM contacts WHERE organization_id = a AND name = 'Merge p2') THEN RAISE EXCEPTION 'a clear: %', t; END IF;
+  -- nor does another merge into the group: what the group holds goes to the new one, not to the one that was cleared
+  INSERT INTO contacts (organization_id, name) VALUES (a, 'Merge p5') RETURNING id INTO v_contact;
+  INSERT INTO crm_external_ids (organization_id, connection_id, object, sellton_id, remote_id, field_hash) VALUES (a, c.id, 'person', v_contact, 'p5', 'h');
+  PERFORM crm_move_link(a, c.id, v_run, 'person', 'p5', 'p3');
   PERFORM crm_carry_opt_out_note(id) FROM crm_opt_out_notes WHERE done_at IS NULL ORDER BY id;
-  SELECT count(*) INTO m FROM contacts WHERE organization_id = a AND name LIKE 'Merge p%' AND do_not_contact;
-  IF m <> 3 OR NOT EXISTS (SELECT 1 FROM crm_opt_out_notes WHERE result = 'superseded') THEN RAISE EXCEPTION 'superseded: %', m; END IF;
-  -- a set by a pull is noted like any other, and a carried flag is no note of its own
-  UPDATE contacts SET do_not_contact = false WHERE organization_id = a AND name LIKE 'Merge p%';
+  IF NOT (SELECT do_not_contact FROM contacts WHERE id = v_contact) OR (SELECT do_not_contact FROM contacts WHERE organization_id = a AND name = 'Merge p2') THEN
+    RAISE EXCEPTION 'a third one'; END IF;
+  -- a new opt-out of one is everybody's, through the app, a pull or a person; the write touches one contact, the note the others
+  UPDATE contacts SET do_not_contact = false, unsubscribed_at = NULL WHERE organization_id = a AND name LIKE 'Merge p%';
   DELETE FROM crm_opt_out_notes;
   PERFORM crm_update_contacts(a, (SELECT jsonb_agg(jsonb_build_object('id', id, 'do_not_contact', true)) FROM contacts WHERE organization_id = a AND name = 'Merge p3'));
+  SELECT count(*) INTO m FROM contacts WHERE organization_id = a AND name LIKE 'Merge p%' AND do_not_contact;
+  IF m <> 1 THEN RAISE EXCEPTION 'a write touched another contact: %', m; END IF;
   PERFORM crm_carry_opt_out_note(id) FROM crm_opt_out_notes WHERE done_at IS NULL ORDER BY id;
   SELECT count(*) INTO n FROM crm_opt_out_notes;
+  SELECT count(*) INTO m FROM contacts WHERE organization_id = a AND name LIKE 'Merge p%' AND do_not_contact AND unsubscribed_at IS NULL;
+  IF n <> 1 OR m <> 4 THEN RAISE EXCEPTION 'a pull: % %', n, m; END IF;
+  UPDATE contacts SET unsubscribed_at = '2026-11-02T00:00:00Z' WHERE organization_id = a AND name = 'Merge p1';
+  PERFORM crm_carry_opt_out_note(id) FROM crm_opt_out_notes WHERE done_at IS NULL ORDER BY id;
+  SELECT count(*) INTO m FROM contacts WHERE organization_id = a AND name LIKE 'Merge p%' AND unsubscribed_at = '2026-11-02T00:00:00Z';
+  IF m <> 4 THEN RAISE EXCEPTION 'an unsubscribe: %', m; END IF;
+  -- set and cleared in one statement, or set and taken back before the note was read: only what is set then is shared
+  UPDATE contacts SET do_not_contact = (name = 'Merge p1') WHERE organization_id = a AND name LIKE 'Merge p%';
+  UPDATE contacts SET do_not_contact = (name = 'Merge p2') WHERE organization_id = a AND name LIKE 'Merge p%';
+  PERFORM crm_carry_opt_out_note(id) FROM crm_opt_out_notes WHERE done_at IS NULL ORDER BY id;
   SELECT count(*) INTO m FROM contacts WHERE organization_id = a AND name LIKE 'Merge p%' AND do_not_contact;
-  IF n <> 1 OR m <> 3 THEN RAISE EXCEPTION 'a pull: % %', n, m; END IF;
-  -- nobody else: a contact that is not merged notes nothing, nor does a write that changes neither flag
+  IF m <> 4 THEN RAISE EXCEPTION 'one set, one cleared: %', m; END IF;
+  UPDATE contacts SET do_not_contact = false WHERE organization_id = a AND name LIKE 'Merge p%';
+  UPDATE contacts SET do_not_contact = true WHERE organization_id = a AND name = 'Merge p1';
+  UPDATE contacts SET do_not_contact = false WHERE organization_id = a AND name = 'Merge p1';
+  t := crm_carry_opt_out_note((SELECT id FROM crm_opt_out_notes WHERE done_at IS NULL));
+  SELECT count(*) INTO m FROM contacts WHERE organization_id = a AND name LIKE 'Merge p%' AND do_not_contact;
+  IF t <> 'superseded' OR m <> 0 THEN RAISE EXCEPTION 'taken back: % %', t, m; END IF;
+  -- nobody else: a contact that is not merged notes nothing, nor does a write that sets neither flag
   INSERT INTO contacts (organization_id, name) VALUES (a, 'Not merged') RETURNING id INTO v_contact;
   INSERT INTO crm_external_ids (organization_id, connection_id, object, sellton_id, remote_id, field_hash) VALUES (a, c.id, 'person', v_contact, 'p9', 'h');
   UPDATE contacts SET do_not_contact = true WHERE id = v_contact;
-  UPDATE contacts SET headline = 'x', do_not_contact = true WHERE organization_id = a AND name = 'Merge p3';
-  SELECT count(*) INTO n FROM crm_opt_out_notes;
-  IF n <> 1 THEN RAISE EXCEPTION 'noted: %', n; END IF;
-  -- a twin that is gone, one of another workspace, one that another trigger refuses; the own write always stands
-  UPDATE contacts SET do_not_contact = false WHERE organization_id = a AND name LIKE 'Merge p%';
+  UPDATE contacts SET headline = 'x' WHERE organization_id = a AND name = 'Merge p3';
+  IF EXISTS (SELECT 1 FROM crm_opt_out_notes WHERE done_at IS NULL) THEN RAISE EXCEPTION 'noted'; END IF;
+  -- the whole set of joined contacts, over every connection: p9 and p10 are one through a second connection, p10 and p3 here (F4)
+  INSERT INTO crm_providers (provider, display_name, is_crm) VALUES ('wh_second', 'Second', true);
+  c2 := crm_connect(a, 'wh_second', '900', 'api_token', '{}', 'wh-u');
+  INSERT INTO contacts (organization_id, name) VALUES (a, 'Merge p10') RETURNING id INTO v_second;
+  INSERT INTO crm_external_ids (organization_id, connection_id, object, sellton_id, remote_id, merged_into_remote_id, remote_deleted_at) VALUES
+    (a, c.id, 'person', v_second, 'p10', 'p3', now());
+  INSERT INTO crm_external_ids (organization_id, connection_id, object, sellton_id, remote_id, merged_into_remote_id, remote_deleted_at) VALUES
+    (a, c2.id, 'person', v_second, 's10', NULL, NULL), (a, c2.id, 'person', v_contact, 's9', 's10', now());
+  UPDATE contacts SET do_not_contact = false WHERE organization_id = a;
+  UPDATE contacts SET do_not_contact = true WHERE organization_id = a AND name = 'Merge p1';
+  PERFORM crm_carry_opt_out_note(id) FROM crm_opt_out_notes WHERE done_at IS NULL ORDER BY id;
+  SELECT count(*) INTO m FROM contacts WHERE organization_id = a AND (name LIKE 'Merge p%' OR id = v_contact) AND do_not_contact;
+  IF m <> 6 THEN RAISE EXCEPTION 'joined over two connections: %', m; END IF;
+  -- one of the two is disconnected: those it joins are left out and remembered; opted out meanwhile, they follow when it is back,
+  -- and one that was reached and cleared since is left alone
+  UPDATE contacts SET do_not_contact = false WHERE organization_id = a;
+  UPDATE crm_connections SET status = 'disconnected', disconnected_at = now() WHERE id = c2.id;
+  UPDATE contacts SET do_not_contact = true WHERE organization_id = a AND name = 'Merge p1';
+  PERFORM crm_carry_opt_out_note(id) FROM crm_opt_out_notes WHERE done_at IS NULL ORDER BY id;
+  SELECT count(*) INTO m FROM contacts WHERE organization_id = a AND name LIKE 'Merge p%' AND do_not_contact;
+  SELECT count(*) INTO n FROM crm_opt_out_notes WHERE missed = ARRAY[v_contact] AND result = 'carried';
+  IF m <> 5 OR n <> 1 OR (SELECT do_not_contact FROM contacts WHERE id = v_contact) THEN RAISE EXCEPTION 'half disconnected: % %', m, n; END IF;
+  UPDATE contacts SET do_not_contact = true WHERE id = v_contact;
+  PERFORM crm_carry_opt_out_note(id) FROM crm_opt_out_notes WHERE done_at IS NULL ORDER BY id;
+  IF (SELECT result FROM crm_opt_out_notes ORDER BY id DESC LIMIT 1) <> 'disconnected' THEN RAISE EXCEPTION 'all disconnected'; END IF;
+  UPDATE contacts SET do_not_contact = false WHERE id IN (v_contact) OR (organization_id = a AND name = 'Merge p2');
+  c2 := crm_connect(a, 'wh_second', '900', 'api_token', '{}', 'wh-u');
+  PERFORM crm_carry_opt_out_note(id) FROM crm_opt_out_notes WHERE done_at IS NULL ORDER BY id;
+  IF NOT (SELECT do_not_contact FROM contacts WHERE id = v_contact) OR (SELECT do_not_contact FROM contacts WHERE organization_id = a AND name = 'Merge p2')
+     OR EXISTS (SELECT 1 FROM crm_opt_out_notes WHERE missed IS NOT NULL OR done_at IS NULL) THEN RAISE EXCEPTION 'connected again'; END IF;
+  PERFORM crm_connect(a, 'wh_second', '900', 'api_token', '{}', 'wh-u');   -- again: nothing is opened a second time
+  IF EXISTS (SELECT 1 FROM crm_opt_out_notes WHERE done_at IS NULL) THEN RAISE EXCEPTION 'opened twice'; END IF;
+  DELETE FROM crm_external_ids WHERE connection_id = c2.id;
+  DELETE FROM crm_external_ids WHERE connection_id = c.id AND remote_id IN ('p9', 'p10', 'p5');
+  -- one that is gone, one of another workspace, one that another rule refuses: the note waits for that one alone, the own write
+  -- always stands, the fifth time it is listed, and it never ends by itself
+  UPDATE contacts SET do_not_contact = false WHERE organization_id = a;
   DELETE FROM crm_opt_out_notes;
-  INSERT INTO contacts (organization_id, name) VALUES (b, 'Elsewhere') RETURNING id INTO v_contact;
-  UPDATE crm_external_ids SET sellton_id = v_contact WHERE connection_id = c.id AND remote_id = 'p1';
+  INSERT INTO contacts (organization_id, name) VALUES (b, 'Elsewhere') RETURNING id INTO v_second;
+  INSERT INTO crm_external_ids (organization_id, connection_id, object, sellton_id, remote_id, merged_into_remote_id, remote_deleted_at) VALUES
+    (a, c.id, 'person', v_second, 'px', 'p3', now());
   ALTER TABLE contacts ADD CONSTRAINT wh_twin CHECK (name <> 'Merge p3' OR NOT do_not_contact);
   UPDATE contacts SET do_not_contact = true WHERE organization_id = a AND name = 'Merge p2';
   t := crm_carry_opt_out_note((SELECT id FROM crm_opt_out_notes WHERE done_at IS NULL));
-  SELECT count(*) INTO n FROM crm_opt_out_notes WHERE done_at IS NULL AND tries = 1 AND error_code = '23514' AND run_after > now();
-  IF t <> 'waits' OR n <> 1 OR (SELECT do_not_contact FROM contacts WHERE id = v_contact)
+  SELECT count(*) INTO n FROM crm_opt_out_notes WHERE done_at IS NULL AND tries = 1 AND error_code = '23514' AND run_after > now() AND cardinality(targets) = 1;
+  IF t <> 'waits' OR n <> 1 OR (SELECT do_not_contact FROM contacts WHERE id = v_second) OR NOT (SELECT do_not_contact FROM contacts WHERE organization_id = a AND name = 'Merge p1')
      OR NOT (SELECT do_not_contact FROM contacts WHERE organization_id = a AND name = 'Merge p2') THEN RAISE EXCEPTION 'refused: % %', t, n; END IF;
+  UPDATE contacts SET do_not_contact = false WHERE organization_id = a AND name = 'Merge p1';   -- cleared while the note waits for p3
+  FOR i IN 1..30 LOOP PERFORM crm_carry_opt_out_note((SELECT id FROM crm_opt_out_notes WHERE done_at IS NULL)); END LOOP;
+  SELECT count(*) INTO n FROM crm_sync_issues WHERE connection_id = c.id AND reason LIKE 'opt_out_not_shared:%' AND kind = 'skipped' AND remote_id = 'p2';
+  IF n <> 1 OR (SELECT run_after - now() FROM crm_opt_out_notes WHERE done_at IS NULL) <> interval '1 hour' THEN RAISE EXCEPTION 'listed: %', n; END IF;
   ALTER TABLE contacts DROP CONSTRAINT wh_twin;
   t := crm_carry_opt_out_note((SELECT id FROM crm_opt_out_notes WHERE done_at IS NULL));
-  IF t <> 'carried' OR NOT (SELECT do_not_contact FROM contacts WHERE organization_id = a AND name = 'Merge p3') THEN RAISE EXCEPTION 'carried later: %', t; END IF;
-  UPDATE contacts SET do_not_contact = false WHERE organization_id = a AND name = 'Merge p2';
-  DELETE FROM contacts WHERE organization_id = a AND name = 'Merge p2';
+  IF t <> 'carried' OR NOT (SELECT do_not_contact FROM contacts WHERE organization_id = a AND name = 'Merge p3')
+     OR (SELECT do_not_contact FROM contacts WHERE organization_id = a AND name = 'Merge p1') THEN RAISE EXCEPTION 'carried later: %', t; END IF;
+  UPDATE contacts SET do_not_contact = true WHERE organization_id = a AND name = 'Merge p1';
+  DELETE FROM contacts WHERE organization_id = a AND name = 'Merge p1';
   t := crm_carry_opt_out_note((SELECT id FROM crm_opt_out_notes WHERE done_at IS NULL));
   IF t <> 'contact_gone' THEN RAISE EXCEPTION 'gone: %', t; END IF;
-  -- a note that cannot be written costs the write nothing; a disconnected connection shares nothing
-  INSERT INTO contacts (organization_id, name) VALUES (a, 'Merge p4') RETURNING id INTO v_contact;
-  INSERT INTO crm_external_ids (organization_id, connection_id, object, sellton_id, remote_id, merged_into_remote_id, remote_deleted_at)
-  VALUES (a, c.id, 'person', v_contact, 'p4', 'p3', now());
-  UPDATE contacts SET do_not_contact = false WHERE organization_id = a AND name LIKE 'Merge p%';
+  -- a note that cannot be written costs the write nothing; whose links are gone meanwhile shares nothing
+  UPDATE contacts SET do_not_contact = false WHERE organization_id = a;
   DELETE FROM crm_opt_out_notes;
   ALTER TABLE crm_opt_out_notes ADD CONSTRAINT wh_never CHECK (organization_id <> 'crm-wh-a');
-  UPDATE contacts SET do_not_contact = true WHERE id = v_contact;
+  UPDATE contacts SET do_not_contact = true WHERE organization_id = a AND name = 'Merge p2';
   ALTER TABLE crm_opt_out_notes DROP CONSTRAINT wh_never;
-  IF NOT (SELECT do_not_contact FROM contacts WHERE id = v_contact) THEN RAISE EXCEPTION 'the write went with its note'; END IF;
-  UPDATE contacts SET do_not_contact = false WHERE id = v_contact;
-  UPDATE contacts SET do_not_contact = true WHERE id = v_contact;
-  UPDATE crm_connections SET status = 'disconnected' WHERE id = c.id;
-  PERFORM crm_carry_opt_out_note(id) FROM crm_opt_out_notes ORDER BY id;
-  SELECT count(*) INTO n FROM crm_opt_out_notes WHERE result = 'not_merged';
-  UPDATE contacts SET do_not_contact = false WHERE id = v_contact;
-  SELECT count(*) INTO m FROM crm_opt_out_notes WHERE done_at IS NULL;
-  IF n <> 2 OR m <> 0 OR (SELECT do_not_contact FROM contacts WHERE organization_id = a AND name = 'Merge p3') THEN RAISE EXCEPTION 'shared after the end: % %', n, m; END IF;
-  UPDATE crm_connections SET status = 'active' WHERE id = c.id;
+  IF NOT (SELECT do_not_contact FROM contacts WHERE organization_id = a AND name = 'Merge p2') THEN RAISE EXCEPTION 'the write went with its note'; END IF;
+  UPDATE contacts SET do_not_contact = false WHERE organization_id = a;
+  UPDATE contacts SET do_not_contact = true WHERE organization_id = a AND name = 'Merge p2';
+  DELETE FROM crm_external_ids WHERE connection_id = c.id AND remote_id = 'p2';
+  t := crm_carry_opt_out_note((SELECT id FROM crm_opt_out_notes WHERE done_at IS NULL));
+  IF t <> 'not_merged' OR (SELECT do_not_contact FROM contacts WHERE organization_id = a AND name = 'Merge p3') THEN RAISE EXCEPTION 'not merged: %', t; END IF;
+  -- nobody but the service may run it
+  IF has_function_privilege('public', 'public.crm_carry_opt_outs(integer, numeric)', 'EXECUTE') OR has_function_privilege('anon', 'public.crm_carry_opt_outs(integer, numeric)', 'EXECUTE')
+     OR has_function_privilege('authenticated', 'public.crm_carry_opt_outs(integer, numeric)', 'EXECUTE') OR NOT has_function_privilege('service_role', 'public.crm_carry_opt_outs(integer, numeric)', 'EXECUTE')
+     THEN RAISE EXCEPTION 'the procedure is open'; END IF;
   -- deleted or not must be said (second review 13)
   BEGIN
     PERFORM crm_set_links_deleted(a, c.id, v_run, 'deal', ARRAY['m1'], NULL);
@@ -516,7 +546,7 @@ BEGIN
       'crm_stage_records(text, uuid, uuid, text, jsonb)', 'crm_set_links_deleted(text, uuid, uuid, text, text[], boolean)',
       'crm_move_link(text, uuid, uuid, text, text, text)', 'crm_set_webhook_secret(text, uuid, text)',
       'crm_clear_connection_secret(text, uuid)', 'purge_crm_sync(text, timestamptz, integer)',
-      'crm_opt_out_twins(text, uuid)', 'crm_carry_opt_out_note(bigint)', 'crm_set_webhook_url(text, uuid, text)', 'purge_crm_ended(text, timestamptz, integer)',
+      'crm_opt_out_group(text, uuid, boolean)', 'crm_opt_out_note_failed(bigint, text)', 'crm_reopen_opt_out_notes()', 'crm_carry_opt_out_note(bigint)', 'crm_set_webhook_url(text, uuid, text)', 'purge_crm_ended(text, timestamptz, integer)',
       'purge_crm_ended_all(integer, numeric)', 'crm_note_opt_out()', 'crm_deal_is_synced(text, uuid)',
       'crm_aged_open_deals(text[], timestamptz, integer, uuid, boolean)'] LOOP
     IF has_function_privilege('anon', 'public.' || t, 'EXECUTE') OR has_function_privilege('authenticated', 'public.' || t, 'EXECUTE')
