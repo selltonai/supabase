@@ -395,9 +395,12 @@ BEGIN
   EXCEPTION WHEN invalid_parameter_value THEN NULL;
   END;
   SELECT count(*) INTO n FROM crm_field_maps WHERE connection_id = c.id AND map_kind = 'do_not_contact' AND remote_value = '7';
+  UPDATE crm_external_ids SET opt_out_pushed_at = now() WHERE connection_id = c.id AND remote_id = 'p2';
   PERFORM crm_set_field_maps(a, c.id, 'do_not_contact', '[{"object":"person","remote_key":"flag"}]', 'ul-u1');
   SELECT count(*) INTO m FROM crm_field_maps WHERE connection_id = c.id AND map_kind = 'do_not_contact' AND remote_key = 'flag';
   IF n <> 1 OR m <> 1 THEN RAISE EXCEPTION 'maps: % %', n, m; END IF;
+  IF EXISTS (SELECT 1 FROM crm_external_ids WHERE connection_id = c.id AND opt_out_pushed_at IS NOT NULL) THEN
+    RAISE EXCEPTION 'a new field is taken as told'; END IF;
 END $$;
 
 -- 8. mail waits behind no limit and takes no place --------------------------------------------------------------------------

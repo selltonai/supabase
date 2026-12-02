@@ -885,6 +885,12 @@ BEGIN
          COALESCE(NULLIF(r->>'wins', ''), 'remote'), NULLIF(btrim(p_actor_user_id), '')
     FROM jsonb_array_elements(p_rows) r;
   GET DIAGNOSTICS n = ROW_COUNT;
+  IF p_map_kind = 'do_not_contact' THEN
+    -- another field, or another option: what the remote holds of the opt-outs is not known any more
+    UPDATE public.crm_external_ids x SET opt_out_pushed_at = NULL
+     WHERE x.connection_id = p_connection_id AND x.organization_id = p_organization_id AND x.object = 'person'
+       AND x.opt_out_pushed_at IS NOT NULL;
+  END IF;
   RETURN n;
 END;
 $$;
