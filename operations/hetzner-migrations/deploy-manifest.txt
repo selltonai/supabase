@@ -148,3 +148,4 @@ migrations/next-release/477_crm-usage-limits.sql
 migrations/next-release/478_crm-expected-close-activity.sql
 migrations/next-release/479_crm-renewal-date-on-win.sql
 migrations/next-release/500_crm-pipeline-report-no-jit.sql
+migrations/next-release/484_crm-mailboxes.sql
