@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# 501 to 506 connector contracts (CRM I-7, I-8, I-9, I-15, I-16; lane P2). A disposable database only; never
+# 501 to 507 connector contracts (CRM I-7, I-8, I-9, I-15, I-16; lane P2). A disposable database only; never
 # connects to any deployed environment.
 set -euo pipefail
 cd "$(dirname "$0")/.."
@@ -42,6 +42,7 @@ CORE=(
   migrations/next-release/504_crm-sync-guard-fixes.sql
   migrations/next-release/505_crm-providers.sql
   migrations/next-release/506_crm-webhooks.sql
+  migrations/next-release/507_crm-universal-layer.sql
 )
 SUITES=(
   tests/crm-pipedrive-users-maps-contract.sql
@@ -49,6 +50,9 @@ SUITES=(
   tests/crm-connector-pull-contract.sql
   tests/crm-providers-contract.sql
   tests/crm-webhooks-contract.sql
+  tests/crm-universal-layer-contract.sql
+  tests/crm-jobs-queue-contract.sql
+  tests/crm-job-claim-scale.sql
   tests/crm-connector-contract.sql
 )
 
