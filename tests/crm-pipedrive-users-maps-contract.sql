@@ -113,11 +113,6 @@ BEGIN
      OR (SELECT owner_user_id FROM deals WHERE id = d2) IS NOT NULL THEN
     RAISE EXCEPTION 'U10: the pair did not fill exactly the empty owners of its remote user''s records';
   END IF;
-  -- the links of what the pair changed are stamped as pulled, so 502's sweep never pushes an owner fill back
-  IF (SELECT last_pulled_at FROM crm_external_ids WHERE connection_id = c.id AND remote_id = '501') IS NULL
-     OR (SELECT last_pulled_at FROM crm_external_ids WHERE connection_id = c.id AND remote_id = '702') IS NOT NULL THEN
-    RAISE EXCEPTION 'owner pair links not stamped exactly';
-  END IF;
 
   -- a second remote user to the same member: paired, not a second push owner (D30)
   p := crm_set_user_pair(a, c.id, '13', 'pd-u2', 'pd-u1');

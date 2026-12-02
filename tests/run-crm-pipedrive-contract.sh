@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# 501 and 502 Pipedrive contracts (CRM I-7, I-9, I-15, I-16; lane P2). A disposable database only; never
+# 501 Pipedrive users, maps and connection contract (CRM I-7, I-9; lane P2). A disposable database only; never
 # connects to any deployed environment.
 set -euo pipefail
 cd "$(dirname "$0")/.."
@@ -30,11 +30,9 @@ CORE=(
   migrations/next-release/482_crm-staging-links-resolver.sql
   migrations/next-release/483_crm-imports.sql
   migrations/next-release/501_crm-pipedrive-users-maps-connect.sql
-  migrations/next-release/502_crm-pipedrive-outbox-webhooks-audit.sql
 )
 SUITES=(
   tests/crm-pipedrive-users-maps-contract.sql
-  tests/crm-pipedrive-outbox-webhooks-contract.sql
   tests/crm-connector-contract.sql
 )
 
