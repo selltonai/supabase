@@ -152,3 +152,4 @@ migrations/next-release/484_crm-mailboxes.sql
 migrations/next-release/487_crm-mailbox-inbound.sql
 migrations/next-release/501_crm-pipedrive-users-maps-connect.sql
 migrations/next-release/502_crm-pipedrive-outbox-webhooks-audit.sql
+migrations/next-release/503_crm-pipedrive-pull.sql
