@@ -553,6 +553,7 @@ Sellton's automation never changes the stage, the owner or the main person of a 
 - `crm_deal_is_synced(p_organization_id, p_deal_id) returns boolean`: a `crm_external_ids` row with `object = 'deal'`, `sellton_id` = the deal, `remote_deleted_at` null, on a `crm_connections` row of provider `pipedrive` or `hubspot` whose status is not `disconnected`. CSV imports are never linked.
 - `crm_sync_guard_record(deal, change, contact_id, title) returns boolean`: one `deal_activities` row, type `decision`, metadata `{reason: crm_sync_guard, change}`, `source_event_key` `crm_sync_guard:<change>:<deal id>` (Modal's key, so a change is recorded once whichever side meets it first); on its first write one task for the deal owner (`nurture_reminder`, pending, title "Check in your CRM: <deal>", metadata `{source, reason, change, no_draft: true, deal_id}`). Changes: Modal `aged_close`, `main_contact`, `owner`; SQL `reply_close`, `stage`, `main_contact`, `owner`. Words proposed (COPY.md through lane W): `crm_sync_guard_title(change, name)`.
 - `project_contact_to_crm_deal` (474 on 462's body): on a linked deal a no does not replace the main person and does not close the deal (a `reply_no` row with `crm_synced: true` stays, so 457's details answer `kept_open`); a positive contact stage does not move the stage and does not fill an empty owner. A company with no open deal still gets a new one.
+- **504 (2026-12-02):** the owner's name in the projection is `public."user".email`, else "someone" (474 read `first_name` and `last_name`, which stage does not have, so the projection failed for a linked deal with no owner). `crm_aged_open_deals(p_organization_ids text[], p_cutoff, p_limit 200 (at most 1000), p_pipeline_id, p_linked)` is the nightly close's list: `p_linked` false, the deals not linked, so linked deals never take its limit; true, the linked ones without the `aged_close` row yet (they get the row and no task, never the close). Spans workspaces like the Modal read it replaces (service role only). Modal asks `crm_external_ids` again per deal and treats a failed read as "cannot tell": nothing is changed and nothing recorded.
 
 ### 9.4 Pipedrive: users, owners, maps, connection, issues, budget (501, lane P2, PR A)
 Lane P2's G1 to G9 and G20 and lane P1's S1 to S6, accepted by the main session 2026-12-02. Service role only, RLS on, no policies; every function takes the workspace and refuses another workspace's connection with `P0002` (DETAIL `connection_not_found`). Refusals carry the code in DETAIL.
@@ -618,7 +619,7 @@ Binding rule (Borce 2026-12-02): one normalization layer, connectors on top; no 
 
 - **`crm_providers`**: `provider` (pk, `^[a-z][a-z0-9_]{1,40}$`), `display_name` (the word a customer reads), `is_crm` (a system of record Sellton syncs with; csv is not), `created_at`. Seeded csv, pipedrive, hubspot. RLS on, no policies, service role only. `crm_connections.provider` references it (481's CHECK is gone). A new connector adds one row in a migration.
 - **`crm_provider_is_crm(provider) returns boolean`** (false when unknown) and **`crm_provider_display_name(provider) returns text`**.
-- `crm_deal_is_synced` (474), `crm_tombstone_links` (501's trigger function), `crm_connect` (501), `crm_outbox_sweep` and `crm_record_links` (502) read it; nothing else in them changed.
+- `crm_deal_is_synced` (474), `crm_tombstone_links` (501's trigger function), `crm_connect` (501), `crm_outbox_sweep` and `crm_record_links` (502) and `crm_aged_open_deals` (504) read it; nothing else in them changed.
 - The words 'csv' that stay: 481's `crm_ensure_csv_connection` and its secret check, and `csv` as "takes no secret, is not disconnected, takes no outbox row" in `crm_set_connection_secret`, `crm_disconnect` (501) and `crm_outbox_add` (502).
 
 ## 10. Hooks between lanes (plan 10.1)
@@ -670,7 +671,8 @@ Customer words (COPY.md), the model prompts (template files), secrets (server en
 | 500 | DB-13 | `crm_pipeline_report` with `SET jit = off` and its stuck-deals join narrowed to the pipeline (6.4) |
 | 501 | P2 (I-7, I-9) | `crm_user_pairs`, owner columns and tombstones on `crm_external_ids`, owners through the resolver, `crm_field_maps`, connect and disconnect, issue kinds, `crm_api_budget`, job kind `sync_metadata` (9.4) |
 | 502, 503 | P2 | 502 outbox, webhook events, audit, reconcile, record links, purge; 503 the pull writes of I-8 |
-| 504 to 519 | spare (DB) | lane DB's range from 2026-12-02 (main session); 480 to 499 stay lane I's |
+| 504 | DB (D33 fixes) | the projection's owner name, `crm_aged_open_deals` (9.3) |
+| 505 to 519 | spare (DB) | lane DB's range from 2026-12-02 (main session); 480 to 499 stay lane I's |
 | 480 to 483 | I-4 | 480 crm_jobs; 481 crm_connections, crm_sync_runs, crm_sync_cursors; 482 crm_sync_records, crm_external_ids, crm_sync_issues and the stage, match and write functions; 483 crm_imports (supabase#119). They depend only on what stage has, so they merge whenever DB has reviewed them; their manifest lines go after DB's own (456 to 458) at merge |
 | 484 | I-10 | CRM mailbox |
 | 485 | I-12 | `crm_import_deals`, `crm_undo_import` (7.3) |

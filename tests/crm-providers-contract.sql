@@ -1,4 +1,4 @@
--- Disposable database only, after 474, 480 to 483, 501 to 503 and 505. Rolled back.
+-- Disposable database only, after 474, 480 to 483 and 501 to 505. Rolled back.
 -- docs/CONTRACT_CRM.md 9.7 (505): the provider registry; a made-up connector is one row: it connects, its deals are
 -- guarded, its links tombstoned, swept and read, with no function changed; csv stays no CRM; no vendor list is left.
 BEGIN;
@@ -48,6 +48,12 @@ BEGIN
   IF NOT crm_deal_is_synced(a, d) THEN RAISE EXCEPTION 'the D33 guard does not know the made-up connector'; END IF;
   SELECT count(*) INTO n FROM crm_record_links(a, 'deal', ARRAY[d]) x WHERE x.provider = 'acme_crm' AND x.remote_id = 'r1';
   IF n <> 1 THEN RAISE EXCEPTION 'record links: %', n; END IF;
+  -- the aged list (504): the made-up connector's deal is a linked one, never an unlinked one
+  UPDATE deals SET last_activity_at = now() - interval '400 days' WHERE id = d;
+  SELECT count(*) INTO n FROM crm_aged_open_deals(ARRAY[a], now() - interval '365 days', 10, NULL, TRUE) x WHERE x.id = d;
+  IF n <> 1 THEN RAISE EXCEPTION 'aged, linked: %', n; END IF;
+  SELECT count(*) INTO n FROM crm_aged_open_deals(ARRAY[a], now() - interval '365 days', 10, NULL, FALSE) x WHERE x.id = d;
+  IF n <> 0 THEN RAISE EXCEPTION 'an aged deal of the made-up connector would be closed'; END IF;
   UPDATE crm_external_ids SET created_at = now() - interval '3 hours', last_pulled_at = now() - interval '2 hours' WHERE connection_id = c.id;
   v := crm_outbox_sweep(a, c.id, 10);
   IF (v->>'added')::int <> 1 THEN RAISE EXCEPTION 'sweep: %', v; END IF;
@@ -61,6 +67,9 @@ BEGIN
   v := crm_outbox_sweep(a, csv.id, 10);
   SELECT count(*) INTO n FROM crm_record_links(a, 'deal', ARRAY[d]);
   IF crm_deal_is_synced(a, d) OR (v->>'added')::int <> 0 OR n <> 0 THEN RAISE EXCEPTION 'csv became a CRM'; END IF;
+  UPDATE deals SET last_activity_at = now() - interval '400 days' WHERE id = d;
+  SELECT count(*) INTO n FROM crm_aged_open_deals(ARRAY[a], now() - interval '365 days', 10, NULL, FALSE) x WHERE x.id = d;
+  IF n <> 1 THEN RAISE EXCEPTION 'an aged csv deal left the list'; END IF;
   DELETE FROM deals WHERE id = d;
   IF EXISTS (SELECT 1 FROM crm_external_ids WHERE connection_id = csv.id AND tombstoned_at IS NOT NULL) THEN RAISE EXCEPTION 'a csv link was tombstoned'; END IF;
 
@@ -83,6 +92,8 @@ BEGIN
   IF has_table_privilege('authenticated', 'public.crm_providers', 'SELECT') OR has_table_privilege('anon', 'public.crm_providers', 'INSERT')
      OR NOT has_table_privilege('service_role', 'public.crm_providers', 'INSERT')
      OR has_function_privilege('authenticated', 'public.crm_provider_is_crm(text)', 'EXECUTE')
+     OR has_function_privilege('authenticated', 'public.crm_aged_open_deals(TEXT[], TIMESTAMPTZ, INTEGER, UUID, BOOLEAN)', 'EXECUTE')
+     OR NOT has_function_privilege('service_role', 'public.crm_aged_open_deals(TEXT[], TIMESTAMPTZ, INTEGER, UUID, BOOLEAN)', 'EXECUTE')
      OR NOT (SELECT relrowsecurity FROM pg_class WHERE oid = 'public.crm_providers'::regclass) THEN RAISE EXCEPTION 'rights'; END IF;
   RAISE NOTICE '505 contract passed';
 END $$;

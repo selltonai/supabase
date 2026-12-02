@@ -7,14 +7,15 @@
 --              2. crm_provider_is_crm(provider): a system of record Sellton syncs with (csv is not). False when unknown.
 --              3. crm_provider_display_name(provider) (503): now the table's display name.
 --              4. crm_connections.provider references crm_providers; 481's CHECK of three names goes.
---              5. The five functions that held ('pipedrive', 'hubspot') read (2): crm_deal_is_synced (474),
---                 crm_tombstone_links and crm_connect (501), crm_outbox_sweep and crm_record_links (502). Every other
---                 byte of their bodies is the one on stage.
+--              5. The six functions that held ('pipedrive', 'hubspot') read (2): crm_deal_is_synced (474),
+--                 crm_tombstone_links and crm_connect (501), crm_outbox_sweep and crm_record_links (502), and
+--                 crm_aged_open_deals (504), which joins the table itself (a list read: no function call per deal). Every
+--                 other byte of their bodies is the one of the named migration.
 --            A new connector adds one row here and its adapter; no function changes.
 -- Projects:  selltonai-database/supabase (owner); selltonai and selltonai-modal may read crm_providers.
 -- Contract:  Behaviour is the same for csv, pipedrive and hubspot. docs/CONTRACT_CRM.md 9.7.
--- Depends:   474, 481, 501, 502, 503. After 504 (the guard fixes): if 504 redefines crm_deal_is_synced, this file's copy
---            must be taken from 504 before it is applied.
+-- Depends:   474, 481, 501, 502, 503, 504 (crm_aged_open_deals). 504 does not redefine crm_deal_is_synced, and its
+--            project_contact_to_crm_deal is not touched here.
 -- Rollback:  rollback/505_crm-providers.rollback.sql
 -- ============================================================
 
@@ -270,3 +271,63 @@ AS $$
      AND x.tombstoned_at IS NULL
    ORDER BY x.sellton_id, x.id
 $$;
+
+-- crm_aged_open_deals: 504's body, the list replaced
+CREATE OR REPLACE FUNCTION public.crm_aged_open_deals(
+  p_organization_ids TEXT[],
+  p_cutoff TIMESTAMPTZ,
+  p_limit INTEGER DEFAULT 200,
+  p_pipeline_id UUID DEFAULT NULL,
+  p_linked BOOLEAN DEFAULT FALSE
+)
+RETURNS TABLE (
+  id UUID,
+  organization_id TEXT,
+  company_id UUID,
+  name TEXT,
+  stage TEXT,
+  owner_user_id TEXT,
+  primary_contact_id UUID,
+  last_activity_at TIMESTAMPTZ,
+  pipeline_id UUID
+)
+LANGUAGE sql
+STABLE
+SECURITY DEFINER
+SET search_path = public, pg_temp
+AS $$
+  SELECT d.id, d.organization_id, d.company_id, d.name, d.stage, d.owner_user_id, d.primary_contact_id,
+         d.last_activity_at, d.pipeline_id
+  FROM public.deals d
+  WHERE d.organization_id = ANY (p_organization_ids)
+    AND d.closed_at IS NULL
+    AND d.last_activity_at < p_cutoff
+    AND (p_pipeline_id IS NULL OR d.pipeline_id = p_pipeline_id)
+    AND NOT EXISTS (
+      SELECT 1 FROM public.pipeline_nurture_prefs p
+      WHERE p.organization_id = d.organization_id AND p.pipeline_id = d.pipeline_id
+        AND d.last_activity_at >= NOW() - MAKE_INTERVAL(days => p.close_days)
+    )
+    -- The same rule as crm_deal_is_synced (474).
+    AND COALESCE(p_linked, FALSE) = EXISTS (
+      SELECT 1
+      FROM public.crm_external_ids e
+      JOIN public.crm_connections c ON c.id = e.connection_id AND c.organization_id = e.organization_id
+      WHERE e.organization_id = d.organization_id
+        AND e.object = 'deal'
+        AND e.sellton_id = d.id
+        AND e.remote_deleted_at IS NULL
+        AND EXISTS (SELECT 1 FROM public.crm_providers pr WHERE pr.provider = c.provider AND pr.is_crm)
+        AND c.status <> 'disconnected'
+    )
+    AND (NOT COALESCE(p_linked, FALSE) OR NOT EXISTS (
+      SELECT 1 FROM public.deal_activities a
+      WHERE a.organization_id = d.organization_id
+        AND a.source_event_key = 'crm_sync_guard:aged_close:' || d.id::TEXT
+    ))
+  ORDER BY d.last_activity_at
+  LIMIT LEAST(GREATEST(COALESCE(p_limit, 200), 0), 1000);
+$$;
+
+REVOKE ALL ON FUNCTION public.crm_aged_open_deals(TEXT[], TIMESTAMPTZ, INTEGER, UUID, BOOLEAN) FROM PUBLIC, anon, authenticated;
+GRANT EXECUTE ON FUNCTION public.crm_aged_open_deals(TEXT[], TIMESTAMPTZ, INTEGER, UUID, BOOLEAN) TO service_role;

@@ -10,7 +10,7 @@ CREATE TYPE public.task_type AS ENUM ('review_draft','meeting','company_verifica
 CREATE TYPE public.task_status AS ENUM ('pending','in_progress','completed','cancelled','scheduled','failed','in_review');
 
 CREATE TABLE public.organization (id text PRIMARY KEY, name text);
-CREATE TABLE public."user" (id text PRIMARY KEY, first_name text, last_name text, email text);
+CREATE TABLE public."user" (id text PRIMARY KEY, created_at timestamptz DEFAULT now(), email text);
 CREATE TABLE public.user_organizations (user_id text, organization_id text, role text);
 CREATE TABLE public.organization_settings (
   id uuid PRIMARY KEY DEFAULT gen_random_uuid(),

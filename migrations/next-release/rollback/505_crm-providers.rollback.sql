@@ -195,6 +195,65 @@ AS $$
    ORDER BY x.sellton_id, x.id
 $$;
 
+CREATE OR REPLACE FUNCTION public.crm_aged_open_deals(
+  p_organization_ids TEXT[],
+  p_cutoff TIMESTAMPTZ,
+  p_limit INTEGER DEFAULT 200,
+  p_pipeline_id UUID DEFAULT NULL,
+  p_linked BOOLEAN DEFAULT FALSE
+)
+RETURNS TABLE (
+  id UUID,
+  organization_id TEXT,
+  company_id UUID,
+  name TEXT,
+  stage TEXT,
+  owner_user_id TEXT,
+  primary_contact_id UUID,
+  last_activity_at TIMESTAMPTZ,
+  pipeline_id UUID
+)
+LANGUAGE sql
+STABLE
+SECURITY DEFINER
+SET search_path = public, pg_temp
+AS $$
+  SELECT d.id, d.organization_id, d.company_id, d.name, d.stage, d.owner_user_id, d.primary_contact_id,
+         d.last_activity_at, d.pipeline_id
+  FROM public.deals d
+  WHERE d.organization_id = ANY (p_organization_ids)
+    AND d.closed_at IS NULL
+    AND d.last_activity_at < p_cutoff
+    AND (p_pipeline_id IS NULL OR d.pipeline_id = p_pipeline_id)
+    AND NOT EXISTS (
+      SELECT 1 FROM public.pipeline_nurture_prefs p
+      WHERE p.organization_id = d.organization_id AND p.pipeline_id = d.pipeline_id
+        AND d.last_activity_at >= NOW() - MAKE_INTERVAL(days => p.close_days)
+    )
+    -- The same rule as crm_deal_is_synced (474).
+    AND COALESCE(p_linked, FALSE) = EXISTS (
+      SELECT 1
+      FROM public.crm_external_ids e
+      JOIN public.crm_connections c ON c.id = e.connection_id AND c.organization_id = e.organization_id
+      WHERE e.organization_id = d.organization_id
+        AND e.object = 'deal'
+        AND e.sellton_id = d.id
+        AND e.remote_deleted_at IS NULL
+        AND c.provider IN ('pipedrive', 'hubspot')
+        AND c.status <> 'disconnected'
+    )
+    AND (NOT COALESCE(p_linked, FALSE) OR NOT EXISTS (
+      SELECT 1 FROM public.deal_activities a
+      WHERE a.organization_id = d.organization_id
+        AND a.source_event_key = 'crm_sync_guard:aged_close:' || d.id::TEXT
+    ))
+  ORDER BY d.last_activity_at
+  LIMIT LEAST(GREATEST(COALESCE(p_limit, 200), 0), 1000);
+$$;
+
+REVOKE ALL ON FUNCTION public.crm_aged_open_deals(TEXT[], TIMESTAMPTZ, INTEGER, UUID, BOOLEAN) FROM PUBLIC, anon, authenticated;
+GRANT EXECUTE ON FUNCTION public.crm_aged_open_deals(TEXT[], TIMESTAMPTZ, INTEGER, UUID, BOOLEAN) TO service_role;
+
 CREATE OR REPLACE FUNCTION public.crm_provider_display_name(p_provider text)
 RETURNS text
 LANGUAGE sql
