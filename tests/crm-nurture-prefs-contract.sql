@@ -40,7 +40,7 @@ END;
 $$;
 
 INSERT INTO public.organization (id, name) VALUES ('org_crm_np_a', 'Prefs A'), ('org_crm_np_b', 'Prefs B');
-INSERT INTO public."user" (id, first_name) VALUES ('u_np_a', 'Ana'), ('u_np_b', 'Ben'), ('u_np_out', 'Out');
+INSERT INTO public."user" (id, email) VALUES ('u_np_a', 'Ana'), ('u_np_b', 'Ben'), ('u_np_out', 'Out');
 INSERT INTO public.user_organizations (user_id, organization_id, role) VALUES
   ('u_np_a', 'org_crm_np_a', 'admin'), ('u_np_b', 'org_crm_np_a', 'member'), ('u_np_out', 'org_crm_np_b', 'admin');
 

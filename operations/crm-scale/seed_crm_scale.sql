@@ -27,8 +27,8 @@ INSERT INTO public.organization (id, name)
 SELECT 'org_crmscale_' || LPAD(w::TEXT, 4, '0'), '[CRM scale] Workspace ' || w
 FROM GENERATE_SERIES(1, 2000) w;
 
-INSERT INTO public."user" (id, first_name, last_name, email)
-SELECT 'u_crmscale_' || LPAD(w::TEXT, 4, '0') || '_' || o, 'Scale', 'Owner ' || w || '-' || o,
+INSERT INTO public."user" (id, email)
+SELECT 'u_crmscale_' || LPAD(w::TEXT, 4, '0') || '_' || o,
        'scale.owner.' || w || '.' || o || '@example.com'
 FROM GENERATE_SERIES(1, 2000) w
 CROSS JOIN LATERAL GENERATE_SERIES(1, CASE WHEN w = 1 THEN 5 ELSE 1 END) o;

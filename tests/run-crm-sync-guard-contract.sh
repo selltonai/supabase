@@ -8,6 +8,7 @@ BASE=(
   tests/fixtures/crm-core-bootstrap.sql
   tests/fixtures/crm-import-bootstrap.sql
   migrations/release_1.3.0/349_crm-deals-foundation.sql
+  tests/fixtures/crm-source-event-key-bootstrap.sql
   migrations/release_1.3.0/350_crm-deals-contact-projection.sql
   migrations/release_1.3.0/367_crm-deal-notes-and-stage-reasons.sql
   migrations/next-release/415_crm-deal-goal-and-note-clock.sql
@@ -30,7 +31,9 @@ CORE=(
   migrations/next-release/463_crm-holds-per-pipeline.sql
   migrations/next-release/465_crm-customers.sql
   migrations/next-release/466_crm-next-nurture-claim.sql
+  migrations/next-release/471_crm-pipeline-nurture-prefs.sql
   migrations/next-release/474_crm-sync-guard.sql
+  migrations/next-release/504_crm-sync-guard-fixes.sql
 )
 SUITES=(
   tests/crm-sync-guard-contract.sql
