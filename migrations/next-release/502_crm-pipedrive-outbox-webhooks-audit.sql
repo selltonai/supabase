@@ -831,3 +831,123 @@ BEGIN
   END LOOP;
 END;
 $$;
+
+-- ------------------------------------------------------------
+-- 501 owner pair writes stamp their links as pulled (lane P2, moved here by the main session 2026-12-02 because 501
+-- was already applied on stage): crm_apply_owner_pair and crm_clear_owner_pair mark the links they changed with
+-- last_pulled_at, so this migration's outbox sweep never reads an owner fill as a Sellton change and pushes it back.
+-- Same signatures as 501; CREATE OR REPLACE keeps 501's grants.
+-- ------------------------------------------------------------
+
+CREATE OR REPLACE FUNCTION public.crm_apply_owner_pair(
+  p_organization_id text,
+  p_connection_id   uuid,
+  p_remote_user_id  text,
+  p_sellton_user_id text
+) RETURNS jsonb
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = public, pg_temp
+AS $$
+DECLARE
+  v_companies integer; v_contacts integer; v_deals integer;
+  v_old_suppress text := current_setting('app.crm_suppress_notifications', true);
+BEGIN
+  PERFORM public.crm_connection_of(p_organization_id, p_connection_id);
+  IF public.crm_member_or_null(p_organization_id, p_sellton_user_id) IS NULL THEN
+    RAISE EXCEPTION 'crm_apply_owner_pair: the user is not a member of this workspace'
+      USING ERRCODE = '23514', DETAIL = 'member_not_in_workspace';
+  END IF;
+  PERFORM set_config('app.crm_suppress_notifications', 'true', true);
+
+  WITH u AS (
+    UPDATE public.companies c SET assigned_to_user_id = p_sellton_user_id, updated_at = now()
+      FROM public.crm_external_ids x
+     WHERE x.connection_id = p_connection_id AND x.organization_id = p_organization_id AND x.object = 'company'
+       AND x.remote_owner_id = p_remote_user_id AND x.owner_frozen_at IS NULL AND x.tombstoned_at IS NULL
+       AND c.id = x.sellton_id AND c.organization_id = p_organization_id AND c.assigned_to_user_id IS NULL
+    RETURNING x.id AS link_id
+  )
+  UPDATE public.crm_external_ids l SET last_pulled_at = now(), updated_at = now() FROM u WHERE l.id = u.link_id;
+  GET DIAGNOSTICS v_companies = ROW_COUNT;
+
+  WITH u AS (
+    UPDATE public.contacts ct SET assigned_to_user_id = p_sellton_user_id, updated_at = now()
+      FROM public.crm_external_ids x
+     WHERE x.connection_id = p_connection_id AND x.organization_id = p_organization_id AND x.object = 'person'
+       AND x.remote_owner_id = p_remote_user_id AND x.owner_frozen_at IS NULL AND x.tombstoned_at IS NULL
+       AND ct.id = x.sellton_id AND ct.organization_id = p_organization_id AND ct.assigned_to_user_id IS NULL
+    RETURNING x.id AS link_id
+  )
+  UPDATE public.crm_external_ids l SET last_pulled_at = now(), updated_at = now() FROM u WHERE l.id = u.link_id;
+  GET DIAGNOSTICS v_contacts = ROW_COUNT;
+
+  WITH u AS (
+    UPDATE public.deals d SET owner_user_id = p_sellton_user_id
+      FROM public.crm_external_ids x
+     WHERE x.connection_id = p_connection_id AND x.organization_id = p_organization_id AND x.object = 'deal'
+       AND x.remote_owner_id = p_remote_user_id AND x.owner_frozen_at IS NULL AND x.tombstoned_at IS NULL
+       AND d.id = x.sellton_id AND d.organization_id = p_organization_id AND d.owner_user_id IS NULL
+    RETURNING x.id AS link_id
+  )
+  UPDATE public.crm_external_ids l SET last_pulled_at = now(), updated_at = now() FROM u WHERE l.id = u.link_id;
+  GET DIAGNOSTICS v_deals = ROW_COUNT;
+
+  PERFORM set_config('app.crm_suppress_notifications', COALESCE(v_old_suppress, ''), true);
+  RETURN jsonb_build_object('companies', v_companies, 'contacts', v_contacts, 'deals', v_deals);
+END;
+$$;
+
+CREATE OR REPLACE FUNCTION public.crm_clear_owner_pair(
+  p_organization_id text,
+  p_connection_id   uuid,
+  p_sellton_user_id text
+) RETURNS jsonb
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = public, pg_temp
+AS $$
+DECLARE
+  v_companies integer; v_contacts integer; v_deals integer;
+  v_old_suppress text := current_setting('app.crm_suppress_notifications', true);
+BEGIN
+  PERFORM public.crm_connection_of(p_organization_id, p_connection_id);
+  IF NULLIF(btrim(p_sellton_user_id), '') IS NULL THEN
+    RAISE EXCEPTION 'crm_clear_owner_pair: a user is required' USING ERRCODE = '22023';
+  END IF;
+  PERFORM set_config('app.crm_suppress_notifications', 'true', true);
+
+  WITH u AS (
+    UPDATE public.companies c SET assigned_to_user_id = NULL, updated_at = now()
+      FROM public.crm_external_ids x
+     WHERE x.connection_id = p_connection_id AND x.organization_id = p_organization_id AND x.object = 'company'
+       AND c.id = x.sellton_id AND c.organization_id = p_organization_id AND c.assigned_to_user_id = p_sellton_user_id
+    RETURNING x.id AS link_id
+  )
+  UPDATE public.crm_external_ids l SET last_pulled_at = now(), updated_at = now() FROM u WHERE l.id = u.link_id;
+  GET DIAGNOSTICS v_companies = ROW_COUNT;
+
+  WITH u AS (
+    UPDATE public.contacts ct SET assigned_to_user_id = NULL, updated_at = now()
+      FROM public.crm_external_ids x
+     WHERE x.connection_id = p_connection_id AND x.organization_id = p_organization_id AND x.object = 'person'
+       AND ct.id = x.sellton_id AND ct.organization_id = p_organization_id AND ct.assigned_to_user_id = p_sellton_user_id
+    RETURNING x.id AS link_id
+  )
+  UPDATE public.crm_external_ids l SET last_pulled_at = now(), updated_at = now() FROM u WHERE l.id = u.link_id;
+  GET DIAGNOSTICS v_contacts = ROW_COUNT;
+
+  WITH u AS (
+    UPDATE public.deals d SET owner_user_id = NULL
+      FROM public.crm_external_ids x
+     WHERE x.connection_id = p_connection_id AND x.organization_id = p_organization_id AND x.object = 'deal'
+       AND d.id = x.sellton_id AND d.organization_id = p_organization_id AND d.owner_user_id = p_sellton_user_id
+    RETURNING x.id AS link_id
+  )
+  UPDATE public.crm_external_ids l SET last_pulled_at = now(), updated_at = now() FROM u WHERE l.id = u.link_id;
+  GET DIAGNOSTICS v_deals = ROW_COUNT;
+
+  PERFORM set_config('app.crm_suppress_notifications', COALESCE(v_old_suppress, ''), true);
+  RETURN jsonb_build_object('companies', v_companies, 'contacts', v_contacts, 'deals', v_deals);
+END;
+$$;
