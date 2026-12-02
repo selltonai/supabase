@@ -33,7 +33,7 @@
 
 SET LOCAL lock_timeout = '10s';
 
--- 7. Activity types (473's list plus three; contract section 4): crm_email_out (sent from a CRM mailbox),
+-- 7. Activity types (478's list plus three; contract section 4): crm_email_out (sent from a CRM mailbox),
 --    crm_email_in (a matched reply), owner_email (the owner's own email to a deal person, C55). 467 and 470 read them.
 ALTER TABLE public.deal_activities
   DROP CONSTRAINT IF EXISTS deal_activities_type_check_v10_next;
@@ -46,7 +46,7 @@ ALTER TABLE public.deal_activities
       'linkedin_in', 'linkedin_out', 'task_created', 'task_completed',
       'sequence_stopped', 'linkedin_connected', 'decision', 'signal',
       'aged_close', 'call_connected', 'reply_no', 'pipeline_move', 'file_added',
-      'lines_change', 'people_change', 'labels_change',
+      'lines_change', 'people_change', 'labels_change', 'expected_close_change',
       'crm_email_in', 'crm_email_out', 'owner_email'
     )
   ) NOT VALID;

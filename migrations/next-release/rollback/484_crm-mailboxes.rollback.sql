@@ -34,7 +34,7 @@ ALTER TABLE public.deal_activities
       'linkedin_in', 'linkedin_out', 'task_created', 'task_completed',
       'sequence_stopped', 'linkedin_connected', 'decision', 'signal',
       'aged_close', 'call_connected', 'reply_no', 'pipeline_move', 'file_added',
-      'lines_change', 'people_change', 'labels_change'
+      'lines_change', 'people_change', 'labels_change', 'expected_close_change'
     )
   ) NOT VALID;
 
