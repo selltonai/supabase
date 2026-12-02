@@ -34,7 +34,7 @@ END;
 $$;
 
 INSERT INTO public.organization (id, name) VALUES ('org_crm_rec_a', 'Records A'), ('org_crm_rec_b', 'Records B');
-INSERT INTO public."user" (id, first_name) VALUES ('u_rec_owner', 'Owner'), ('u_rec_other', 'Other');
+INSERT INTO public."user" (id, email) VALUES ('u_rec_owner', 'Owner'), ('u_rec_other', 'Other');
 INSERT INTO public.companies (id, organization_id, name)
 SELECT ('c4670000-0000-4000-8000-0000000000' || LPAD(n::TEXT, 2, '0'))::UUID, 'org_crm_rec_a', 'Company ' || n
 FROM GENERATE_SERIES(1, 20) n;

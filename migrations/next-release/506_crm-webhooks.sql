@@ -16,14 +16,21 @@
 --              5. crm_connections.webhook_secret_ciphertext with crm_set_webhook_secret: the generated basic-auth
 --                 password, sealed like the token (481), so a webhook the remote dropped is made again with it.
 --              6. purge_crm_sync (502): the raw text of a delivery that could not be read goes after 3 days, the row
---                 after 14 as before.
+--                 after 14 as before, one nobody has read after 30. purge_crm_ended with purge_crm_ended_all (pg_cron,
+--                 daily 03:23 UTC): done and failed jobs, and webhook runs with their staged rows, 30 days after they
+--                 ended, at most 5,000 of each a workspace and day. No audit row and nothing open is deleted.
+--              7. A merge of two records Sellton keeps apart (second review, finding 1): the merged-away link stays at its
+--                 own Sellton record, marked merged and deleted there, so that record is never made again there; a merged
+--                 link still counts as synced for D33 (crm_deal_is_synced, crm_aged_open_deals: 505's bodies, one condition
+--                 more). This changes D23's sentence "A merge points both Pipedrive ids at the surviving Sellton record"
+--                 for that one case. An opt-out of either contact holds for both (crm_carry_opt_out).
 --            The cap of 256 KB: a delivery carries one record or a list of ids. 256 KB holds a record of 400 fields of
 --            640 bytes; a claim of 100 deliveries at the cap is 25 MB in one worker call. A larger one is ended
 --            'ignored' (raw_too_large) without its text; the hourly poll reads the change.
 -- Projects:  selltonai-database/supabase (owner); selltonai-modal sellton_api/services/crm_connect (webhooks.py,
 --            webhook_setup.py, store.py); selltonai api/crm-connect/[provider]/webhook (the receiver, not built here).
--- Contract:  Additive. Five functions replaced (502: store, claim, finish, purge_crm_sync; 501:
---            crm_clear_connection_secret); a call that worked before works the same. 503's functions are not touched.
+-- Contract:  Additive. Seven functions replaced (502: store, claim, finish, purge_crm_sync; 501:
+--            crm_clear_connection_secret; 505: crm_deal_is_synced, crm_aged_open_deals); a call that worked before works the same. 503's functions are not touched.
 --            docs/CONTRACT_CRM.md 9.8.
 -- Depends:   480, 481, 482, 501, 502, 505.
 -- Rollback:  rollback/506_crm-webhooks.rollback.sql
@@ -64,6 +71,9 @@ COMMENT ON COLUMN public.crm_webhook_events.headers IS
 
 CREATE INDEX IF NOT EXISTS idx_crm_webhook_events_raw
   ON public.crm_webhook_events (organization_id, processed_at) WHERE raw IS NOT NULL;
+-- what the claim ends (too_many_attempts) and gives out alone, found without reading every unread event
+CREATE INDEX IF NOT EXISTS idx_crm_webhook_events_worn
+  ON public.crm_webhook_events (connection_id, id) WHERE processed_at IS NULL AND attempts >= 5;
 
 ALTER TABLE public.crm_providers ADD COLUMN IF NOT EXISTS webhook_headers text[] NOT NULL DEFAULT '{}'::text[];
 ALTER TABLE public.crm_providers DROP CONSTRAINT IF EXISTS crm_providers_webhook_headers_check;
@@ -106,6 +116,7 @@ DECLARE
   v_stored integer := 0;
   v_raw integer := 0;
   v_total integer;
+  v_queued boolean := false;
 BEGIN
   IF p_rows IS NULL OR jsonb_typeof(p_rows) <> 'array' OR jsonb_array_length(p_rows) > 500 THEN
     RAISE EXCEPTION 'crm_store_webhook_events: rows must be an array of at most 500' USING ERRCODE = '22023';
@@ -142,16 +153,23 @@ BEGIN
   SELECT count(*) INTO v_raw FROM ins WHERE processed_at IS NULL;
   v_stored := v_stored + v_raw;
   IF v_stored > 0 THEN
-    PERFORM public.crm_enqueue_job(p_organization_id, 'webhook_process',
-                                   jsonb_build_object('source', 'crm_connect', 'connection_id', p_connection_id,
-                                                      'workspace_id', p_organization_id),
-                                   'webhook_process:' || p_connection_id::text, NULL);
+    -- a job that cannot be queued never takes the delivery with it: crm_webhook_queue_jobs queues it within a minute
+    BEGIN
+      PERFORM public.crm_enqueue_job(p_organization_id, 'webhook_process',
+                                     jsonb_build_object('source', 'crm_connect', 'connection_id', p_connection_id,
+                                                        'workspace_id', p_organization_id),
+                                     'webhook_process:' || p_connection_id::text, NULL);
+      v_queued := true;
+    EXCEPTION WHEN OTHERS THEN
+      RAISE WARNING 'crm_store_webhook_events: connection % not queued: % %', p_connection_id, SQLSTATE, SQLERRM;
+    END;
   END IF;
-  RETURN jsonb_build_object('stored', v_stored, 'dropped', v_total - v_stored, 'job_queued', v_stored > 0);
+  RETURN jsonb_build_object('stored', v_stored, 'dropped', v_total - v_stored, 'job_queued', v_queued);
 END;
 $$;
 
--- 502's function; an event is given out at most ten times.
+-- 502's function; an event is given out at most ten times, after five alone, so that one that kills its worker does not
+-- end the others of its claim with it.
 CREATE OR REPLACE FUNCTION public.crm_claim_webhook_events(
   p_organization_id text,
   p_connection_id   uuid,
@@ -173,8 +191,25 @@ BEGIN
     SELECT e.id FROM public.crm_webhook_events e
      WHERE e.connection_id = p_connection_id AND e.organization_id = p_organization_id AND e.processed_at IS NULL
        AND (e.claimed_until IS NULL OR e.claimed_until < now())
+       AND e.attempts < 5
      ORDER BY e.id
      LIMIT LEAST(GREATEST(COALESCE(p_limit, 500), 1), 500)
+     FOR UPDATE SKIP LOCKED
+  )
+  UPDATE public.crm_webhook_events e SET claimed_until = now() + interval '5 minutes', attempts = e.attempts + 1
+    FROM due WHERE e.id = due.id
+  RETURNING e.*;
+  IF FOUND THEN
+    RETURN;
+  END IF;
+  RETURN QUERY
+  WITH due AS (
+    SELECT e.id FROM public.crm_webhook_events e
+     WHERE e.connection_id = p_connection_id AND e.organization_id = p_organization_id AND e.processed_at IS NULL
+       AND (e.claimed_until IS NULL OR e.claimed_until < now())
+       AND e.attempts >= 5
+     ORDER BY e.id
+     LIMIT 1
      FOR UPDATE SKIP LOCKED
   )
   UPDATE public.crm_webhook_events e SET claimed_until = now() + interval '5 minutes', attempts = e.attempts + 1
@@ -309,6 +344,9 @@ DECLARE
   v_count integer;
 BEGIN
   PERFORM public.crm_connection_of(p_organization_id, p_connection_id);
+  IF p_deleted IS NULL THEN
+    RAISE EXCEPTION 'crm_set_links_deleted: deleted or not is required' USING ERRCODE = '22023';
+  END IF;
   IF p_run_id IS NOT NULL AND NOT EXISTS (
     SELECT 1 FROM public.crm_sync_runs r WHERE r.id = p_run_id AND r.connection_id = p_connection_id) THEN
     RAISE EXCEPTION 'crm_set_links_deleted: no such run of this connection'
@@ -334,10 +372,45 @@ BEGIN
 END;
 $$;
 
--- The remote merged p_from into p_into (D23: both remote ids point at the surviving Sellton record). The survivor is the
--- record of p_into when that is linked; else the record of p_from, whose link is copied to p_into (no hash: the next read
--- writes it). When both were linked to different Sellton records, one 'merged' issue names the one left without a link.
--- Answers moved, joined (both were linked), already, not_linked or tombstoned. No Sellton record is changed or deleted.
+-- A person who opted out in one of these contacts opted out in all of them (one human, merged by the remote): Do Not Contact
+-- and the unsubscribe are set, never cleared. Answers the contacts changed.
+CREATE OR REPLACE FUNCTION public.crm_carry_opt_out(
+  p_organization_id text,
+  p_contact_ids     uuid[]
+) RETURNS integer
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = public, pg_temp
+AS $$
+DECLARE
+  v_stop  boolean;
+  v_when  timestamptz;
+  v_count integer := 0;
+BEGIN
+  SELECT COALESCE(bool_or(ct.do_not_contact), false), min(ct.unsubscribed_at) INTO v_stop, v_when
+    FROM public.contacts ct WHERE ct.organization_id = p_organization_id AND ct.id = ANY (p_contact_ids);
+  IF v_stop OR v_when IS NOT NULL THEN
+    UPDATE public.contacts ct
+       SET do_not_contact = ct.do_not_contact OR v_stop,
+           unsubscribed_at = COALESCE(ct.unsubscribed_at, v_when), updated_at = now()
+     WHERE ct.organization_id = p_organization_id AND ct.id = ANY (p_contact_ids)
+       AND ((v_stop AND NOT ct.do_not_contact) OR (v_when IS NOT NULL AND ct.unsubscribed_at IS NULL));
+    GET DIAGNOSTICS v_count = ROW_COUNT;
+  END IF;
+  RETURN v_count;
+END;
+$$;
+
+CREATE INDEX IF NOT EXISTS idx_crm_external_ids_merged
+  ON public.crm_external_ids (connection_id, object, merged_into_remote_id) WHERE merged_into_remote_id IS NOT NULL;
+
+-- The remote merged p_from into p_into. The survivor is the record of p_into when that is linked; else the record of p_from,
+-- whose link is copied to p_into (no hash: the next read writes it). A survivor that was merged on is followed to its end, and
+-- what was merged into p_from before is pointed there too. The link of p_from stays at its own Sellton record, marked merged
+-- and deleted there: a record whose only link is merged away is never made again there and stays under D33. When the two
+-- Sellton records differ, one 'merged' issue names the one that is left without a live link, and an opt-out of either
+-- contact holds for both. Answers moved, joined (both were linked), already, not_linked or tombstoned. Nothing else of a
+-- Sellton record is changed, and none is deleted.
 CREATE OR REPLACE FUNCTION public.crm_move_link(
   p_organization_id text,
   p_connection_id   uuid,
@@ -353,6 +426,8 @@ AS $$
 DECLARE
   v_from public.crm_external_ids;
   v_into public.crm_external_ids;
+  v_target text := p_into;
+  v_next text;
   v_answer text := 'joined';
 BEGIN
   PERFORM public.crm_connection_of(p_organization_id, p_connection_id);
@@ -363,20 +438,30 @@ BEGIN
     SELECT 1 FROM public.crm_sync_runs r WHERE r.id = p_run_id AND r.connection_id = p_connection_id) THEN
     RAISE EXCEPTION 'crm_move_link: no such run of this connection' USING ERRCODE = 'P0002', DETAIL = 'run_not_found';
   END IF;
+  -- merges of one connection and kind one after the other: a chain is read and written as one
+  PERFORM pg_advisory_xact_lock(hashtext('crm_move_link:' || p_connection_id::text || ':' || p_object));
   PERFORM 1 FROM public.crm_external_ids x
    WHERE x.connection_id = p_connection_id AND x.object = p_object AND x.remote_id IN (p_from, p_into)
    ORDER BY x.id FOR UPDATE;
   SELECT * INTO v_from FROM public.crm_external_ids x
    WHERE x.connection_id = p_connection_id AND x.object = p_object AND x.remote_id = p_from;
   IF v_from.id IS NULL THEN RETURN 'not_linked'; END IF;
-  IF v_from.merged_into_remote_id = p_into THEN RETURN 'already'; END IF;
+  FOR i IN 1..20 LOOP
+    SELECT x.merged_into_remote_id INTO v_next FROM public.crm_external_ids x
+     WHERE x.connection_id = p_connection_id AND x.object = p_object AND x.remote_id = v_target;
+    EXIT WHEN v_next IS NULL;
+    v_target := v_next;
+    EXIT WHEN v_target = p_from;
+  END LOOP;
+  -- merged the other way round before, or into this one already: one of the two stays alive
+  IF v_target = p_from OR v_from.merged_into_remote_id = v_target THEN RETURN 'already'; END IF;
   IF v_from.tombstoned_at IS NOT NULL THEN RETURN 'tombstoned'; END IF;
   SELECT * INTO v_into FROM public.crm_external_ids x
-   WHERE x.connection_id = p_connection_id AND x.object = p_object AND x.remote_id = p_into;
+   WHERE x.connection_id = p_connection_id AND x.object = p_object AND x.remote_id = v_target FOR UPDATE;
   IF v_into.tombstoned_at IS NOT NULL THEN
     -- Sellton deleted the survivor: it is never made again (D23), so the merged record has no remote any more
     UPDATE public.crm_external_ids x
-       SET remote_deleted_at = COALESCE(x.remote_deleted_at, now()), merged_into_remote_id = p_into, updated_at = now()
+       SET remote_deleted_at = COALESCE(x.remote_deleted_at, now()), merged_into_remote_id = v_target, updated_at = now()
      WHERE x.id = v_from.id;
     RETURN 'tombstoned';
   END IF;
@@ -384,31 +469,117 @@ BEGIN
     v_answer := 'moved';
     INSERT INTO public.crm_external_ids (organization_id, connection_id, object, sellton_id, remote_id, last_pulled_at,
                                          remote_owner_id, owner_frozen_at)
-    VALUES (p_organization_id, p_connection_id, p_object, v_from.sellton_id, p_into, v_from.last_pulled_at,
+    VALUES (p_organization_id, p_connection_id, p_object, v_from.sellton_id, v_target, v_from.last_pulled_at,
             v_from.remote_owner_id, v_from.owner_frozen_at)
     ON CONFLICT (connection_id, object, remote_id) DO NOTHING
     RETURNING * INTO v_into;
     IF v_into.id IS NULL THEN   -- made in between
       SELECT * INTO v_into FROM public.crm_external_ids x
-       WHERE x.connection_id = p_connection_id AND x.object = p_object AND x.remote_id = p_into;
+       WHERE x.connection_id = p_connection_id AND x.object = p_object AND x.remote_id = v_target;
       v_answer := 'joined';
     END IF;
   ELSE
     UPDATE public.crm_external_ids x SET remote_deleted_at = NULL, field_hash = NULL, updated_at = now()
-     WHERE x.id = v_into.id AND x.remote_deleted_at IS NOT NULL AND x.merged_into_remote_id IS NULL;
+     WHERE x.id = v_into.id AND x.remote_deleted_at IS NOT NULL;
   END IF;
   IF v_into.sellton_id <> v_from.sellton_id THEN
     INSERT INTO public.crm_sync_issues (organization_id, connection_id, run_id, object, remote_id, kind, reason,
                                         sellton_id)
     VALUES (p_organization_id, p_connection_id, p_run_id, p_object, p_from, 'merged',
-            left(format('merged_into=%s', p_into), 300), v_from.sellton_id);
+            left(format('merged_into=%s', v_target), 300), v_from.sellton_id);
   END IF;
   UPDATE public.crm_external_ids x
-     SET sellton_id = v_into.sellton_id, merged_into_remote_id = p_into,
-         remote_deleted_at = COALESCE(x.remote_deleted_at, now()), created_run_id = NULL, updated_at = now()
+     SET merged_into_remote_id = v_target, remote_deleted_at = COALESCE(x.remote_deleted_at, now()),
+         created_run_id = NULL, updated_at = now()
    WHERE x.id = v_from.id;
+  UPDATE public.crm_external_ids x SET merged_into_remote_id = v_target, updated_at = now()
+   WHERE x.connection_id = p_connection_id AND x.object = p_object AND x.merged_into_remote_id = p_from;
+  IF p_object = 'person' THEN
+    PERFORM public.crm_carry_opt_out(p_organization_id, ARRAY(
+      SELECT DISTINCT x.sellton_id FROM public.crm_external_ids x
+       WHERE x.connection_id = p_connection_id AND x.object = p_object
+         AND (x.remote_id = v_target OR x.merged_into_remote_id = v_target)));
+  END IF;
   RETURN v_answer;
 END;
+$$;
+
+-- A record whose link was merged away still counts as synced (D33): the remote knows it under the survivor's id, and
+-- Sellton's automation leaves it alone. 505's bodies, one condition more.
+CREATE OR REPLACE FUNCTION public.crm_deal_is_synced(p_organization_id TEXT, p_deal_id UUID)
+RETURNS BOOLEAN
+LANGUAGE sql
+STABLE
+SECURITY DEFINER
+SET search_path = public, pg_temp
+AS $$
+  SELECT EXISTS (
+    SELECT 1
+    FROM public.crm_external_ids e
+    JOIN public.crm_connections c ON c.id = e.connection_id AND c.organization_id = e.organization_id
+    WHERE e.organization_id = p_organization_id
+      AND e.object = 'deal'
+      AND e.sellton_id = p_deal_id
+      AND (e.remote_deleted_at IS NULL OR e.merged_into_remote_id IS NOT NULL)
+      AND public.crm_provider_is_crm(c.provider)
+      AND c.status <> 'disconnected'
+  );
+$$;
+
+CREATE OR REPLACE FUNCTION public.crm_aged_open_deals(
+  p_organization_ids TEXT[],
+  p_cutoff TIMESTAMPTZ,
+  p_limit INTEGER DEFAULT 200,
+  p_pipeline_id UUID DEFAULT NULL,
+  p_linked BOOLEAN DEFAULT FALSE
+)
+RETURNS TABLE (
+  id UUID,
+  organization_id TEXT,
+  company_id UUID,
+  name TEXT,
+  stage TEXT,
+  owner_user_id TEXT,
+  primary_contact_id UUID,
+  last_activity_at TIMESTAMPTZ,
+  pipeline_id UUID
+)
+LANGUAGE sql
+STABLE
+SECURITY DEFINER
+SET search_path = public, pg_temp
+AS $$
+  SELECT d.id, d.organization_id, d.company_id, d.name, d.stage, d.owner_user_id, d.primary_contact_id,
+         d.last_activity_at, d.pipeline_id
+  FROM public.deals d
+  WHERE d.organization_id = ANY (p_organization_ids)
+    AND d.closed_at IS NULL
+    AND d.last_activity_at < p_cutoff
+    AND (p_pipeline_id IS NULL OR d.pipeline_id = p_pipeline_id)
+    AND NOT EXISTS (
+      SELECT 1 FROM public.pipeline_nurture_prefs p
+      WHERE p.organization_id = d.organization_id AND p.pipeline_id = d.pipeline_id
+        AND d.last_activity_at >= NOW() - MAKE_INTERVAL(days => p.close_days)
+    )
+    -- The same rule as crm_deal_is_synced (474).
+    AND COALESCE(p_linked, FALSE) = EXISTS (
+      SELECT 1
+      FROM public.crm_external_ids e
+      JOIN public.crm_connections c ON c.id = e.connection_id AND c.organization_id = e.organization_id
+      WHERE e.organization_id = d.organization_id
+        AND e.object = 'deal'
+        AND e.sellton_id = d.id
+        AND (e.remote_deleted_at IS NULL OR e.merged_into_remote_id IS NOT NULL)
+        AND EXISTS (SELECT 1 FROM public.crm_providers pr WHERE pr.provider = c.provider AND pr.is_crm)
+        AND c.status <> 'disconnected'
+    )
+    AND (NOT COALESCE(p_linked, FALSE) OR NOT EXISTS (
+      SELECT 1 FROM public.deal_activities a
+      WHERE a.organization_id = d.organization_id
+        AND a.source_event_key = 'crm_sync_guard:aged_close:' || d.id::TEXT
+    ))
+  ORDER BY d.last_activity_at
+  LIMIT LEAST(GREATEST(COALESCE(p_limit, 200), 0), 1000);
 $$;
 
 -- 4. When a record was read ---------------------------------------------------------------------------------------------
@@ -434,8 +605,32 @@ SET search_path = public, pg_temp
 AS $$
 BEGIN
   PERFORM public.crm_connection_of(p_organization_id, p_connection_id);
+  -- of a disconnected connection it is only taken away
   UPDATE public.crm_connections c SET webhook_secret_ciphertext = p_secret_ciphertext, updated_at = now()
-   WHERE c.id = p_connection_id;
+   WHERE c.id = p_connection_id AND (p_secret_ciphertext IS NULL OR c.status <> 'disconnected');
+END;
+$$;
+
+-- The receiver's address of this connection, written before the first webhook is made: webhooks that were made and whose
+-- ids were never stored (a worker that died in between) are found at the remote by it. NULL takes it away.
+CREATE OR REPLACE FUNCTION public.crm_set_webhook_url(
+  p_organization_id text,
+  p_connection_id   uuid,
+  p_url             text
+) RETURNS void
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = public, pg_temp
+AS $$
+BEGIN
+  PERFORM public.crm_connection_of(p_organization_id, p_connection_id);
+  IF p_url IS NOT NULL AND (p_url NOT LIKE 'https://%' OR length(p_url) > 500) THEN
+    RAISE EXCEPTION 'crm_set_webhook_url: an https address of at most 500 characters' USING ERRCODE = '22023';
+  END IF;
+  UPDATE public.crm_connections c
+     SET settings = CASE WHEN p_url IS NULL THEN c.settings - 'webhook_url'
+                         ELSE c.settings || jsonb_build_object('webhook_url', p_url) END, updated_at = now()
+   WHERE c.id = p_connection_id AND (p_url IS NULL OR c.status <> 'disconnected');
 END;
 $$;
 
@@ -462,7 +657,7 @@ END;
 $$;
 
 -- 6. Retention ------------------------------------------------------------------------------------------------------------
--- 502's function and the raw text.
+-- 502's function and the raw text; an event nobody has read (a paused connection) is kept 30 days.
 CREATE OR REPLACE FUNCTION public.purge_crm_sync(
   p_organization_id text,
   p_now             timestamptz DEFAULT now(),
@@ -482,7 +677,8 @@ BEGIN
 
   DELETE FROM public.crm_webhook_events e WHERE e.id IN (
     SELECT id FROM public.crm_webhook_events
-     WHERE organization_id = p_organization_id AND received_at < p_now - interval '14 days' LIMIT v_batch);
+     WHERE organization_id = p_organization_id AND received_at < p_now - interval '14 days'
+       AND (processed_at IS NOT NULL OR received_at < p_now - interval '30 days') LIMIT v_batch);
   GET DIAGNOSTICS v_events = ROW_COUNT;
 
   -- the raw text of a delivery that could not be read is kept 3 days; every other one is cleared when it is read
@@ -528,6 +724,92 @@ BEGIN
 END;
 $$;
 
+-- What has ended and nobody reads any more, 30 days after it ended, at most p_batch rows of each table a call: done and
+-- failed jobs (not one an import names); webhook runs with their staged rows (a run of which a staged row was never
+-- resolved stays, and so does one an audit row names). Never a waiting or running row, never an audit row.
+CREATE INDEX IF NOT EXISTS idx_crm_jobs_ended
+  ON public.crm_jobs (organization_id, finished_at) WHERE status IN ('done', 'failed');
+CREATE INDEX IF NOT EXISTS idx_crm_sync_runs_webhook_ended
+  ON public.crm_sync_runs (organization_id, finished_at) WHERE mode = 'webhook' AND status IN ('done', 'failed');
+-- the foreign keys of what is deleted
+CREATE INDEX IF NOT EXISTS idx_crm_sync_records_run ON public.crm_sync_records (run_id);
+CREATE INDEX IF NOT EXISTS idx_crm_sync_audit_run ON public.crm_sync_audit (run_id) WHERE run_id IS NOT NULL;
+
+CREATE OR REPLACE FUNCTION public.purge_crm_ended(
+  p_organization_id text,
+  p_now             timestamptz DEFAULT now(),
+  p_batch           integer DEFAULT 5000
+) RETURNS jsonb
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = public, pg_temp
+AS $$
+DECLARE
+  v_batch integer := LEAST(GREATEST(COALESCE(p_batch, 5000), 1), 50000);
+  v_before timestamptz := p_now - interval '30 days';
+  v_jobs integer; v_staged integer; v_runs integer;
+BEGIN
+  IF NULLIF(btrim(p_organization_id), '') IS NULL OR p_now IS NULL OR p_now > now() + interval '1 minute' THEN
+    RAISE EXCEPTION 'purge_crm_ended: a workspace and a time that is not ahead are required' USING ERRCODE = '22023';
+  END IF;
+  DELETE FROM public.crm_jobs j WHERE j.id IN (
+    SELECT x.id FROM public.crm_jobs x
+     WHERE x.organization_id = p_organization_id AND x.status IN ('done', 'failed') AND x.finished_at < v_before
+       AND NOT EXISTS (SELECT 1 FROM public.crm_imports i WHERE i.job_id = x.id)
+     ORDER BY x.finished_at LIMIT v_batch);
+  GET DIAGNOSTICS v_jobs = ROW_COUNT;
+
+  DELETE FROM public.crm_sync_records s WHERE s.id IN (
+    SELECT r.id FROM public.crm_sync_runs w
+      JOIN public.crm_sync_records r ON r.run_id = w.id AND r.resolved_at IS NOT NULL
+     WHERE w.organization_id = p_organization_id AND w.mode = 'webhook' AND w.status IN ('done', 'failed')
+       AND w.finished_at < v_before
+     LIMIT v_batch);
+  GET DIAGNOSTICS v_staged = ROW_COUNT;
+
+  DELETE FROM public.crm_sync_runs w WHERE w.id IN (
+    SELECT x.id FROM public.crm_sync_runs x
+     WHERE x.organization_id = p_organization_id AND x.mode = 'webhook' AND x.status IN ('done', 'failed')
+       AND x.finished_at < v_before
+       AND NOT EXISTS (SELECT 1 FROM public.crm_sync_records r WHERE r.run_id = x.id)
+       AND NOT EXISTS (SELECT 1 FROM public.crm_sync_audit a WHERE a.run_id = x.id)
+     ORDER BY x.finished_at LIMIT v_batch);
+  GET DIAGNOSTICS v_runs = ROW_COUNT;
+  RETURN jsonb_build_object('jobs', v_jobs, 'webhook_staged', v_staged, 'webhook_runs', v_runs);
+END;
+$$;
+
+-- Every workspace, one batch each; the faults of one never stop the others. Daily by pg_cron.
+CREATE OR REPLACE FUNCTION public.purge_crm_ended_all(p_batch integer DEFAULT 5000)
+RETURNS integer
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = public, pg_temp
+AS $$
+DECLARE
+  v_org text;
+  v_count integer := 0;
+BEGIN
+  FOR v_org IN
+    SELECT o.id FROM public.organization o
+     WHERE EXISTS (SELECT 1 FROM public.crm_jobs j
+                    WHERE j.organization_id = o.id AND j.status IN ('done', 'failed')
+                      AND j.finished_at < now() - interval '30 days')
+        OR EXISTS (SELECT 1 FROM public.crm_sync_runs w
+                    WHERE w.organization_id = o.id AND w.mode = 'webhook' AND w.status IN ('done', 'failed')
+                      AND w.finished_at < now() - interval '30 days')
+  LOOP
+    BEGIN
+      PERFORM public.purge_crm_ended(v_org, now(), p_batch);
+      v_count := v_count + 1;
+    EXCEPTION WHEN OTHERS THEN
+      RAISE WARNING 'purge_crm_ended_all: % %', SQLSTATE, SQLERRM;
+    END;
+  END LOOP;
+  RETURN v_count;
+END;
+$$;
+
 -- Rights: service role only -----------------------------------------------------------------------------------------------
 DO $$
 DECLARE
@@ -543,6 +825,12 @@ BEGIN
     'public.crm_set_links_deleted(text, uuid, uuid, text, text[], boolean)',
     'public.crm_move_link(text, uuid, uuid, text, text, text)',
     'public.crm_set_webhook_secret(text, uuid, text)',
+    'public.crm_set_webhook_url(text, uuid, text)',
+    'public.crm_carry_opt_out(text, uuid[])',
+    'public.crm_deal_is_synced(text, uuid)',
+    'public.crm_aged_open_deals(text[], timestamptz, integer, uuid, boolean)',
+    'public.purge_crm_ended(text, timestamptz, integer)',
+    'public.purge_crm_ended_all(integer)',
     'public.crm_clear_connection_secret(text, uuid)',
     'public.purge_crm_sync(text, timestamptz, integer)'
   ] LOOP
@@ -564,6 +852,11 @@ BEGIN
   END IF;
   PERFORM cron.schedule('sellton-crm-webhook-events', '* * * * *',
                         $cron$SELECT public.crm_webhook_queue_jobs();$cron$);
+  IF EXISTS (SELECT 1 FROM cron.job WHERE jobname = 'sellton-crm-purge-ended') THEN
+    PERFORM cron.unschedule('sellton-crm-purge-ended');
+  END IF;
+  PERFORM cron.schedule('sellton-crm-purge-ended', '23 3 * * *',
+                        $cron$SELECT public.purge_crm_ended_all();$cron$);
 END;
 $$;
 

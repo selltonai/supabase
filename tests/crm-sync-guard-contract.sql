@@ -42,7 +42,7 @@ LANGUAGE sql AS $$
 $$;
 
 INSERT INTO public.organization (id, name) VALUES ('org_crm_guard', 'Guard');
-INSERT INTO public."user" (id, first_name, last_name) VALUES ('u_guard', 'Olga', 'Owner'), ('u_guard_2', 'Sam', 'Second');
+INSERT INTO public."user" (id, email) VALUES ('u_guard', 'olga@example.com'), ('u_guard_2', 'sam@example.com');
 INSERT INTO public.user_organizations (user_id, organization_id) VALUES ('u_guard', 'org_crm_guard'), ('u_guard_2', 'org_crm_guard');
 INSERT INTO public.companies (id, organization_id, name)
 SELECT ('c4740000-0000-4000-8000-00000000000' || n)::UUID, 'org_crm_guard', 'Guard co ' || n FROM GENERATE_SERIES(1, 8) n;
@@ -119,7 +119,7 @@ BEGIN
                      '2 stage and owner kept');
   PERFORM pg_temp.eq(pg_temp.guard_rows(v, 'owner'), 1::BIGINT, '2 owner row');
   PERFORM pg_temp.eq((SELECT title FROM public.deal_activities WHERE deal_id = v AND metadata->>'change' = 'owner'),
-                     'Sellton would have made Sam Second the owner of this deal', '2 owner words');
+                     'Sellton would have made sam@example.com the owner of this deal', '2 owner words');
   PERFORM pg_temp.eq((SELECT COUNT(*) FROM public.tasks WHERE deal_id = v), 0::BIGINT, '2 no task without an owner');
 END $$;
 
