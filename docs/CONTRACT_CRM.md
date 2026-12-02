@@ -206,6 +206,8 @@ Indexes (9.1): unique (organization_id, company_id, pipeline_id) where closed_at
 
 **As built in 465 (DB-8).** As above, plus: `customer_source` is checked by `companies_customer_source_check`; `company_offers` has `since` not null (default today), `source` default `manual`, `ended_at >= since`, indexes (organization_id, company_id), (offer_id), (deal_id); a trigger refuses a company, offer or deal of another workspace (`23514` DETAIL `company_other_workspace`, `offer_other_workspace`, `deal_other_workspace`). `crm_mark_customer_from_won_deal(p_deal_id)` (service role; the trigger `trg_crm_deal_won_customer` on a deal's insert or move to WON calls it, and the migration ran it once for every Won deal): the company becomes a customer since the close date with source `won_deal` (`import` or `crm_sync` for a deal of that `source_kind`), a company already a customer keeps its since and source, one that ended becomes a customer again from this win; one owned offer per offer on the deal's lines, a recurring offer's `renewal_date` = since + `renewal_months`; idempotent. A deal leaving Won keeps the customer.
 
+- **479 (M-12 fix).** `crm_mark_customer_from_won_deal` (465) also moves an owned offer's `renewal_date` forward by its offer's `renewal_months` when the won deal is a renewal deal: its timeline has a `decision` row keyed `account_care_renewal:<company_offer id>:<renewal date>` (M-12). Only the company's own open row of the workspace, and only while its `renewal_date` equals the date in the key, so it moves once per term (a reopen and second win, or a repeat call, change nothing). company_offers has no `updated_at`; no deal row is written.
+
 ### 5.5b What DB-4 built beyond the lists above (459, 460; supabase#121)
 - Helpers: `crm_stage_meaning(stage)`, `crm_meaning_stage(meaning)`, `crm_meaning_probability(meaning)`; `ensure_crm_default_pipeline(org) returns uuid` (the workspace's "Sales" with today's six stages, made once); `crm_pipeline_stage_for_meaning(pipeline, meaning) returns uuid` (that meaning's first stage, else the nearest earlier meaning, else the first stage).
 - Trigger `trg_crm_deal_pipeline_sync` on `deals`: a deal without a pipeline gets the default; a stage written the old way picks the pipeline's stage for its meaning; a `pipeline_stage_id` written the new way sets `deals.stage`; a pipeline lacking the meaning holds the deal at its nearest earlier stage and `deals.stage` follows (house rule 9). Refusals: `23514` DETAIL `pipeline_other_workspace`, `stage_other_pipeline`.
@@ -577,7 +579,7 @@ Customer words (COPY.md), the model prompts (template files), secrets (server en
 | 476 | for M-10 | health writes in 349's bump trigger and their backfill (6.3) |
 | 477 | C68 | `crm_usage_counters`, `crm_usage_window`, `bump_crm_usage`, `crm_usage_counts`, `purge_crm_usage_counters` (6.5) |
 | 478 | W-9 fix | `expected_close_change` type and its row from `update_crm_deal` (4, 6.4) |
-| 479 | spare | fixes |
+| 479 | M-12 fix | a won renewal deal moves its owned offer's `renewal_date` one term (5.5) |
 | 480 to 483 | I-4 | 480 crm_jobs; 481 crm_connections, crm_sync_runs, crm_sync_cursors; 482 crm_sync_records, crm_external_ids, crm_sync_issues and the stage, match and write functions; 483 crm_imports (supabase#119). They depend only on what stage has, so they merge whenever DB has reviewed them; their manifest lines go after DB's own (456 to 458) at merge |
 | 484 | I-10 | CRM mailbox |
 | 485 | I-12 | `crm_import_deals`, `crm_undo_import` (7.3) |
