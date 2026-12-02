@@ -9,6 +9,7 @@ BASE=(
   tests/fixtures/crm-core-bootstrap.sql
   tests/fixtures/crm-import-bootstrap.sql
   migrations/release_1.3.0/349_crm-deals-foundation.sql
+  tests/fixtures/crm-source-event-key-bootstrap.sql
   migrations/release_1.3.0/350_crm-deals-contact-projection.sql
   migrations/release_1.3.0/367_crm-deal-notes-and-stage-reasons.sql
   migrations/next-release/415_crm-deal-goal-and-note-clock.sql
@@ -42,6 +43,11 @@ CORE=(
   migrations/next-release/473_crm-board-writes.sql
   migrations/next-release/474_crm-sync-guard.sql
   migrations/next-release/475_crm-next-nurture-writes.sql
+  migrations/next-release/476_crm-deal-health-writes.sql
+  migrations/next-release/477_crm-usage-limits.sql
+  migrations/next-release/478_crm-expected-close-activity.sql
+  migrations/next-release/479_crm-renewal-date-on-win.sql
+  migrations/next-release/500_crm-pipeline-report-no-jit.sql
   operations/crm-scale/seed_crm_scale.sql
 )
 SUITES=(

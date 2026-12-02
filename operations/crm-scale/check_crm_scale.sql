@@ -53,6 +53,15 @@ BEGIN
 END;
 $$;
 
+-- 500: the pipeline report never compiles with JIT (its estimates pass the thresholds; the work is about 100 ms).
+DO $$
+BEGIN
+  IF NOT EXISTS (SELECT 1 FROM pg_proc WHERE oid = 'public.crm_pipeline_report(text, uuid, date, date)'::REGPROCEDURE
+                 AND 'jit=off' = ANY (proconfig)) THEN
+    RAISE EXCEPTION 'crm_pipeline_report must have jit=off (500)';
+  END IF;
+END $$;
+
 CREATE TEMP TABLE crm_scale_ids AS
 SELECT 'org_crmscale_0001'::TEXT AS big_org,
        (SELECT id FROM public.pipelines WHERE organization_id = 'org_crmscale_0001' AND is_default) AS big_pipeline,

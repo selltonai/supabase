@@ -11,7 +11,7 @@
 -- scale workspace is deleted at the end.
 -- Run: psql -v ON_ERROR_STOP=1 -f seed_crm_scale.sql, then check_crm_scale.sql, then cleanup_crm_scale.sql.
 -- On a shared database prefer run_crm_scale_proof_rolled_back.sql (seed, check and ROLLBACK in one transaction).
--- Needs 459 to 470 and 473 applied. Contains no BEGIN or COMMIT.
+-- Needs 459 to 470, 473 and 500 applied (500: the pipeline report without JIT). Contains no BEGIN or COMMIT.
 
 SET statement_timeout = 0;
 
