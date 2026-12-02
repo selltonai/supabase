@@ -134,6 +134,8 @@ DROP FUNCTION IF EXISTS public.crm_set_needs_reconnect(text, uuid, text, text, t
 DROP FUNCTION IF EXISTS public.crm_set_connection_tokens(text, uuid, text, text, timestamptz, jsonb, timestamptz, text);
 DROP FUNCTION IF EXISTS public.crm_token_release(text, uuid, timestamptz);
 DROP FUNCTION IF EXISTS public.crm_token_lease(text, uuid, integer);
+DROP TRIGGER IF EXISTS trg_crm_wake_for_budget ON public.crm_connections;
+DROP FUNCTION IF EXISTS public.crm_wake_for_budget();
 DROP FUNCTION IF EXISTS public.crm_skipped_to_retry(text, uuid, text, integer);
 DROP FUNCTION IF EXISTS public.crm_create_ended(text, uuid, text, uuid);
 DROP FUNCTION IF EXISTS public.crm_create_started(text, uuid, text, uuid);

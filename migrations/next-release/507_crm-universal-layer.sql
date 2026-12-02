@@ -275,6 +275,40 @@ AS $$
                                  p_remote_remaining, p_headers, 0.5, 0.25) s;
 $$;
 
+-- A raised budget wakes what waits for it: the jobs of the connection that wait for a budget day, the pushes put back with them,
+-- and the webhook events that wait for it. A job that still has no budget waits again.
+CREATE OR REPLACE FUNCTION public.crm_wake_for_budget()
+RETURNS trigger
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = public, pg_temp
+AS $$
+DECLARE
+  v_old jsonb := OLD.settings->'day_budget_override';
+  v_new jsonb := NEW.settings->'day_budget_override';
+BEGIN
+  IF COALESCE(jsonb_typeof(v_new), '') <> 'number'
+     OR (jsonb_typeof(v_old) = 'number' AND (v_new)::numeric <= (v_old)::numeric) THEN
+    RETURN NULL;
+  END IF;
+  UPDATE public.crm_jobs j SET run_after = now(), updated_at = now()
+   WHERE j.organization_id = NEW.organization_id AND j.status = 'waiting' AND j.run_after > now()
+     AND j.payload->>'connection_id' = NEW.id::text AND j.result->>'waiting_for' = 'budget';
+  UPDATE public.crm_sync_outbox o SET run_after = now(), updated_at = now()
+   WHERE o.connection_id = NEW.id AND o.status = 'waiting' AND o.run_after > now() AND o.error_code IS NULL;
+  UPDATE public.crm_webhook_events e SET claimed_until = now()
+   WHERE e.connection_id = NEW.id AND e.processed_at IS NULL AND e.claimed_until > now() AND e.error_code = 'budget';
+  RETURN NULL;
+END;
+$$;
+
+DROP TRIGGER IF EXISTS trg_crm_wake_for_budget ON public.crm_connections;
+CREATE TRIGGER trg_crm_wake_for_budget
+  AFTER UPDATE OF settings ON public.crm_connections
+  FOR EACH ROW
+  WHEN (OLD.settings->'day_budget_override' IS DISTINCT FROM NEW.settings->'day_budget_override')
+  EXECUTE FUNCTION public.crm_wake_for_budget();
+
 -- 4. The claim is fair ------------------------------------------------------------------------------------------------------
 CREATE INDEX IF NOT EXISTS idx_crm_jobs_waiting_org_kind_run_after
   ON public.crm_jobs (organization_id, kind, run_after) WHERE status = 'waiting';
@@ -970,6 +1004,7 @@ BEGIN
     'public.crm_create_ended(text, uuid, text, uuid)',
     'public.crm_skipped_to_retry(text, uuid, text, integer)',
     'public.crm_set_field_maps(text, uuid, text, jsonb, text)',
+    'public.crm_wake_for_budget()',
     'public.crm_budget_spend(text, uuid, date, integer, integer, integer, jsonb)',
     'public.crm_budget_spend(text, uuid, date, integer, integer, integer, jsonb, numeric, numeric)',
     'public.crm_claim_jobs(timestamptz, integer, integer, text[])',

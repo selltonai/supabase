@@ -532,6 +532,43 @@ BEGIN
   IF (v->>'create_attempts')::int <> 1 OR n <> 2 THEN RAISE EXCEPTION 'attempts: % %', v, n; END IF;
 END $$;
 
+-- 7c. a raised budget wakes what waits for it, of this connection only (third check 9e)
+DO $$
+DECLARE
+  a text := 'ul-n2'; c crm_connections; o crm_connections; got text[]; n integer; k uuid;
+BEGIN
+  INSERT INTO organization(id) VALUES (a), ('ul-n3') ON CONFLICT DO NOTHING;
+  c := crm_connect(a, 'acme_crm', '92', 'api_token', '{}', 'ul-u1');
+  o := crm_connect('ul-n3', 'acme_crm', '93', 'api_token', '{}', 'ul-u1');
+  UPDATE crm_connections SET settings = settings || '{"day_budget_override": 1000}' WHERE id IN (c.id, o.id);
+  INSERT INTO crm_jobs (organization_id, kind, payload, dedupe_key, status, run_after, result) VALUES
+    (a, 'sync_run', jsonb_build_object('connection_id', c.id), 'wk1', 'waiting', now() + interval '5 hours', '{"waiting_for": "budget"}'),
+    (a, 'sync_push', jsonb_build_object('connection_id', c.id), 'wk2', 'waiting', now() + interval '5 hours', '{"waiting_for": "budget"}'),
+    (a, 'webhook_process', jsonb_build_object('connection_id', c.id), 'wk3', 'waiting', now() + interval '5 hours', '{"waiting_for": "burst"}'),
+    (a, 'sync_metadata', jsonb_build_object('connection_id', o.id), 'wk4', 'waiting', now() + interval '5 hours', '{"waiting_for": "budget"}'),
+    (a, 'csv_import', '{}', 'wk5', 'waiting', now() + interval '5 hours', '{}');
+  INSERT INTO contacts (organization_id, name) VALUES (a, 'Wake') RETURNING id INTO k;
+  INSERT INTO crm_sync_outbox (organization_id, connection_id, object, sellton_id, operation, status, run_after, error_code) VALUES
+    (a, c.id, 'person', k, 'update', 'waiting', now() + interval '5 hours', NULL),
+    (a, c.id, 'deal', k, 'update', 'waiting', now() + interval '5 hours', 'refused');
+  INSERT INTO crm_webhook_events (organization_id, connection_id, event_id, object, action, remote_id, claimed_until, error_code) VALUES
+    (a, c.id, 'wk-1', 'deal', 'change', '1', now() + interval '5 hours', 'budget'), (a, c.id, 'wk-2', 'deal', 'change', '2', now() + interval '5 hours', 'burst');
+  -- a lower one, another setting and the same wake nobody
+  UPDATE crm_connections SET settings = settings || '{"day_budget_override": 900}' WHERE id = c.id;
+  UPDATE crm_connections SET settings = settings || '{"region": "eu"}' WHERE id = c.id;
+  UPDATE crm_connections SET settings = settings || '{"day_budget_override": null}' WHERE id = c.id;
+  UPDATE crm_connections SET settings = settings || '{"day_budget_override": 30000}' WHERE id = o.id;
+  SELECT count(*) INTO n FROM crm_jobs WHERE dedupe_key IN ('wk1', 'wk2', 'wk3', 'wk5') AND run_after > now();
+  IF n <> 4 THEN RAISE EXCEPTION 'woken too soon: %', n; END IF;
+  UPDATE crm_connections SET settings = settings || '{"day_budget_override": 30000}' WHERE id = c.id;
+  SELECT array_agg(dedupe_key ORDER BY dedupe_key) INTO got FROM crm_jobs WHERE dedupe_key LIKE 'wk%' AND run_after <= now();
+  IF got IS DISTINCT FROM ARRAY['wk1', 'wk2'] THEN RAISE EXCEPTION 'woken: %', got; END IF;
+  SELECT array_agg(object) INTO got FROM crm_sync_outbox WHERE connection_id = c.id AND run_after <= now();
+  IF got IS DISTINCT FROM ARRAY['person'] THEN RAISE EXCEPTION 'pushes: %', got; END IF;
+  SELECT array_agg(event_id) INTO got FROM crm_webhook_events WHERE connection_id = c.id AND claimed_until <= now();
+  IF got IS DISTINCT FROM ARRAY['wk-1'] THEN RAISE EXCEPTION 'events: %', got; END IF;
+END $$;
+
 -- 8. mail waits behind no limit and takes no place --------------------------------------------------------------------------
 DO $$
 DECLARE
@@ -558,7 +595,7 @@ BEGIN
     'public.crm_update_contacts(text, jsonb)', 'public.crm_outbox_sweep(text, uuid, integer)', 'public.crm_outbox_finish(text, uuid, jsonb)',
     'public.crm_create_started(text, uuid, text, uuid)', 'public.crm_create_ended(text, uuid, text, uuid)',
     'public.crm_skipped_to_retry(text, uuid, text, integer)', 'public.crm_set_field_maps(text, uuid, text, jsonb, text)',
-    'public.crm_budget_spend(text, uuid, date, integer, integer, integer, jsonb)',
+    'public.crm_wake_for_budget()', 'public.crm_budget_spend(text, uuid, date, integer, integer, integer, jsonb)',
     'public.crm_budget_spend(text, uuid, date, integer, integer, integer, jsonb, numeric, numeric)',
     'public.crm_claim_jobs(timestamptz, integer, integer, text[])',
     'public.crm_claim_jobs(timestamptz, integer, integer, text[], integer)'] LOOP
