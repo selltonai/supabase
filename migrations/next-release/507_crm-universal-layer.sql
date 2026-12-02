@@ -23,7 +23,8 @@
 --              8. crm_create_attempts (a create whose end is not known), crm_skipped_to_retry, a Do Not Contact map needs its
 --                 option (501 crm_set_field_maps).
 --              9. crm_set_connection_secret (501) takes an old refresh token away.
---            5 to 9 are faults two independent reviews found (2026-12-02).
+--            5 to 9 are faults two independent reviews found (2026-12-02); their recheck the same day: opt-outs take at most
+--            half of a sweep, nothing sets a flag again on a schedule (506's trigger carries it), a raised budget opens a day.
 -- Contract:  Three columns, one table, two indexes, seven new functions and two new forms (the new forms have no defaults, so
 --            no call fits two functions). Replaced: 480 crm_claim_jobs and crm_enqueue_job, 501 crm_budget_spend,
 --            crm_set_connection_secret, crm_set_field_maps and crm_update_contacts (its answer has `refused` too), 502
@@ -199,7 +200,8 @@ $$;
 
 -- 3. The budget's shares are the caller's -----------------------------------------------------------------------------------
 -- 501's function with the two shares (a NULL share stops nothing): stop when Sellton spent p_stop_spent_share of the day's
--- budget, or when less than p_stop_remaining_share of it is left. A stopped day stays stopped.
+-- budget, or when less than p_stop_remaining_share of it is left. It is told again at every call: what is spent only grows and
+-- what is left only falls, so a stopped day opens again only when its budget was raised (day_budget_override, a larger plan).
 CREATE OR REPLACE FUNCTION public.crm_budget_spend(
   p_organization_id  text,
   p_connection_id    uuid,
@@ -242,12 +244,12 @@ BEGIN
   v_budget := COALESCE(v_row.remote_day_budget,
                        CASE WHEN jsonb_typeof(v_conn.settings->'day_budget_override') = 'number'
                             THEN (v_conn.settings->>'day_budget_override')::integer END);
-  v_stop := v_row.stopped_at IS NOT NULL
-            OR COALESCE(v_budget IS NOT NULL AND v_row.units_spent >= v_budget * p_stop_spent_share, false)
+  v_stop := COALESCE(v_budget IS NOT NULL AND v_row.units_spent >= v_budget * p_stop_spent_share, false)
             OR COALESCE(v_budget IS NOT NULL AND v_row.remote_day_remaining IS NOT NULL
                 AND v_row.remote_day_remaining < v_budget * p_stop_remaining_share, false);
-  IF v_stop AND v_row.stopped_at IS NULL THEN
-    UPDATE public.crm_api_budget b SET stopped_at = now() WHERE b.connection_id = p_connection_id AND b.day = p_day;
+  IF v_stop <> (v_row.stopped_at IS NOT NULL) THEN
+    UPDATE public.crm_api_budget b SET stopped_at = CASE WHEN v_stop THEN now() END
+     WHERE b.connection_id = p_connection_id AND b.day = p_day;
   END IF;
   units_spent := v_row.units_spent; day_budget := v_budget; day_remaining := v_row.remote_day_remaining;
   stop := v_stop;
@@ -446,8 +448,10 @@ $$;
 
 -- 6. Contacts row by row ----------------------------------------------------------------------------------------------------
 -- 501's function (its SET list unchanged), one row after the other: an email or a LinkedIn address another contact has (273's
--- unique indexes) is left out and named, everything else of the row is written; a row that cannot be written at all still
--- gets its Do Not Contact. `refused` [{id, columns, reason}]. A lock or a deadlock ends the call (the job tries again).
+-- unique indexes) is left out, tried once more when every row is written (another row of this call may have given it up), and
+-- named when it is still taken; everything else of the row is written. A row that cannot be written at all still gets its Do Not
+-- Contact, and a fault of that ends nothing either. `refused` [{id, columns, reason}] (reason with ":opt_out" when its Do Not
+-- Contact could not be written). A lock or a deadlock ends the call (the job tries again).
 CREATE OR REPLACE FUNCTION public.crm_update_contacts(
   p_organization_id text,
   p_rows            jsonb
@@ -458,17 +462,24 @@ SET search_path = public, pg_temp
 AS $$
 DECLARE
   v         jsonb;
+  v_whole   jsonb;
   v_count   integer := 0;
   v_rows    integer;
   v_gone    text[];
+  v_left    text[];
+  v_column  text;
+  v_fault   text;
+  v_taken   jsonb := '[]'::jsonb;
   v_refused jsonb := '[]'::jsonb;
 BEGIN
   IF p_rows IS NULL OR jsonb_typeof(p_rows) <> 'array' OR jsonb_array_length(p_rows) > 1000 THEN
     RAISE EXCEPTION 'crm_update_contacts: rows must be an array of at most 1000' USING ERRCODE = '22023';
   END IF;
 
-  FOR v IN SELECT value FROM jsonb_array_elements(p_rows) LOOP
+  FOR v_whole IN SELECT value FROM jsonb_array_elements(p_rows) LOOP
+    v := v_whole;
     v_gone := '{}'::text[];
+    v_fault := NULL;
     FOR i IN 1..3 LOOP
       BEGIN
         UPDATE public.contacts ct
@@ -493,13 +504,13 @@ BEGIN
         GET DIAGNOSTICS v_rows = ROW_COUNT;
         v_count := v_count + v_rows;
         IF cardinality(v_gone) > 0 THEN
-          v_refused := v_refused || jsonb_build_object('id', v->>'id', 'columns', to_jsonb(v_gone), 'reason', 'taken');
+          v_taken := v_taken || jsonb_build_object('row', v_whole, 'columns', to_jsonb(v_gone));
         END IF;
         EXIT;
       EXCEPTION
         WHEN unique_violation THEN
           IF NOT (v ? 'email' OR v ? 'linkedin_url') THEN
-            v_refused := v_refused || jsonb_build_object('id', v->>'id', 'columns', '[]'::jsonb, 'reason', 'refused:23505');
+            v_fault := SQLSTATE;
             EXIT;
           END IF;
           -- the one another contact has; when neither is found now (written in between), both
@@ -518,14 +529,47 @@ BEGIN
         WHEN serialization_failure OR deadlock_detected OR lock_not_available OR query_canceled THEN
           RAISE;
         WHEN OTHERS THEN
-          v_refused := v_refused || jsonb_build_object('id', v->>'id', 'columns', '[]'::jsonb, 'reason', 'refused:' || SQLSTATE);
-          IF COALESCE(v->>'do_not_contact', '') = 'true' THEN
-            UPDATE public.contacts ct SET do_not_contact = true, updated_at = now()
-             WHERE ct.id::text = v->>'id' AND ct.organization_id = p_organization_id AND NOT ct.do_not_contact;
-          END IF;
+          v_fault := SQLSTATE;
           EXIT;
       END;
     END LOOP;
+    IF v_fault IS NOT NULL THEN
+      v_fault := 'refused:' || v_fault;
+      BEGIN
+        IF COALESCE((v_whole->>'do_not_contact')::boolean, false) THEN
+          UPDATE public.contacts ct SET do_not_contact = true, updated_at = now()
+           WHERE ct.id::text = v_whole->>'id' AND ct.organization_id = p_organization_id
+             AND ct.do_not_contact IS DISTINCT FROM true;
+        END IF;
+      EXCEPTION
+        WHEN serialization_failure OR deadlock_detected OR lock_not_available OR query_canceled THEN
+          RAISE;
+        WHEN OTHERS THEN
+          v_fault := v_fault || ':opt_out';
+      END;
+      v_refused := v_refused || jsonb_build_object('id', v_whole->>'id', 'columns', '[]'::jsonb, 'reason', v_fault);
+    END IF;
+  END LOOP;
+
+  FOR v IN SELECT value FROM jsonb_array_elements(v_taken) LOOP
+    v_whole := v->'row';
+    v_left := '{}'::text[];
+    FOR v_column IN SELECT jsonb_array_elements_text(v->'columns') LOOP
+      BEGIN
+        UPDATE public.contacts ct
+           SET email = CASE WHEN v_column = 'email' THEN lower(btrim(v_whole->>'email')) ELSE ct.email END,
+               linkedin_url = CASE WHEN v_column = 'linkedin_url' THEN v_whole->>'linkedin_url' ELSE ct.linkedin_url END
+         WHERE ct.id = (v_whole->>'id')::uuid AND ct.organization_id = p_organization_id;
+      EXCEPTION
+        WHEN serialization_failure OR deadlock_detected OR lock_not_available OR query_canceled THEN
+          RAISE;
+        WHEN OTHERS THEN
+          v_left := v_left || v_column;
+      END;
+    END LOOP;
+    IF cardinality(v_left) > 0 THEN
+      v_refused := v_refused || jsonb_build_object('id', v_whole->>'id', 'columns', to_jsonb(v_left), 'reason', 'taken');
+    END IF;
   END LOOP;
   RETURN jsonb_build_object('updated', v_count, 'refused', v_refused);
 END;
@@ -536,9 +580,11 @@ ALTER TABLE public.crm_external_ids ADD COLUMN IF NOT EXISTS opt_out_pushed_at t
 COMMENT ON COLUMN public.crm_external_ids.opt_out_pushed_at IS
   'Person links: when the remote record was last known to hold the opt-out (do_not_contact map). NULL on an opted-out contact: the sweep queues it, whatever a pull wrote in between. The engine writes it.';
 
--- 505's function. Opt-outs come first and by their own condition (a pull that moves last_pulled_at does not hide one); what
--- was merged in the remote shares its opt-outs; a record whose last push failed after its last change is left out (an opt-out
--- is tried again after a day); at most p_limit rows (1,000) in all.
+-- 505's function. Opt-outs come first and by their own condition (a pull that moves last_pulled_at does not hide one), but never
+-- take more than half of the places: what else changed is not starved by them. One that was pushed or tried in the last day, with
+-- nothing written since on the contact or the link, waits the day (a connector that never sends the field stamps nothing). A
+-- record whose last push failed after its last change is left out (an opt-out is tried again after a day); at most p_limit rows
+-- (1,000) in all.
 CREATE OR REPLACE FUNCTION public.crm_outbox_sweep(
   p_organization_id text,
   p_connection_id   uuid,
@@ -552,25 +598,10 @@ DECLARE
   v_conn public.crm_connections := public.crm_connection_of(p_organization_id, p_connection_id);
   v_limit integer := LEAST(GREATEST(COALESCE(p_limit, 1000), 1), 1000);
   v_rows jsonb;
-  v_ids uuid[];
 BEGIN
   IF v_conn.status <> 'active' OR NOT public.crm_provider_is_crm(v_conn.provider) THEN
     RETURN jsonb_build_object('added', 0, 'dropped', 0, 'job_queued', false);
   END IF;
-  FOR v_ids IN
-    SELECT array_agg(DISTINCT g.sellton_id) FROM (
-      SELECT m.merged_into_remote_id AS root, m.sellton_id FROM public.crm_external_ids m
-       WHERE m.connection_id = p_connection_id AND m.object = 'person' AND m.merged_into_remote_id IS NOT NULL
-      UNION ALL
-      SELECT s.remote_id, s.sellton_id FROM public.crm_external_ids m
-        JOIN public.crm_external_ids s ON s.connection_id = m.connection_id AND s.object = m.object
-             AND s.remote_id = m.merged_into_remote_id
-       WHERE m.connection_id = p_connection_id AND m.object = 'person' AND m.merged_into_remote_id IS NOT NULL
-    ) g GROUP BY g.root HAVING count(DISTINCT g.sellton_id) > 1
-  LOOP
-    PERFORM public.crm_carry_opt_out(p_organization_id, v_ids);
-  END LOOP;
-
   WITH opted AS (
     SELECT x.sellton_id, min(x.id) AS at
       FROM public.crm_external_ids x
@@ -585,10 +616,12 @@ BEGIN
        AND NOT EXISTS (SELECT 1 FROM public.crm_sync_outbox o
                         WHERE o.connection_id = p_connection_id AND o.object = 'person' AND o.sellton_id = x.sellton_id
                           AND (o.status IN ('waiting', 'in_flight')
-                               OR (o.status = 'failed' AND o.finished_at > now() - interval '1 day')))
+                               OR (o.status = 'failed' AND o.finished_at > now() - interval '1 day')
+                               OR (o.status = 'done' AND o.finished_at > now() - interval '1 day'
+                                   AND o.finished_at >= GREATEST(ct.updated_at, x.updated_at))))
      GROUP BY x.sellton_id
      ORDER BY min(x.id)
-     LIMIT v_limit
+     LIMIT (v_limit + 1) / 2
   ), changed AS (
     SELECT x.object, x.sellton_id, min(r.updated_at) AS updated_at
       FROM public.crm_external_ids x
@@ -805,8 +838,11 @@ END;
 $$;
 
 -- The newest staged row of each record of p_object that was skipped for a reason that may pass (a momentary refusal, a parent
--- that was missing, another open deal in the way), due again: 50 minutes after the first skip, then twice as long each time,
--- at most a day, at most 30 times (payload skip_tries). The issue each skip wrote stays until a person resolves it.
+-- that was missing, another open deal in the way, lines the remote did not answer for surely), due again: 50 minutes after the
+-- first skip, then twice as long each time, at most a day, at most 30 times for one state of the record (its hash; 506 skip_tries,
+-- which the purge keeps). A newer row ends the skip, but for one that says nothing about it: only the opt-out was read, an older
+-- read, or, of a person whose company is waited for, the person read again as they were. The issue each skip wrote stays until
+-- a person resolves it. A line whose payload was cut (14 days) names no deal any more.
 CREATE INDEX IF NOT EXISTS idx_crm_sync_records_skipped
   ON public.crm_sync_records (connection_id, object, id) WHERE skip_reason IS NOT NULL;
 
@@ -815,7 +851,7 @@ CREATE OR REPLACE FUNCTION public.crm_skipped_to_retry(
   p_connection_id   uuid,
   p_object          text,
   p_limit           integer
-) RETURNS TABLE (id bigint, remote_id text, skip_reason text, tries integer, deal_remote_id text)
+) RETURNS TABLE (id bigint, remote_id text, skip_reason text, tries integer, deal_remote_id text, raw_hash text)
 LANGUAGE plpgsql
 STABLE
 SECURITY DEFINER
@@ -825,18 +861,30 @@ AS $$
 BEGIN
   PERFORM public.crm_connection_of(p_organization_id, p_connection_id);
   RETURN QUERY
-  SELECT q.id, q.remote_id, q.skip_reason, q.tries, q.deal_remote_id FROM (
-    SELECT s.id, s.remote_id, s.skip_reason, COALESCE((s.payload->>'skip_tries')::integer, 0) AS tries,
-           s.payload->>'deal_remote_id' AS deal_remote_id, s.created_at
+  SELECT q.id, q.remote_id, q.skip_reason, q.tries, q.deal_remote_id, q.raw_hash FROM (
+    SELECT s.id, s.remote_id, s.skip_reason, s.raw_hash, s.payload->>'deal_remote_id' AS deal_remote_id, s.created_at,
+           (SELECT COALESCE(max(t.skip_tries), 0) FROM public.crm_sync_records t
+             WHERE t.connection_id = s.connection_id AND t.object = s.object AND t.remote_id = s.remote_id
+               AND t.id <= s.id AND t.raw_hash IS NOT DISTINCT FROM s.raw_hash) AS tries
       FROM public.crm_sync_records s
      WHERE s.connection_id = p_connection_id AND s.organization_id = p_organization_id AND s.object = p_object
        AND s.skip_reason IS NOT NULL AND s.resolved_at IS NOT NULL
        AND (s.skip_reason LIKE 'refused:%' OR s.skip_reason IN (
              'not_stored', 'insert_failed', 'company_not_found', 'pipeline_not_found', 'stage_not_in_pipeline',
-             'deal_not_found', 'open_deal_in_pipeline', 'company_pending'))
-       AND NOT EXISTS (SELECT 1 FROM public.crm_sync_records n
-                        WHERE n.connection_id = s.connection_id AND n.object = s.object AND n.remote_id = s.remote_id
-                          AND n.id > s.id)
+             'deal_not_found', 'open_deal_in_pipeline', 'company_pending', 'lines_not_sure'))
+       AND (s.object <> 'deal_line' OR s.payload IS NOT NULL)
+       AND NOT EXISTS (
+         SELECT 1 FROM public.crm_sync_records n
+          WHERE n.connection_id = s.connection_id AND n.object = s.object AND n.remote_id = s.remote_id AND n.id > s.id
+            AND NOT COALESCE(n.payload->>'opt_out_only' = 'true', false)
+            AND NOT COALESCE(n.outcome = 'unchanged' AND n.skip_reason = 'older_read', false)
+            AND NOT COALESCE(
+              s.skip_reason = 'company_pending' AND n.outcome = 'unchanged' AND n.skip_reason IS NULL
+              AND (n.raw_hash = s.raw_hash OR EXISTS (
+                SELECT 1 FROM public.crm_sync_records m
+                 WHERE m.connection_id = s.connection_id AND m.object = s.object AND m.remote_id = s.remote_id
+                   AND m.id > s.id AND m.id < n.id AND m.raw_hash = n.raw_hash
+                   AND m.payload->>'opt_out_only' = 'true')), false))
   ) q
   WHERE q.tries < 30
     AND q.created_at <= now() - LEAST(interval '50 minutes' * power(2, LEAST(q.tries, 6)), interval '23 hours')
@@ -860,6 +908,8 @@ SET search_path = public, pg_temp
 AS $$
 DECLARE
   n integer;
+  v_before text[];
+  v_after text[];
 BEGIN
   PERFORM public.crm_connection_of(p_organization_id, p_connection_id);
   IF p_rows IS NULL OR jsonb_typeof(p_rows) <> 'array' OR jsonb_array_length(p_rows) > 1000 THEN
@@ -876,6 +926,9 @@ BEGIN
     RAISE EXCEPTION 'crm_set_field_maps: this field has options, name the one that means Do Not Contact'
       USING ERRCODE = '22023', DETAIL = 'option_required';
   END IF;
+  SELECT array_agg(jsonb_build_array(m.object, m.remote_key, m.remote_value)::text ORDER BY m.object, m.remote_key, m.remote_value)
+    INTO v_before FROM public.crm_field_maps m
+   WHERE m.connection_id = p_connection_id AND m.organization_id = p_organization_id AND m.map_kind = p_map_kind;
   DELETE FROM public.crm_field_maps m
    WHERE m.connection_id = p_connection_id AND m.organization_id = p_organization_id AND m.map_kind = p_map_kind;
   INSERT INTO public.crm_field_maps (organization_id, connection_id, object, map_kind, remote_key, remote_value,
@@ -885,8 +938,11 @@ BEGIN
          COALESCE(NULLIF(r->>'wins', ''), 'remote'), NULLIF(btrim(p_actor_user_id), '')
     FROM jsonb_array_elements(p_rows) r;
   GET DIAGNOSTICS n = ROW_COUNT;
-  IF p_map_kind = 'do_not_contact' THEN
-    -- another field, or another option: what the remote holds of the opt-outs is not known any more
+  SELECT array_agg(jsonb_build_array(m.object, m.remote_key, m.remote_value)::text ORDER BY m.object, m.remote_key, m.remote_value)
+    INTO v_after FROM public.crm_field_maps m
+   WHERE m.connection_id = p_connection_id AND m.organization_id = p_organization_id AND m.map_kind = p_map_kind;
+  IF p_map_kind = 'do_not_contact' AND v_before IS DISTINCT FROM v_after THEN
+    -- another field, or another option: what the remote holds of the opt-outs is not known any more (saved as it was, it is)
     UPDATE public.crm_external_ids x SET opt_out_pushed_at = NULL
      WHERE x.connection_id = p_connection_id AND x.organization_id = p_organization_id AND x.object = 'person'
        AND x.opt_out_pushed_at IS NOT NULL;
@@ -914,7 +970,6 @@ BEGIN
     'public.crm_create_ended(text, uuid, text, uuid)',
     'public.crm_skipped_to_retry(text, uuid, text, integer)',
     'public.crm_set_field_maps(text, uuid, text, jsonb, text)',
-    'public.crm_sync_deals(text, uuid, uuid, jsonb)',
     'public.crm_budget_spend(text, uuid, date, integer, integer, integer, jsonb)',
     'public.crm_budget_spend(text, uuid, date, integer, integer, integer, jsonb, numeric, numeric)',
     'public.crm_claim_jobs(timestamptz, integer, integer, text[])',

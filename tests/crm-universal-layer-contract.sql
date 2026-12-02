@@ -88,8 +88,18 @@ BEGIN
   IF s.stop OR s.units_spent <> 600 OR s.day_budget <> 1000 OR s.day_remaining <> 400 THEN RAISE EXCEPTION 'looser shares: %', s; END IF;
   SELECT * INTO s FROM crm_budget_spend('ul-a', c.id, DATE '2026-12-02', 300, NULL, 100, NULL, 0.9, 0.05);
   IF NOT s.stop THEN RAISE EXCEPTION 'the spent share: %', s; END IF;
-  SELECT * INTO s FROM crm_budget_spend('ul-a', c.id, DATE '2026-12-02', 0, NULL, 999, NULL, NULL, NULL);
-  IF NOT s.stop THEN RAISE EXCEPTION 'a stopped day stays stopped'; END IF;
+  SELECT * INTO s FROM crm_budget_spend('ul-a', c.id, DATE '2026-12-02', 0, NULL, 100, NULL, 0.9, 0.05);
+  IF NOT s.stop OR NOT EXISTS (SELECT 1 FROM crm_api_budget WHERE connection_id = c.id AND stopped_at IS NOT NULL) THEN RAISE EXCEPTION 'a stopped day stays stopped'; END IF;
+  -- a raised budget opens it again (second recheck 9e)
+  SELECT * INTO s FROM crm_budget_spend('ul-a', c.id, DATE '2026-12-02', 0, 5000, 4100, NULL, 0.9, 0.05);
+  IF s.stop OR EXISTS (SELECT 1 FROM crm_api_budget WHERE connection_id = c.id AND stopped_at IS NOT NULL) THEN RAISE EXCEPTION 'a raised budget: %', s; END IF;
+  UPDATE crm_connections SET settings = settings || '{"day_budget_override": 1000}' WHERE id = c.id;
+  SELECT * INTO s FROM crm_budget_spend('ul-a', c.id, DATE '2026-12-09', 900, NULL, NULL, NULL, 0.5, 0.25);
+  IF NOT s.stop THEN RAISE EXCEPTION 'the override: %', s; END IF;
+  UPDATE crm_connections SET settings = settings || '{"day_budget_override": 30000}' WHERE id = c.id;
+  SELECT * INTO s FROM crm_budget_spend('ul-a', c.id, DATE '2026-12-09', 0, NULL, NULL, NULL, 0.5, 0.25);
+  IF s.stop THEN RAISE EXCEPTION 'a raised override: %', s; END IF;
+  UPDATE crm_connections SET settings = settings || '{"day_budget_override": null}' WHERE id = c.id;
   SELECT * INTO s FROM crm_budget_spend('ul-a', c.id, DATE '2026-12-03', 10, 1000, 49, NULL, 0.9, 0.05);
   IF NOT s.stop THEN RAISE EXCEPTION 'the remaining share: %', s; END IF;
   SELECT * INTO s FROM crm_budget_spend('ul-a', c.id, DATE '2026-12-04', 990, 1000, 1, NULL, NULL, NULL);
@@ -284,6 +294,32 @@ BEGIN
   SELECT count(*) INTO n FROM contacts WHERE (id = k2 AND do_not_contact) OR (id = k3 AND headline = 'CEO');
   IF n <> 2 OR (v->>'updated')::int <> 1 OR jsonb_array_length(v->'refused') <> 2 OR v->'refused'->0->>'reason' <> 'refused:23514'
      OR v::text LIKE '%99999%' THEN RAISE EXCEPTION 'refused: % %', n, v; END IF;
+  -- a fault of the flag write itself ends nothing; the boolean is read, not its text (second recheck N4)
+  UPDATE contacts SET do_not_contact = false WHERE id = k2;
+  ALTER TABLE contacts ADD CONSTRAINT ul_never CHECK (name <> 'Second' OR (length(phone) < 20 AND NOT do_not_contact));
+  v := crm_update_contacts('ul-b', jsonb_build_array(
+    jsonb_build_object('id', k2, 'phone', repeat('9', 30), 'do_not_contact', true), jsonb_build_object('id', k3, 'headline', 'COO')));
+  ALTER TABLE contacts DROP CONSTRAINT ul_never;
+  IF v->'refused'->0->>'reason' IS DISTINCT FROM 'refused:23514:opt_out' OR (v->>'updated')::int <> 1 OR NOT EXISTS (SELECT 1 FROM contacts WHERE id = k3 AND headline = 'COO')
+     THEN RAISE EXCEPTION 'one contact failed the call: %', v; END IF;
+  ALTER TABLE contacts ADD CONSTRAINT ul_phone CHECK (length(phone) < 20);
+  v := crm_update_contacts('ul-b', jsonb_build_array(jsonb_build_object('id', k2, 'phone', repeat('9', 30), 'do_not_contact', 't')));
+  ALTER TABLE contacts DROP CONSTRAINT ul_phone;
+  IF NOT (SELECT do_not_contact FROM contacts WHERE id = k2) THEN RAISE EXCEPTION 'a true by another name: %', v; END IF;
+  UPDATE contacts SET do_not_contact = false WHERE id = k2;
+  CREATE UNIQUE INDEX ul_headline ON contacts (headline) WHERE headline = 'Only one';
+  v := crm_update_contacts('ul-b', jsonb_build_array(jsonb_build_object('id', k3, 'headline', 'Only one'),
+    jsonb_build_object('id', k2, 'headline', 'Only one', 'do_not_contact', true)));
+  DROP INDEX ul_headline;
+  IF NOT (SELECT do_not_contact FROM contacts WHERE id = k2) OR v->'refused'->0->>'reason' IS DISTINCT FROM 'refused:23505' THEN RAISE EXCEPTION 'a unique fault cost the flag: %', v; END IF;
+  -- an email handed on in one call, in either order (N8); one that stays taken is named as before
+  UPDATE contacts SET email = 'a@example.com', linkedin_url = NULL WHERE id = k2;
+  UPDATE contacts SET email = 'b@example.com' WHERE id = k3;
+  v := crm_update_contacts('ul-b', jsonb_build_array(jsonb_build_object('id', k3, 'email', 'a@example.com', 'phone', '3'),
+    jsonb_build_object('id', k2, 'email', 'c@example.com'), jsonb_build_object('id', k1, 'email', 'c@example.com', 'phone', '4')));
+  SELECT count(*) INTO n FROM contacts WHERE (id = k3 AND email = 'a@example.com' AND phone = '3') OR (id = k2 AND email = 'c@example.com')
+     OR (id = k1 AND email = 'taken@example.com' AND phone = '4');
+  IF n <> 3 OR v->'refused' <> jsonb_build_array(jsonb_build_object('id', k1, 'columns', '["email"]'::jsonb, 'reason', 'taken')) THEN RAISE EXCEPTION 'handed on: % %', n, v; END IF;
   v := crm_update_contacts('ul-c', jsonb_build_array(jsonb_build_object('id', k3, 'headline', 'hack')));
   IF (v->>'updated')::int <> 0 THEN RAISE EXCEPTION 'another workspace'; END IF;
 END $$;
@@ -332,8 +368,12 @@ BEGIN
   VALUES (a, c.id, 'person', k[3], 'update', 'failed', now() + interval '1 second');
   v := crm_outbox_sweep(a, c.id, 100);
   IF (v->>'added')::int <> 1 OR EXISTS (SELECT 1 FROM crm_sync_outbox WHERE sellton_id = k[3] AND status = 'waiting') THEN RAISE EXCEPTION 'failed rows every hour: %', v; END IF;
-  -- merged persons share an opt-out given later, and the survivor is queued
+  -- merged persons share an opt-out given later, and the survivor is queued; taken off, no sweep sets it again (N2)
   UPDATE crm_external_ids SET remote_deleted_at = now(), merged_into_remote_id = 'p3' WHERE connection_id = c.id AND remote_id = 'p1';
+  UPDATE contacts SET do_not_contact = false WHERE id = k[1];
+  PERFORM crm_outbox_sweep(a, c.id, 100);
+  IF EXISTS (SELECT 1 FROM contacts WHERE id IN (k[1], k[3]) AND do_not_contact) THEN RAISE EXCEPTION 'the sweep set it again'; END IF;
+  UPDATE contacts SET do_not_contact = true WHERE id = k[1];
   UPDATE crm_external_ids SET opt_out_pushed_at = NULL WHERE connection_id = c.id AND remote_id = 'p3';
   DELETE FROM crm_sync_outbox WHERE connection_id = c.id;
   v := crm_outbox_sweep(a, c.id, 100);
@@ -368,6 +408,7 @@ BEGIN
   -- skipped records come again: what may pass, the newest row only, not at once, not for ever
   INSERT INTO crm_sync_runs (organization_id, connection_id, mode, objects) VALUES (a, c.id, 'poll', '{deal}') RETURNING id INTO v_run;
   INSERT INTO crm_sync_records (organization_id, connection_id, run_id, object, remote_id, payload, resolved_at, outcome, skip_reason, created_at) VALUES
+    (a, c.id, v_run, 'deal_line', 'l2', NULL, now(), 'skipped', 'deal_not_found', now() - interval '20 days'),
     (a, c.id, v_run, 'deal', 's1', '{}', now(), 'skipped', 'refused:40P01:', now() - interval '1 hour'),
     (a, c.id, v_run, 'deal', 's2', '{}', now(), 'skipped', 'company_not_found', now() - interval '10 minutes'),
     (a, c.id, v_run, 'deal', 's3', '{}', now(), 'skipped', 'tombstoned', now() - interval '1 hour'),
@@ -381,11 +422,46 @@ BEGIN
     (a, c.id, v_run, 'deal_line', 'l1', '{"deal_remote_id":"d9"}', now(), 'skipped', 'deal_not_found', now() - interval '2 hours'),
     (a, c.id, v_run, 'person', 'h1', '{}', now(), 'updated', 'company_pending', now() - interval '2 hours'),
     (a, c.id, v_run, 'person', 'h2', '{}', NULL, NULL, 'company_pending', now() - interval '2 hours');
+  UPDATE crm_sync_records SET skip_tries = (payload->>'skip_tries')::int WHERE run_id = v_run AND payload ? 'skip_tries';
   IF (SELECT array_agg(q.remote_id ORDER BY q.remote_id) FROM crm_skipped_to_retry(a, c.id, 'deal', 100) q) <> ARRAY['s1', 's6', 's8', 's9']
      OR (SELECT array_agg(q.remote_id || q.deal_remote_id) FROM crm_skipped_to_retry(a, c.id, 'deal_line', 100) q) <> ARRAY['l1d9']
      OR (SELECT array_agg(q.remote_id) FROM crm_skipped_to_retry(a, c.id, 'person', 100) q) <> ARRAY['h1']
      OR (SELECT count(*) FROM crm_skipped_to_retry(a, c.id, 'deal', 2)) <> 2 THEN
     RAISE EXCEPTION 'skips: %', (SELECT array_agg(q.remote_id ORDER BY q.remote_id) FROM crm_skipped_to_retry(a, c.id, 'deal', 100) q); END IF;
+
+  -- the tries outlive the payload and go on for the same state of the record, a new state starts again (recheck 9a, N7)
+  UPDATE crm_sync_records SET payload = NULL WHERE run_id = v_run AND remote_id = 's7';
+  INSERT INTO crm_sync_records (organization_id, connection_id, run_id, object, remote_id, raw_hash, skip_tries, payload, resolved_at, outcome, skip_reason, created_at) VALUES
+    (a, c.id, v_run, 'deal', 'u1', 'h1', 30, NULL, now(), 'skipped', 'company_not_found', now() - interval '20 days'),
+    (a, c.id, v_run, 'deal', 'u1', 'h1', NULL, '{}', now(), 'skipped', 'company_not_found', now() - interval '3 days'),
+    (a, c.id, v_run, 'deal', 'u2', 'h1', 30, NULL, now(), 'skipped', 'company_not_found', now() - interval '20 days'),
+    (a, c.id, v_run, 'deal', 'u2', 'h2', NULL, '{}', now(), 'skipped', 'company_not_found', now() - interval '3 days'),
+    (a, c.id, v_run, 'deal', 'u3', 'h1', 2, '{}', now(), 'skipped', 'refused:403', now() - interval '3 hours'),
+    (a, c.id, v_run, 'deal_line', 'u4', 'h1', NULL, '{"deal_remote_id":"d8"}', now(), 'skipped', 'lines_not_sure', now() - interval '3 hours');
+  IF (SELECT array_agg(q.remote_id || ' ' || q.tries || ' ' || COALESCE(q.raw_hash, '-') ORDER BY q.remote_id) FROM crm_skipped_to_retry(a, c.id, 'deal', 100) q
+       WHERE q.remote_id LIKE 'u%' OR q.remote_id = 's7') IS DISTINCT FROM ARRAY['u2 0 h2']
+     OR NOT EXISTS (SELECT 1 FROM crm_skipped_to_retry(a, c.id, 'deal_line', 100) q WHERE q.remote_id = 'u4' AND q.deal_remote_id = 'd8') THEN
+    RAISE EXCEPTION 'tries: %', (SELECT array_agg(q.remote_id || ' ' || q.tries) FROM crm_skipped_to_retry(a, c.id, 'deal', 100) q); END IF;
+  -- what says nothing about a skip does not end it (recheck 7): an unchanged read of a person whose company is waited for, an
+  -- older read, a read of the opt-out alone (and the unchanged ones under its hash); anything else does
+  INSERT INTO crm_sync_records (organization_id, connection_id, run_id, object, remote_id, raw_hash, payload, resolved_at, outcome, skip_reason, created_at)
+  SELECT a, c.id, v_run, 'person', r.id, 'h1', '{}', now(), 'updated', 'company_pending', now() - interval '3 hours' FROM unnest(ARRAY['w1','w2','w3','w4','w5','w6','w7','w8']) AS r(id);
+  INSERT INTO crm_sync_records (organization_id, connection_id, run_id, object, remote_id, raw_hash, payload, resolved_at, outcome, skip_reason) VALUES
+    (a, c.id, v_run, 'person', 'w1', 'h1', '{}', now(), 'unchanged', NULL),
+    (a, c.id, v_run, 'person', 'w2', 'h9', '{}', now(), 'unchanged', 'older_read'),
+    (a, c.id, v_run, 'person', 'w3', 'h2', '{"opt_out_only": true}', now(), 'updated', NULL),
+    (a, c.id, v_run, 'person', 'w3', 'h2', '{}', now(), 'unchanged', NULL),
+    (a, c.id, v_run, 'person', 'w4', 'h1', '{}', now(), 'matched', NULL),
+    (a, c.id, v_run, 'person', 'w5', 'h2', '{}', now(), 'unchanged', NULL),
+    (a, c.id, v_run, 'person', 'w6', 'h1', '{}', NULL, NULL, NULL),
+    (a, c.id, v_run, 'person', 'w7', 'h1', '{}', now(), 'skipped', 'tombstoned'),
+    (a, c.id, v_run, 'person', 'w8', 'h2', '{"opt_out_only": true}', now(), 'updated', NULL),
+    (a, c.id, v_run, 'person', 'w8', 'h3', '{}', now(), 'unchanged', NULL),
+    (a, c.id, v_run, 'deal', 'u3', 'h1', '{}', now(), 'unchanged', NULL);
+  UPDATE crm_sync_records SET created_at = now() - interval '5 hours' WHERE connection_id = c.id AND remote_id = 'u3' AND skip_reason IS NOT NULL;
+  IF (SELECT array_agg(q.remote_id ORDER BY q.remote_id) FROM crm_skipped_to_retry(a, c.id, 'person', 100) q WHERE q.remote_id LIKE 'w%') IS DISTINCT FROM ARRAY['w1', 'w2', 'w3']
+     OR EXISTS (SELECT 1 FROM crm_skipped_to_retry(a, c.id, 'deal', 100) q WHERE q.remote_id = 'u3') THEN
+    RAISE EXCEPTION 'what ends a skip: %', (SELECT array_agg(q.remote_id ORDER BY q.remote_id) FROM crm_skipped_to_retry(a, c.id, 'person', 100) q); END IF;
 
   -- a Do Not Contact map of a field with options names the option
   PERFORM crm_set_remote_metadata(a, c.id, '{"fields":{"person":[{"key":"dnc","options":[{"id":"7","name":"Yes"}]},{"key":"flag","options":[]}]}}');
@@ -396,11 +472,64 @@ BEGIN
   END;
   SELECT count(*) INTO n FROM crm_field_maps WHERE connection_id = c.id AND map_kind = 'do_not_contact' AND remote_value = '7';
   UPDATE crm_external_ids SET opt_out_pushed_at = now() WHERE connection_id = c.id AND remote_id = 'p2';
+  -- saved as it was, with other words beside it: nothing has to be told again (second recheck N1)
+  PERFORM crm_set_field_maps(a, c.id, 'do_not_contact', '[{"object":"person","remote_key":"dnc","remote_value":"7","direction":"push"}]', 'ul-u2');
+  IF NOT EXISTS (SELECT 1 FROM crm_external_ids WHERE connection_id = c.id AND opt_out_pushed_at IS NOT NULL) THEN RAISE EXCEPTION 'an unchanged map cleared the stamps'; END IF;
+  PERFORM crm_set_field_maps(a, c.id, 'do_not_contact', '[{"object":"person","remote_key":"dnc","remote_value":"8"}]', 'ul-u1');
+  IF EXISTS (SELECT 1 FROM crm_external_ids WHERE connection_id = c.id AND opt_out_pushed_at IS NOT NULL) THEN RAISE EXCEPTION 'another option is taken as told'; END IF;
+  UPDATE crm_external_ids SET opt_out_pushed_at = now() WHERE connection_id = c.id AND remote_id = 'p2';
   PERFORM crm_set_field_maps(a, c.id, 'do_not_contact', '[{"object":"person","remote_key":"flag"}]', 'ul-u1');
   SELECT count(*) INTO m FROM crm_field_maps WHERE connection_id = c.id AND map_kind = 'do_not_contact' AND remote_key = 'flag';
   IF n <> 1 OR m <> 1 THEN RAISE EXCEPTION 'maps: % %', n, m; END IF;
   IF EXISTS (SELECT 1 FROM crm_external_ids WHERE connection_id = c.id AND opt_out_pushed_at IS NOT NULL) THEN
     RAISE EXCEPTION 'a new field is taken as told'; END IF;
+END $$;
+
+-- 7b. opt-outs never starve the rest of the sweep (second recheck N1): 1,100 opted-out people and a changed deal
+DO $$
+DECLARE
+  a text := 'ul-n1'; c crm_connections; co uuid; d uuid; v jsonb; n integer; k uuid;
+BEGIN
+  INSERT INTO organization(id) VALUES (a) ON CONFLICT DO NOTHING;
+  c := crm_connect(a, 'acme_crm', '91', 'api_token', '{}', 'ul-u1');
+  WITH p AS (
+    INSERT INTO contacts (organization_id, name, do_not_contact, updated_at) SELECT a, 'Out ' || g, true, now() - interval '5 hours' FROM generate_series(1, 1100) g
+    RETURNING id, name)
+  INSERT INTO crm_external_ids (organization_id, connection_id, object, sellton_id, remote_id, created_at, last_pulled_at, updated_at)
+  SELECT a, c.id, 'person', p.id, p.name, now() - interval '6 hours', now() - interval '4 hours', now() - interval '4 hours' FROM p;
+  INSERT INTO companies (organization_id, name) VALUES (a, 'N1 Co') RETURNING id INTO co;
+  INSERT INTO deals (organization_id, company_id, name, stage, source_kind) VALUES (a, co, 'N1 deal', 'LEAD', 'crm_sync') RETURNING id INTO d;
+  INSERT INTO crm_external_ids (organization_id, connection_id, object, sellton_id, remote_id, created_at, last_pulled_at)
+  VALUES (a, c.id, 'deal', d, 'd1', now() - interval '6 hours', now() - interval '5 hours');
+  UPDATE deals SET updated_at = now() - interval '1 hour' WHERE id = d;
+  PERFORM crm_set_field_maps(a, c.id, 'do_not_contact', '[{"object":"person","remote_key":"dnc"}]', 'ul-u1');
+  v := crm_outbox_sweep(a, c.id, 1000);
+  SELECT count(*) FILTER (WHERE object = 'person') INTO n FROM crm_sync_outbox WHERE connection_id = c.id;
+  IF n <> 500 OR NOT EXISTS (SELECT 1 FROM crm_sync_outbox WHERE connection_id = c.id AND object = 'deal' AND sellton_id = d AND status = 'waiting')
+     THEN RAISE EXCEPTION 'the deal was starved: % %', v, n; END IF;
+  -- each hour another part, and none a second time while nothing was written: also when nothing stamps them
+  FOR i IN 1..4 LOOP
+    UPDATE crm_sync_outbox SET status = 'done', finished_at = now() WHERE connection_id = c.id AND status = 'waiting';
+    UPDATE crm_external_ids SET last_pushed_at = now() WHERE connection_id = c.id AND object = 'deal';
+    v := crm_outbox_sweep(a, c.id, 1000);
+  END LOOP;
+  SELECT count(*) INTO n FROM crm_sync_outbox WHERE connection_id = c.id AND object = 'person';
+  IF n <> 1100 OR (v->>'added')::int <> 0 THEN RAISE EXCEPTION 'without end: % %', n, v; END IF;
+  -- one that was written since (opted out again, or read without it there) does not wait the day
+  SELECT sellton_id INTO k FROM crm_external_ids WHERE connection_id = c.id AND remote_id = 'Out 7';
+  UPDATE contacts SET updated_at = now() + interval '1 second' WHERE id = k;
+  UPDATE crm_external_ids SET updated_at = now() + interval '1 second' WHERE connection_id = c.id AND remote_id = 'Out 8';
+  v := crm_outbox_sweep(a, c.id, 1000);
+  IF (v->>'added')::int <> 2 THEN RAISE EXCEPTION 'written since: %', v; END IF;
+  UPDATE crm_sync_outbox SET status = 'done', finished_at = now() - interval '25 hours' WHERE connection_id = c.id;
+  v := crm_outbox_sweep(a, c.id, 1000);
+  IF (v->>'added')::int <> 500 THEN RAISE EXCEPTION 'a day later: %', v; END IF;
+  -- the attempts of a create go when the record is linked, or its connection is ended (N8)
+  INSERT INTO crm_create_attempts (organization_id, connection_id, object, sellton_id, started_at) VALUES
+    (a, c.id, 'deal', d, now() - interval '31 days'), (a, c.id, 'person', k, now() - interval '3 days'), (a, c.id, 'note', gen_random_uuid(), now() - interval '99 days');
+  v := purge_crm_ended(a, now(), 100);
+  SELECT count(*) INTO n FROM crm_create_attempts WHERE connection_id = c.id;
+  IF (v->>'create_attempts')::int <> 1 OR n <> 2 THEN RAISE EXCEPTION 'attempts: % %', v, n; END IF;
 END $$;
 
 -- 8. mail waits behind no limit and takes no place --------------------------------------------------------------------------

@@ -263,6 +263,38 @@ BEGIN
   SELECT count(*) INTO n FROM contacts WHERE organization_id = a AND name LIKE 'Merge p%' AND do_not_contact AND unsubscribed_at = '2026-11-01T00:00:00Z';
   IF n <> 3 THEN RAISE EXCEPTION 'the opt-out was lost in the chain: %', n; END IF;
   IF crm_carry_opt_out(a, ARRAY(SELECT id FROM contacts WHERE organization_id = a AND name LIKE 'Merge p%')) <> 0 THEN RAISE EXCEPTION 'carried twice'; END IF;
+  -- later: whoever sets it or takes it off, both contacts have it; taken off it stays off (second recheck N2, N3)
+  UPDATE contacts SET do_not_contact = false WHERE organization_id = a AND name = 'Merge p2';
+  SELECT count(*) INTO n FROM contacts WHERE organization_id = a AND name LIKE 'Merge p%' AND NOT do_not_contact AND unsubscribed_at IS NOT NULL;
+  IF n <> 3 THEN RAISE EXCEPTION 'taken off one of three: %', n; END IF;
+  UPDATE contacts SET unsubscribed_at = NULL WHERE organization_id = a AND name = 'Merge p1';
+  IF EXISTS (SELECT 1 FROM contacts WHERE organization_id = a AND name LIKE 'Merge p%' AND unsubscribed_at IS NOT NULL) THEN RAISE EXCEPTION 'the unsubscribe came back'; END IF;
+  PERFORM crm_outbox_sweep(a, c.id, 1000);
+  PERFORM crm_move_link(a, c.id, v_run, 'person', 'p1', 'p3');
+  IF EXISTS (SELECT 1 FROM contacts WHERE organization_id = a AND name LIKE 'Merge p%' AND (do_not_contact OR unsubscribed_at IS NOT NULL)) THEN RAISE EXCEPTION 'set again by itself'; END IF;
+  UPDATE contacts SET do_not_contact = true, unsubscribed_at = now(), name = name WHERE organization_id = a AND name = 'Merge p1';
+  SELECT count(*) INTO n FROM contacts WHERE organization_id = a AND name LIKE 'Merge p%' AND do_not_contact AND unsubscribed_at = now();
+  IF n <> 3 THEN RAISE EXCEPTION 'the app set it on one of three: %', n; END IF;
+  UPDATE contacts SET do_not_contact = false, unsubscribed_at = NULL WHERE organization_id = a AND name LIKE 'Merge p%';
+  PERFORM crm_update_contacts(a, (SELECT jsonb_agg(jsonb_build_object('id', id, 'do_not_contact', true)) FROM contacts WHERE organization_id = a AND name = 'Merge p3'));
+  SELECT count(*) INTO n FROM contacts WHERE organization_id = a AND name LIKE 'Merge p%' AND do_not_contact;
+  IF n <> 3 THEN RAISE EXCEPTION 'a pull set it on one of three: %', n; END IF;
+  -- nobody else: a contact that is not merged, one of another workspace, a write that changes neither
+  INSERT INTO contacts (organization_id, name) VALUES (a, 'Not merged') RETURNING id INTO v_contact;
+  INSERT INTO crm_external_ids (organization_id, connection_id, object, sellton_id, remote_id, field_hash) VALUES (a, c.id, 'person', v_contact, 'p9', 'h');
+  UPDATE contacts SET do_not_contact = true WHERE id = v_contact;
+  UPDATE contacts SET do_not_contact = false WHERE id = v_contact;
+  SELECT count(*) INTO n FROM contacts WHERE organization_id = a AND name LIKE 'Merge p%' AND do_not_contact;
+  IF n <> 3 THEN RAISE EXCEPTION 'a stranger took it off: %', n; END IF;
+  SELECT count(*) INTO n FROM contacts WHERE organization_id <> a AND do_not_contact;
+  UPDATE contacts SET headline = 'x', do_not_contact = true WHERE organization_id = a AND name = 'Merge p3';
+  IF EXISTS (SELECT 1 FROM contacts WHERE organization_id = a AND name = 'Merge p1' AND headline = 'x') THEN RAISE EXCEPTION 'more than the opt-out was shared'; END IF;
+  -- a twin that cannot be written does not cost the opt-out that is
+  UPDATE contacts SET do_not_contact = false WHERE organization_id = a AND name = 'Merge p1';
+  ALTER TABLE contacts ADD CONSTRAINT wh_twin CHECK (name <> 'Merge p2' OR NOT do_not_contact);
+  UPDATE contacts SET do_not_contact = true WHERE organization_id = a AND name = 'Merge p1';
+  ALTER TABLE contacts DROP CONSTRAINT wh_twin;
+  IF NOT (SELECT do_not_contact FROM contacts WHERE organization_id = a AND name = 'Merge p1') THEN RAISE EXCEPTION 'the opt-out was lost with its twin'; END IF;
   -- deleted or not must be said (second review 13)
   BEGIN
     PERFORM crm_set_links_deleted(a, c.id, v_run, 'deal', ARRAY['m1'], NULL);
@@ -358,9 +390,9 @@ BEGIN
   INSERT INTO crm_sync_audit (organization_id, connection_id, run_id, object, field, direction) VALUES (a, c.id, v_run2, 'deal', 'amount', 'push');
   SELECT count(*) INTO m FROM crm_sync_audit;
   v := purge_crm_ended(a, now(), 4);
-  IF v <> '{"jobs": 4, "webhook_staged": 2, "webhook_runs": 1}'::jsonb THEN RAISE EXCEPTION 'purge: %', v; END IF;
+  IF v <> '{"jobs": 4, "webhook_staged": 2, "webhook_runs": 1, "create_attempts": 0}'::jsonb THEN RAISE EXCEPTION 'purge: %', v; END IF;
   v := purge_crm_ended(a, now(), 4);
-  IF v <> '{"jobs": 2, "webhook_staged": 0, "webhook_runs": 0}'::jsonb THEN RAISE EXCEPTION 'purge 2: %', v; END IF;
+  IF v <> '{"jobs": 2, "webhook_staged": 0, "webhook_runs": 0, "create_attempts": 0}'::jsonb THEN RAISE EXCEPTION 'purge 2: %', v; END IF;
   SELECT count(*) INTO n FROM crm_jobs WHERE organization_id = a;
   IF n <> 3 THEN RAISE EXCEPTION 'an open or young job went: %', n; END IF;
   SELECT count(*) INTO n FROM crm_sync_audit WHERE run_id IS NOT NULL;
@@ -370,6 +402,32 @@ BEGIN
   UPDATE crm_jobs SET finished_at = now() - interval '31 days' WHERE dedupe_key = 'pg-young';
   n := purge_crm_ended_all();
   IF n < 1 OR EXISTS (SELECT 1 FROM crm_jobs WHERE dedupe_key = 'pg-young') THEN RAISE EXCEPTION 'purge all'; END IF;
+  -- batch after batch until nothing is left (recheck N5); with no time, one batch and the next run goes on
+  INSERT INTO crm_jobs (organization_id, kind, payload, dedupe_key, status, finished_at)
+  SELECT a, 'sync_run', '{}', 'pgb' || g, 'done', now() - interval '31 days' FROM generate_series(1, 50) g;
+  PERFORM purge_crm_ended_all(7, 0);
+  SELECT count(*) INTO n FROM crm_jobs WHERE dedupe_key LIKE 'pgb%';
+  IF n <> 43 THEN RAISE EXCEPTION 'one batch without time: %', n; END IF;
+  PERFORM purge_crm_ended_all(7, 30);
+  SELECT count(*) INTO n FROM crm_jobs WHERE dedupe_key LIKE 'pgb%';
+  IF n <> 0 THEN RAISE EXCEPTION 'batches left %', n; END IF;
+  FOREACH t IN ARRAY ARRAY['idx_crm_imports_job', 'idx_crm_imports_run', 'idx_crm_sync_cursors_run'] LOOP
+    IF to_regclass('public.' || t) IS NULL THEN RAISE EXCEPTION 'no index %', t; END IF;
+  END LOOP;
+  -- a row that came after a skipped one of its record stays: else the old skip would be the newest again (N6)
+  INSERT INTO crm_sync_runs (organization_id, connection_id, mode, objects, status, finished_at) VALUES
+    (a, c.id, 'poll', '{deal}', 'done', now() - interval '99 days') RETURNING id INTO v_run;
+  PERFORM crm_stage_records(a, c.id, v_run, 'deal', '[{"remote_id":"n6","raw_hash":"h","payload":{}}]');
+  UPDATE crm_sync_records SET resolved_at = now(), outcome = 'skipped', skip_reason = 'company_not_found' WHERE run_id = v_run;
+  INSERT INTO crm_sync_runs (organization_id, connection_id, mode, objects, status, finished_at) VALUES
+    (a, c.id, 'webhook', '{offer}', 'done', now() - interval '31 days') RETURNING id INTO v_run;
+  PERFORM crm_stage_records(a, c.id, v_run, 'deal', '[{"remote_id":"n6","raw_hash":"h2","payload":{}},{"remote_id":"n6-other","raw_hash":"h","payload":{"skip_tries":4}}]');
+  SELECT skip_tries INTO n FROM crm_sync_records WHERE run_id = v_run AND remote_id = 'n6-other';
+  IF n IS DISTINCT FROM 4 THEN RAISE EXCEPTION 'the tries are not kept beside the payload: %', n; END IF;
+  UPDATE crm_sync_records SET resolved_at = now(), outcome = 'updated' WHERE run_id = v_run;
+  v := purge_crm_ended(a, now(), 100);
+  SELECT count(*) INTO n FROM crm_sync_records WHERE run_id = v_run AND remote_id = 'n6';
+  IF n <> 1 OR EXISTS (SELECT 1 FROM crm_sync_records WHERE remote_id = 'n6-other') THEN RAISE EXCEPTION 'the old skip is back: % %', v, n; END IF;
   BEGIN
     PERFORM purge_crm_ended(a, now() + interval '90 days', 10);
     RAISE EXCEPTION 'a time ahead was taken';
@@ -383,7 +441,7 @@ BEGIN
       'crm_move_link(text, uuid, uuid, text, text, text)', 'crm_set_webhook_secret(text, uuid, text)',
       'crm_clear_connection_secret(text, uuid)', 'purge_crm_sync(text, timestamptz, integer)',
       'crm_carry_opt_out(text, uuid[])', 'crm_set_webhook_url(text, uuid, text)', 'purge_crm_ended(text, timestamptz, integer)',
-      'purge_crm_ended_all(integer)', 'crm_deal_is_synced(text, uuid)',
+      'purge_crm_ended_all(integer, numeric)', 'crm_share_opt_out()', 'crm_deal_is_synced(text, uuid)',
       'crm_aged_open_deals(text[], timestamptz, integer, uuid, boolean)'] LOOP
     IF has_function_privilege('anon', 'public.' || t, 'EXECUTE') OR has_function_privilege('authenticated', 'public.' || t, 'EXECUTE')
        OR NOT has_function_privilege('service_role', 'public.' || t, 'EXECUTE') THEN RAISE EXCEPTION 'rights of %', t; END IF;
