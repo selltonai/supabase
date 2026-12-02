@@ -236,7 +236,11 @@ BEGIN
   ON CONFLICT (connection_id, day) DO UPDATE
      SET units_spent = b.units_spent + EXCLUDED.units_spent,
          remote_day_budget = COALESCE(EXCLUDED.remote_day_budget, b.remote_day_budget),
-         remote_day_remaining = COALESCE(EXCLUDED.remote_day_remaining, b.remote_day_remaining),
+         -- an answer that comes late says more is left than there is: the least counts, unless the budget rose
+         remote_day_remaining = CASE
+           WHEN EXCLUDED.remote_day_remaining IS NULL THEN b.remote_day_remaining
+           WHEN b.remote_day_remaining IS NULL OR EXCLUDED.remote_day_budget > b.remote_day_budget THEN EXCLUDED.remote_day_remaining
+           ELSE LEAST(b.remote_day_remaining, EXCLUDED.remote_day_remaining) END,
          headers_seen = CASE WHEN p_headers IS NULL THEN b.headers_seen ELSE p_headers END,
          updated_at = now()
   RETURNING * INTO v_row;
@@ -301,13 +305,6 @@ BEGIN
   RETURN NULL;
 END;
 $$;
-
-DROP TRIGGER IF EXISTS trg_crm_wake_for_budget ON public.crm_connections;
-CREATE TRIGGER trg_crm_wake_for_budget
-  AFTER UPDATE OF settings ON public.crm_connections
-  FOR EACH ROW
-  WHEN (OLD.settings->'day_budget_override' IS DISTINCT FROM NEW.settings->'day_budget_override')
-  EXECUTE FUNCTION public.crm_wake_for_budget();
 
 -- 4. The claim is fair ------------------------------------------------------------------------------------------------------
 CREATE INDEX IF NOT EXISTS idx_crm_jobs_waiting_org_kind_run_after
@@ -591,8 +588,11 @@ BEGIN
     FOR v_column IN SELECT jsonb_array_elements_text(v->'columns') LOOP
       BEGIN
         UPDATE public.contacts ct
-           SET email = CASE WHEN v_column = 'email' THEN lower(btrim(v_whole->>'email')) ELSE ct.email END,
-               linkedin_url = CASE WHEN v_column = 'linkedin_url' THEN v_whole->>'linkedin_url' ELSE ct.linkedin_url END
+           -- as above: a blank email keeps what is there, a blank LinkedIn address is none
+           SET email = CASE WHEN v_column = 'email' AND NULLIF(btrim(v_whole->>'email'), '') IS NOT NULL
+                            THEN lower(btrim(v_whole->>'email')) ELSE ct.email END,
+               linkedin_url = CASE WHEN v_column = 'linkedin_url' AND v_whole ? 'linkedin_url'
+                                   THEN NULLIF(v_whole->>'linkedin_url', '') ELSE ct.linkedin_url END
          WHERE ct.id = (v_whole->>'id')::uuid AND ct.organization_id = p_organization_id;
       EXCEPTION
         WHEN serialization_failure OR deadlock_detected OR lock_not_available OR query_canceled THEN
@@ -878,7 +878,7 @@ $$;
 -- read, or, of a person whose company is waited for, the person read again as they were. The issue each skip wrote stays until
 -- a person resolves it. A line whose payload was cut (14 days) names no deal any more.
 CREATE INDEX IF NOT EXISTS idx_crm_sync_records_skipped
-  ON public.crm_sync_records (connection_id, object, id) WHERE skip_reason IS NOT NULL;
+  ON public.crm_sync_records (connection_id, object, remote_id, id DESC) WHERE skip_reason IS NOT NULL;
 
 CREATE OR REPLACE FUNCTION public.crm_skipped_to_retry(
   p_organization_id text,
@@ -895,35 +895,44 @@ AS $$
 BEGIN
   PERFORM public.crm_connection_of(p_organization_id, p_connection_id);
   RETURN QUERY
-  SELECT q.id, q.remote_id, q.skip_reason, q.tries, q.deal_remote_id, q.raw_hash FROM (
-    SELECT s.id, s.remote_id, s.skip_reason, s.raw_hash, s.payload->>'deal_remote_id' AS deal_remote_id, s.created_at,
-           (SELECT COALESCE(max(t.skip_tries), 0) FROM public.crm_sync_records t
-             WHERE t.connection_id = s.connection_id AND t.object = s.object AND t.remote_id = s.remote_id
-               AND t.id <= s.id AND t.raw_hash IS NOT DISTINCT FROM s.raw_hash) AS tries
+  WITH newest AS MATERIALIZED (   -- the newest skip of every record, whatever it was for
+    SELECT DISTINCT ON (s.remote_id) s.id, s.remote_id, s.skip_reason, s.raw_hash, s.resolved_at, s.created_at
       FROM public.crm_sync_records s
      WHERE s.connection_id = p_connection_id AND s.organization_id = p_organization_id AND s.object = p_object
-       AND s.skip_reason IS NOT NULL AND s.resolved_at IS NOT NULL
+       AND s.skip_reason IS NOT NULL AND s.skip_reason NOT IN ('older_read', 'not_linked')
+     ORDER BY s.remote_id, s.id DESC
+  ), open_skips AS MATERIALIZED (
+    SELECT s.* FROM newest s
+     WHERE s.resolved_at IS NOT NULL AND s.created_at <= now() - interval '50 minutes'
        AND (s.skip_reason LIKE 'refused:%' OR s.skip_reason IN (
              'not_stored', 'insert_failed', 'company_not_found', 'pipeline_not_found', 'stage_not_in_pipeline',
              'deal_not_found', 'open_deal_in_pipeline', 'company_pending', 'lines_not_sure'))
-       AND (s.object <> 'deal_line' OR s.payload IS NOT NULL)
        AND NOT EXISTS (
          SELECT 1 FROM public.crm_sync_records n
-          WHERE n.connection_id = s.connection_id AND n.object = s.object AND n.remote_id = s.remote_id AND n.id > s.id
+          WHERE n.connection_id = p_connection_id AND n.object = p_object AND n.remote_id = s.remote_id AND n.id > s.id
             AND NOT COALESCE(n.payload->>'opt_out_only' = 'true', false)
             AND NOT COALESCE(n.outcome = 'unchanged' AND n.skip_reason = 'older_read', false)
             AND NOT COALESCE(
               s.skip_reason = 'company_pending' AND n.outcome = 'unchanged' AND n.skip_reason IS NULL
               AND (n.raw_hash = s.raw_hash OR EXISTS (
                 SELECT 1 FROM public.crm_sync_records m
-                 WHERE m.connection_id = s.connection_id AND m.object = s.object AND m.remote_id = s.remote_id
+                 WHERE m.connection_id = p_connection_id AND m.object = p_object AND m.remote_id = s.remote_id
                    AND m.id > s.id AND m.id < n.id AND m.raw_hash = n.raw_hash
                    AND m.payload->>'opt_out_only' = 'true')), false))
-  ) q
-  WHERE q.tries < 30
-    AND q.created_at <= now() - LEAST(interval '50 minutes' * power(2, LEAST(q.tries, 6)), interval '23 hours')
-  ORDER BY q.id
-  LIMIT LEAST(GREATEST(COALESCE(p_limit, 200), 1), 1000);
+  ), counted AS (
+    SELECT o.*, (SELECT COALESCE(max(t.skip_tries), 0) FROM public.crm_sync_records t
+                  WHERE t.connection_id = p_connection_id AND t.object = p_object AND t.remote_id = o.remote_id
+                    AND t.id <= o.id AND t.raw_hash IS NOT DISTINCT FROM o.raw_hash) AS tries
+      FROM open_skips o
+  )
+  SELECT q.id, q.remote_id, q.skip_reason, q.tries, r.payload->>'deal_remote_id', q.raw_hash
+    FROM counted q
+    JOIN public.crm_sync_records r ON r.id = q.id
+   WHERE q.tries < 30
+     AND q.created_at <= now() - LEAST(interval '50 minutes' * power(2, LEAST(q.tries, 6)), interval '23 hours')
+     AND (p_object <> 'deal_line' OR r.payload IS NOT NULL)
+   ORDER BY q.id
+   LIMIT LEAST(GREATEST(COALESCE(p_limit, 200), 1), 1000);
 END;
 $$;
 
@@ -1015,5 +1024,13 @@ BEGIN
   END LOOP;
 END;
 $$;
+
+-- Last: the lock on crm_connections.
+DROP TRIGGER IF EXISTS trg_crm_wake_for_budget ON public.crm_connections;
+CREATE TRIGGER trg_crm_wake_for_budget
+  AFTER UPDATE OF settings ON public.crm_connections
+  FOR EACH ROW
+  WHEN (OLD.settings->'day_budget_override' IS DISTINCT FROM NEW.settings->'day_budget_override')
+  EXECUTE FUNCTION public.crm_wake_for_budget();
 
 NOTIFY pgrst, 'reload schema';

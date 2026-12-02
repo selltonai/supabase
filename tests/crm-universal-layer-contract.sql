@@ -3,6 +3,7 @@
 -- shares, the lease and the tokens of an OAuth connection, pending associations.
 BEGIN;
 SET LOCAL TIME ZONE 'UTC';
+ALTER TABLE contacts ADD COLUMN IF NOT EXISTS automation_hold_at timestamptz;
 INSERT INTO organization(id) VALUES ('ul-a'), ('ul-b'), ('ul-c') ON CONFLICT DO NOTHING;
 INSERT INTO crm_providers(provider, display_name, is_crm) VALUES ('acme_crm', 'Acme CRM', true);
 
@@ -90,6 +91,15 @@ BEGIN
   IF NOT s.stop THEN RAISE EXCEPTION 'the spent share: %', s; END IF;
   SELECT * INTO s FROM crm_budget_spend('ul-a', c.id, DATE '2026-12-02', 0, NULL, 100, NULL, 0.9, 0.05);
   IF NOT s.stop OR NOT EXISTS (SELECT 1 FROM crm_api_budget WHERE connection_id = c.id AND stopped_at IS NOT NULL) THEN RAISE EXCEPTION 'a stopped day stays stopped'; END IF;
+  -- an answer that comes late does not open it (third check K3)
+  SELECT * INTO s FROM crm_budget_spend('ul-a', c.id, DATE '2026-12-10', 10, 1000, 40, NULL, 0.9, 0.05);
+  IF NOT s.stop THEN RAISE EXCEPTION 'the remaining share: %', s; END IF;
+  SELECT * INTO s FROM crm_budget_spend('ul-a', c.id, DATE '2026-12-10', 0, 1000, 900, NULL, 0.9, 0.05);
+  IF NOT s.stop OR s.day_remaining <> 40 THEN RAISE EXCEPTION 'a late answer: %', s; END IF;
+  SELECT * INTO s FROM crm_budget_spend('ul-a', c.id, DATE '2026-12-10', 0, NULL, 950, NULL, 0.9, 0.05);
+  IF NOT s.stop THEN RAISE EXCEPTION 'a late answer without a budget: %', s; END IF;
+  SELECT * INTO s FROM crm_budget_spend('ul-a', c.id, DATE '2026-12-10', 0, 2000, 900, NULL, 0.9, 0.05);
+  IF s.stop OR s.day_remaining <> 900 THEN RAISE EXCEPTION 'the budget rose: %', s; END IF;
   -- a raised budget opens it again (second recheck 9e)
   SELECT * INTO s FROM crm_budget_spend('ul-a', c.id, DATE '2026-12-02', 0, 5000, 4100, NULL, 0.9, 0.05);
   IF s.stop OR EXISTS (SELECT 1 FROM crm_api_budget WHERE connection_id = c.id AND stopped_at IS NOT NULL) THEN RAISE EXCEPTION 'a raised budget: %', s; END IF;
@@ -312,6 +322,18 @@ BEGIN
     jsonb_build_object('id', k2, 'headline', 'Only one', 'do_not_contact', true)));
   DROP INDEX ul_headline;
   IF NOT (SELECT do_not_contact FROM contacts WHERE id = k2) OR v->'refused'->0->>'reason' IS DISTINCT FROM 'refused:23505' THEN RAISE EXCEPTION 'a unique fault cost the flag: %', v; END IF;
+  -- the second pass writes a value as the first does: a blank email keeps what is there (third check K2)
+  UPDATE contacts SET email = 'keep@example.com', linkedin_url = 'https://www.linkedin.com/in/keep' WHERE id = k2;
+  v := crm_update_contacts('ul-b', jsonb_build_array(jsonb_build_object('id', k2, 'email', '  ', 'linkedin_url', 'https://linkedin.com/in/taken')));
+  SELECT count(*) INTO n FROM contacts WHERE id = k2 AND email = 'keep@example.com' AND linkedin_url = 'https://www.linkedin.com/in/keep';
+  IF n <> 1 OR v->'refused'->0->'columns' IS DISTINCT FROM '["linkedin_url"]'::jsonb THEN RAISE EXCEPTION 'blank: % %', n, v; END IF;
+  -- written in between: both columns are tried again, the blank one changes nothing
+  CREATE UNIQUE INDEX ul_li_once ON contacts (linkedin_url) WHERE linkedin_url = 'no-profile';
+  UPDATE contacts SET linkedin_url = 'no-profile' WHERE id = k3;
+  v := crm_update_contacts('ul-b', jsonb_build_array(jsonb_build_object('id', k2, 'email', ' ', 'linkedin_url', 'no-profile', 'phone', '8')));
+  DROP INDEX ul_li_once;
+  SELECT count(*) INTO n FROM contacts WHERE id = k2 AND email = 'keep@example.com' AND phone = '8';
+  IF n <> 1 OR v->'refused'->0->'columns' IS DISTINCT FROM '["linkedin_url"]'::jsonb THEN RAISE EXCEPTION 'emptied: %', v; END IF;
   -- an email handed on in one call, in either order (N8); one that stays taken is named as before
   UPDATE contacts SET email = 'a@example.com', linkedin_url = NULL WHERE id = k2;
   UPDATE contacts SET email = 'b@example.com' WHERE id = k3;
@@ -371,9 +393,11 @@ BEGIN
   -- merged persons share an opt-out given later, and the survivor is queued; taken off, no sweep sets it again (N2)
   UPDATE crm_external_ids SET remote_deleted_at = now(), merged_into_remote_id = 'p3' WHERE connection_id = c.id AND remote_id = 'p1';
   UPDATE contacts SET do_not_contact = false WHERE id = k[1];
+  PERFORM crm_carry_opt_out_note(id) FROM crm_opt_out_notes WHERE done_at IS NULL ORDER BY id;
   PERFORM crm_outbox_sweep(a, c.id, 100);
   IF EXISTS (SELECT 1 FROM contacts WHERE id IN (k[1], k[3]) AND do_not_contact) THEN RAISE EXCEPTION 'the sweep set it again'; END IF;
   UPDATE contacts SET do_not_contact = true WHERE id = k[1];
+  PERFORM crm_carry_opt_out_note(id) FROM crm_opt_out_notes WHERE done_at IS NULL ORDER BY id;
   UPDATE crm_external_ids SET opt_out_pushed_at = NULL WHERE connection_id = c.id AND remote_id = 'p3';
   DELETE FROM crm_sync_outbox WHERE connection_id = c.id;
   v := crm_outbox_sweep(a, c.id, 100);

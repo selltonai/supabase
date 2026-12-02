@@ -50,7 +50,9 @@ SUITES=(
   tests/crm-connector-pull-contract.sql
   tests/crm-providers-contract.sql
   tests/crm-webhooks-contract.sql
+  tests/crm-opt-out-notes-locks.sql
   tests/crm-universal-layer-contract.sql
+  tests/crm-skipped-scale.sql
   tests/crm-jobs-queue-contract.sql
   tests/crm-job-claim-scale.sql
   tests/crm-connector-contract.sql
