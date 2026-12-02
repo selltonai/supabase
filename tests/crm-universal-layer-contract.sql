@@ -3,7 +3,6 @@
 -- shares, the lease and the tokens of an OAuth connection, pending associations.
 BEGIN;
 SET LOCAL TIME ZONE 'UTC';
-ALTER TABLE contacts ADD COLUMN IF NOT EXISTS automation_hold_at timestamptz;
 INSERT INTO organization(id) VALUES ('ul-a'), ('ul-b'), ('ul-c') ON CONFLICT DO NOTHING;
 INSERT INTO crm_providers(provider, display_name, is_crm) VALUES ('acme_crm', 'Acme CRM', true);
 

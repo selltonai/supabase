@@ -53,6 +53,7 @@ SUITES=(
   tests/crm-opt-out-notes-locks.sql
   tests/crm-universal-layer-contract.sql
   tests/crm-skipped-scale.sql
+  tests/crm-wake-locks.sql
   tests/crm-jobs-queue-contract.sql
   tests/crm-job-claim-scale.sql
   tests/crm-connector-contract.sql

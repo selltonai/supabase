@@ -280,12 +280,14 @@ AS $$
 $$;
 
 -- A raised budget wakes what waits for it: the jobs of the connection that wait for a budget day, the pushes put back with them,
--- and the webhook events that wait for it. A job that still has no budget waits again.
+-- and the webhook events that wait for it. A job that still has no budget waits again. The admin's save waits for none of them: a
+-- row somebody holds is left out (it is at work), a table that is locked is left with a warning; they come at their own time.
 CREATE OR REPLACE FUNCTION public.crm_wake_for_budget()
 RETURNS trigger
 LANGUAGE plpgsql
 SECURITY DEFINER
 SET search_path = public, pg_temp
+SET lock_timeout = '100ms'
 AS $$
 DECLARE
   v_old jsonb := OLD.settings->'day_budget_override';
@@ -295,13 +297,31 @@ BEGIN
      OR (jsonb_typeof(v_old) = 'number' AND (v_new)::numeric <= (v_old)::numeric) THEN
     RETURN NULL;
   END IF;
-  UPDATE public.crm_jobs j SET run_after = now(), updated_at = now()
-   WHERE j.organization_id = NEW.organization_id AND j.status = 'waiting' AND j.run_after > now()
-     AND j.payload->>'connection_id' = NEW.id::text AND j.result->>'waiting_for' = 'budget';
-  UPDATE public.crm_sync_outbox o SET run_after = now(), updated_at = now()
-   WHERE o.connection_id = NEW.id AND o.status = 'waiting' AND o.run_after > now() AND o.error_code IS NULL;
-  UPDATE public.crm_webhook_events e SET claimed_until = now()
-   WHERE e.connection_id = NEW.id AND e.processed_at IS NULL AND e.claimed_until > now() AND e.error_code = 'budget';
+  BEGIN
+    UPDATE public.crm_jobs j SET run_after = now(), updated_at = now() WHERE j.id IN (
+      SELECT w.id FROM public.crm_jobs w
+       WHERE w.organization_id = NEW.organization_id AND w.status = 'waiting' AND w.run_after > now()
+         AND w.payload->>'connection_id' = NEW.id::text AND w.result->>'waiting_for' = 'budget'
+         FOR UPDATE SKIP LOCKED);
+  EXCEPTION WHEN OTHERS THEN
+    RAISE WARNING 'crm_wake_for_budget: jobs of % not woken: %', NEW.id, SQLSTATE;
+  END;
+  BEGIN
+    UPDATE public.crm_sync_outbox o SET run_after = now(), updated_at = now() WHERE o.id IN (
+      SELECT w.id FROM public.crm_sync_outbox w
+       WHERE w.connection_id = NEW.id AND w.status = 'waiting' AND w.run_after > now() AND w.error_code IS NULL
+         FOR UPDATE SKIP LOCKED);
+  EXCEPTION WHEN OTHERS THEN
+    RAISE WARNING 'crm_wake_for_budget: pushes of % not woken: %', NEW.id, SQLSTATE;
+  END;
+  BEGIN
+    UPDATE public.crm_webhook_events e SET claimed_until = now() WHERE e.id IN (
+      SELECT w.id FROM public.crm_webhook_events w
+       WHERE w.connection_id = NEW.id AND w.processed_at IS NULL AND w.claimed_until > now() AND w.error_code = 'budget'
+         FOR UPDATE SKIP LOCKED);
+  EXCEPTION WHEN OTHERS THEN
+    RAISE WARNING 'crm_wake_for_budget: events of % not woken: %', NEW.id, SQLSTATE;
+  END;
   RETURN NULL;
 END;
 $$;
