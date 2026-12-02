@@ -311,25 +311,37 @@ BEGIN
   END IF;
   PERFORM set_config('app.crm_suppress_notifications', 'true', true);
 
-  UPDATE public.companies c SET assigned_to_user_id = p_sellton_user_id, updated_at = now()
-    FROM public.crm_external_ids x
-   WHERE x.connection_id = p_connection_id AND x.organization_id = p_organization_id AND x.object = 'company'
-     AND x.remote_owner_id = p_remote_user_id AND x.owner_frozen_at IS NULL AND x.tombstoned_at IS NULL
-     AND c.id = x.sellton_id AND c.organization_id = p_organization_id AND c.assigned_to_user_id IS NULL;
+  WITH u AS (
+    UPDATE public.companies c SET assigned_to_user_id = p_sellton_user_id, updated_at = now()
+      FROM public.crm_external_ids x
+     WHERE x.connection_id = p_connection_id AND x.organization_id = p_organization_id AND x.object = 'company'
+       AND x.remote_owner_id = p_remote_user_id AND x.owner_frozen_at IS NULL AND x.tombstoned_at IS NULL
+       AND c.id = x.sellton_id AND c.organization_id = p_organization_id AND c.assigned_to_user_id IS NULL
+    RETURNING x.id AS link_id
+  )
+  UPDATE public.crm_external_ids l SET last_pulled_at = now(), updated_at = now() FROM u WHERE l.id = u.link_id;
   GET DIAGNOSTICS v_companies = ROW_COUNT;
 
-  UPDATE public.contacts ct SET assigned_to_user_id = p_sellton_user_id, updated_at = now()
-    FROM public.crm_external_ids x
-   WHERE x.connection_id = p_connection_id AND x.organization_id = p_organization_id AND x.object = 'person'
-     AND x.remote_owner_id = p_remote_user_id AND x.owner_frozen_at IS NULL AND x.tombstoned_at IS NULL
-     AND ct.id = x.sellton_id AND ct.organization_id = p_organization_id AND ct.assigned_to_user_id IS NULL;
+  WITH u AS (
+    UPDATE public.contacts ct SET assigned_to_user_id = p_sellton_user_id, updated_at = now()
+      FROM public.crm_external_ids x
+     WHERE x.connection_id = p_connection_id AND x.organization_id = p_organization_id AND x.object = 'person'
+       AND x.remote_owner_id = p_remote_user_id AND x.owner_frozen_at IS NULL AND x.tombstoned_at IS NULL
+       AND ct.id = x.sellton_id AND ct.organization_id = p_organization_id AND ct.assigned_to_user_id IS NULL
+    RETURNING x.id AS link_id
+  )
+  UPDATE public.crm_external_ids l SET last_pulled_at = now(), updated_at = now() FROM u WHERE l.id = u.link_id;
   GET DIAGNOSTICS v_contacts = ROW_COUNT;
 
-  UPDATE public.deals d SET owner_user_id = p_sellton_user_id
-    FROM public.crm_external_ids x
-   WHERE x.connection_id = p_connection_id AND x.organization_id = p_organization_id AND x.object = 'deal'
-     AND x.remote_owner_id = p_remote_user_id AND x.owner_frozen_at IS NULL AND x.tombstoned_at IS NULL
-     AND d.id = x.sellton_id AND d.organization_id = p_organization_id AND d.owner_user_id IS NULL;
+  WITH u AS (
+    UPDATE public.deals d SET owner_user_id = p_sellton_user_id
+      FROM public.crm_external_ids x
+     WHERE x.connection_id = p_connection_id AND x.organization_id = p_organization_id AND x.object = 'deal'
+       AND x.remote_owner_id = p_remote_user_id AND x.owner_frozen_at IS NULL AND x.tombstoned_at IS NULL
+       AND d.id = x.sellton_id AND d.organization_id = p_organization_id AND d.owner_user_id IS NULL
+    RETURNING x.id AS link_id
+  )
+  UPDATE public.crm_external_ids l SET last_pulled_at = now(), updated_at = now() FROM u WHERE l.id = u.link_id;
   GET DIAGNOSTICS v_deals = ROW_COUNT;
 
   PERFORM set_config('app.crm_suppress_notifications', COALESCE(v_old_suppress, ''), true);
@@ -358,22 +370,34 @@ BEGIN
   END IF;
   PERFORM set_config('app.crm_suppress_notifications', 'true', true);
 
-  UPDATE public.companies c SET assigned_to_user_id = NULL, updated_at = now()
-    FROM public.crm_external_ids x
-   WHERE x.connection_id = p_connection_id AND x.organization_id = p_organization_id AND x.object = 'company'
-     AND c.id = x.sellton_id AND c.organization_id = p_organization_id AND c.assigned_to_user_id = p_sellton_user_id;
+  WITH u AS (
+    UPDATE public.companies c SET assigned_to_user_id = NULL, updated_at = now()
+      FROM public.crm_external_ids x
+     WHERE x.connection_id = p_connection_id AND x.organization_id = p_organization_id AND x.object = 'company'
+       AND c.id = x.sellton_id AND c.organization_id = p_organization_id AND c.assigned_to_user_id = p_sellton_user_id
+    RETURNING x.id AS link_id
+  )
+  UPDATE public.crm_external_ids l SET last_pulled_at = now(), updated_at = now() FROM u WHERE l.id = u.link_id;
   GET DIAGNOSTICS v_companies = ROW_COUNT;
 
-  UPDATE public.contacts ct SET assigned_to_user_id = NULL, updated_at = now()
-    FROM public.crm_external_ids x
-   WHERE x.connection_id = p_connection_id AND x.organization_id = p_organization_id AND x.object = 'person'
-     AND ct.id = x.sellton_id AND ct.organization_id = p_organization_id AND ct.assigned_to_user_id = p_sellton_user_id;
+  WITH u AS (
+    UPDATE public.contacts ct SET assigned_to_user_id = NULL, updated_at = now()
+      FROM public.crm_external_ids x
+     WHERE x.connection_id = p_connection_id AND x.organization_id = p_organization_id AND x.object = 'person'
+       AND ct.id = x.sellton_id AND ct.organization_id = p_organization_id AND ct.assigned_to_user_id = p_sellton_user_id
+    RETURNING x.id AS link_id
+  )
+  UPDATE public.crm_external_ids l SET last_pulled_at = now(), updated_at = now() FROM u WHERE l.id = u.link_id;
   GET DIAGNOSTICS v_contacts = ROW_COUNT;
 
-  UPDATE public.deals d SET owner_user_id = NULL
-    FROM public.crm_external_ids x
-   WHERE x.connection_id = p_connection_id AND x.organization_id = p_organization_id AND x.object = 'deal'
-     AND d.id = x.sellton_id AND d.organization_id = p_organization_id AND d.owner_user_id = p_sellton_user_id;
+  WITH u AS (
+    UPDATE public.deals d SET owner_user_id = NULL
+      FROM public.crm_external_ids x
+     WHERE x.connection_id = p_connection_id AND x.organization_id = p_organization_id AND x.object = 'deal'
+       AND d.id = x.sellton_id AND d.organization_id = p_organization_id AND d.owner_user_id = p_sellton_user_id
+    RETURNING x.id AS link_id
+  )
+  UPDATE public.crm_external_ids l SET last_pulled_at = now(), updated_at = now() FROM u WHERE l.id = u.link_id;
   GET DIAGNOSTICS v_deals = ROW_COUNT;
 
   PERFORM set_config('app.crm_suppress_notifications', COALESCE(v_old_suppress, ''), true);
