@@ -36,7 +36,7 @@ END;
 $$;
 
 INSERT INTO public.organization (id, name) VALUES ('org_crm_board_a', 'Board A'), ('org_crm_board_b', 'Board B');
-INSERT INTO public."user" (id, first_name) VALUES ('u_board', 'Owner'), ('u_board_2', 'Second'), ('u_board_out', 'Out');
+INSERT INTO public."user" (id, email) VALUES ('u_board', 'Owner'), ('u_board_2', 'Second'), ('u_board_out', 'Out');
 INSERT INTO public.user_organizations (user_id, organization_id) VALUES
   ('u_board', 'org_crm_board_a'), ('u_board_2', 'org_crm_board_a'), ('u_board_out', 'org_crm_board_b');
 INSERT INTO public.companies (id, organization_id, name)

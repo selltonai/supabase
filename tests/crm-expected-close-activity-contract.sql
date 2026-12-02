@@ -19,7 +19,7 @@ END;
 $$;
 
 INSERT INTO public.organization (id, name) VALUES ('org_crm_ec_a', 'Expected close A');
-INSERT INTO public."user" (id, first_name) VALUES ('u_ec', 'Owner');
+INSERT INTO public."user" (id, email) VALUES ('u_ec', 'Owner');
 INSERT INTO public.user_organizations (user_id, organization_id) VALUES ('u_ec', 'org_crm_ec_a');
 INSERT INTO public.companies (id, organization_id, name) VALUES
   ('c4780000-0000-4000-8000-000000000001', 'org_crm_ec_a', 'Co 1');
