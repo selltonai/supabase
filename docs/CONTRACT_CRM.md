@@ -617,6 +617,14 @@ Lane P1's S7 to S12 and its ask `crm_sync_company_customers`; the callers are se
 - **`crm_sync_company_customers(org, company_ids at most 1000) returns integer`** (D8): customers with `customer_source` `crm_sync`; a customer, and a company whose customer status a person ended, stay as they are.
 - Named: a pulled change of `expected_close_date` writes no `expected_close_change` row (478 writes it in `update_crm_deal` only), so the deal report's list has only Sellton's own changes. A deal made in Sellton and moved in the remote to a pipeline that is closed to new deals is refused by 464's guard (`refused:23514:pipeline_not_active`) and listed.
 
+### 9.7 The provider registry (505, lane P2)
+Binding rule (Borce 2026-12-02): one normalization layer, connectors on top; no vendor list in a SQL function.
+
+- **`crm_providers`**: `provider` (pk, `^[a-z][a-z0-9_]{1,40}$`), `display_name` (the word a customer reads), `is_crm` (a system of record Sellton syncs with; csv is not), `created_at`. Seeded csv, pipedrive, hubspot. RLS on, no policies, service role only. `crm_connections.provider` references it (481's CHECK is gone). A new connector adds one row in a migration.
+- **`crm_provider_is_crm(provider) returns boolean`** (false when unknown) and **`crm_provider_display_name(provider) returns text`**.
+- `crm_deal_is_synced` (474), `crm_tombstone_links` (501's trigger function), `crm_connect` (501), `crm_outbox_sweep` and `crm_record_links` (502) and `crm_aged_open_deals` (504) read it; nothing else in them changed.
+- The words 'csv' that stay: 481's `crm_ensure_csv_connection` and its secret check, and `csv` as "takes no secret, is not disconnected, takes no outbox row" in `crm_set_connection_secret`, `crm_disconnect` (501) and `crm_outbox_add` (502).
+
 ## 10. Hooks between lanes (plan 10.1)
 | Hook | From | To | Shape |
 |---|---|---|---|

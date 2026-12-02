@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# 501, 502 and 503 Pipedrive contracts (CRM I-7, I-8, I-9, I-15, I-16; lane P2). A disposable database only; never
+# 501 to 505 connector contracts (CRM I-7, I-8, I-9, I-15, I-16; lane P2). A disposable database only; never
 # connects to any deployed environment.
 set -euo pipefail
 cd "$(dirname "$0")/.."
@@ -9,6 +9,7 @@ BASE=(
   tests/fixtures/crm-import-bootstrap.sql
   tests/fixtures/crm-connector-bootstrap.sql
   migrations/release_1.3.0/349_crm-deals-foundation.sql
+  tests/fixtures/crm-source-event-key-bootstrap.sql
   migrations/release_1.3.0/350_crm-deals-contact-projection.sql
   migrations/release_1.3.0/367_crm-deal-notes-and-stage-reasons.sql
   migrations/next-release/415_crm-deal-goal-and-note-clock.sql
@@ -29,6 +30,7 @@ CORE=(
   migrations/next-release/481_crm-connections-runs-cursors.sql
   migrations/next-release/482_crm-staging-links-resolver.sql
   migrations/next-release/483_crm-imports.sql
+  migrations/next-release/474_crm-sync-guard.sql
   migrations/next-release/466_crm-next-nurture-claim.sql
   migrations/next-release/486_crm-deal-files.sql
   migrations/next-release/471_crm-pipeline-nurture-prefs.sql
@@ -37,11 +39,14 @@ CORE=(
   migrations/next-release/501_crm-pipedrive-users-maps-connect.sql
   migrations/next-release/502_crm-pipedrive-outbox-webhooks-audit.sql
   migrations/next-release/503_crm-connector-pull.sql
+  migrations/next-release/504_crm-sync-guard-fixes.sql
+  migrations/next-release/505_crm-providers.sql
 )
 SUITES=(
   tests/crm-pipedrive-users-maps-contract.sql
   tests/crm-pipedrive-outbox-webhooks-contract.sql
   tests/crm-connector-pull-contract.sql
+  tests/crm-providers-contract.sql
   tests/crm-connector-contract.sql
 )
 
