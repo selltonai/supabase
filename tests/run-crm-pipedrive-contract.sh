@@ -36,12 +36,12 @@ CORE=(
   migrations/next-release/473_crm-board-writes.sql
   migrations/next-release/501_crm-pipedrive-users-maps-connect.sql
   migrations/next-release/502_crm-pipedrive-outbox-webhooks-audit.sql
-  migrations/next-release/503_crm-pipedrive-pull.sql
+  migrations/next-release/503_crm-connector-pull.sql
 )
 SUITES=(
   tests/crm-pipedrive-users-maps-contract.sql
   tests/crm-pipedrive-outbox-webhooks-contract.sql
-  tests/crm-pipedrive-pull-contract.sql
+  tests/crm-connector-pull-contract.sql
   tests/crm-connector-contract.sql
 )
 

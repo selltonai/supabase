@@ -7,5 +7,6 @@ DROP FUNCTION IF EXISTS public.crm_sync_deals(text, uuid, uuid, jsonb);
 DROP FUNCTION IF EXISTS public.crm_sync_deal_labels(text, jsonb);
 DROP FUNCTION IF EXISTS public.crm_sync_offers(text, jsonb);
 DROP FUNCTION IF EXISTS public.crm_sync_pipeline_stages(text, jsonb);
-DROP FUNCTION IF EXISTS public.crm_sync_pipelines(text, jsonb);
+DROP FUNCTION IF EXISTS public.crm_sync_pipelines(text, jsonb, uuid);
+DROP FUNCTION IF EXISTS public.crm_provider_display_name(text);
 DROP FUNCTION IF EXISTS public.crm_sync_rows(text, jsonb);

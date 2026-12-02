@@ -64,6 +64,22 @@ BEGIN
     (a, c.id, 'pipeline', p1, '1'), (a, c.id, 'pipeline', p2, '2'), (a, c.id, 'pipeline', p3, '3');
   SELECT x.pipeline_id, x.created, x.name_used INTO r FROM crm_sync_pipelines(a, '[{"key":"9","name":"Partners","active":true}]') x;
   IF NOT r.created OR r.name_used <> 'Partners (Pipedrive)' THEN RAISE EXCEPTION 'a linked pipeline was taken: %', r; END IF;
+  -- the words come from the connection's provider (503 alone: initcap; 505: the display name), or a plain number
+  hs := crm_connect(a, 'hubspot', '9001', 'oauth', '{}', 'pd3-u1');
+  SELECT x.name_used INTO nm FROM crm_sync_pipelines(a, '[{"key":"5","name":"Partners"}]', hs.id) x;
+  IF lower(nm) <> 'partners (hubspot)' THEN RAISE EXCEPTION 'another provider''s word: %', nm; END IF;
+  SELECT x.name_used INTO nm FROM crm_sync_pipelines(a, '[{"key":"6","name":"Sales"}]') x;
+  IF nm <> 'Sales (2)' THEN RAISE EXCEPTION 'two open connections and none named: %', nm; END IF;
+  SELECT x.name_used INTO nm FROM crm_sync_pipelines(a, jsonb_build_array(jsonb_build_object('key', '7', 'name', repeat('x', 90))), c.id) x;
+  SELECT x.name_used INTO nm FROM crm_sync_pipelines(a, jsonb_build_array(jsonb_build_object('key', '8', 'name', repeat('x', 90)),
+                                                                        jsonb_build_object('key', '9', 'name', repeat('x', 90))), c.id) x WHERE x.key = '9';
+  IF length(nm) <> 80 OR nm NOT LIKE '%x (Pipedrive)' THEN RAISE EXCEPTION 'a long name: %', nm; END IF;
+  BEGIN
+    PERFORM crm_sync_pipelines(b, '[]', c.id);
+    RAISE EXCEPTION 'workspace b named a''s connection';
+  EXCEPTION WHEN no_data_found THEN NULL;
+  END;
+  PERFORM crm_disconnect(a, hs.id, NULL);
   SELECT x.pipeline_id INTO sb FROM crm_sync_pipelines(b, '[{"key":"1","name":"Only b","active":true}]') x;
 
   -- S8 stages --------------------------------------------------------------------------------------------------------
@@ -372,8 +388,8 @@ BEGIN
     RAISE EXCEPTION 'no workspace passed';
   EXCEPTION WHEN no_data_found THEN NULL;
   END;
-  FOR r IN SELECT p.oid::regprocedure::text AS f FROM pg_proc p WHERE p.pronamespace = 'public'::regnamespace AND p.proname LIKE 'crm\_sync\_%'
-            AND p.proname IN ('crm_sync_rows', 'crm_sync_pipelines', 'crm_sync_pipeline_stages', 'crm_sync_offers', 'crm_sync_deal_labels',
+  FOR r IN SELECT p.oid::regprocedure::text AS f FROM pg_proc p WHERE p.pronamespace = 'public'::regnamespace 
+            AND p.proname IN ('crm_sync_rows', 'crm_provider_display_name', 'crm_sync_pipelines', 'crm_sync_pipeline_stages', 'crm_sync_offers', 'crm_sync_deal_labels',
                               'crm_sync_deals', 'crm_sync_deal_lines', 'crm_sync_company_customers') LOOP
     IF has_function_privilege('authenticated', r.f, 'EXECUTE') OR has_function_privilege('anon', r.f, 'EXECUTE')
        OR NOT has_function_privilege('service_role', r.f, 'EXECUTE') THEN RAISE EXCEPTION 'rights of %', r.f; END IF;

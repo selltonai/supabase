@@ -1,8 +1,7 @@
 -- ============================================================
--- Migration: 503_crm-pipedrive-pull
+-- Migration: 503_crm-connector-pull
 -- Date:      2026-12-02
--- Purpose:   PLAN_SELLTON_CRM_AND_CONNECTORS_A_TO_Z_2026_11_30 task I-8 (the pull); PLAN_PIPEDRIVE_FULL_SYNC_2026_11_30
---            D6, D8, D12, D13, D16, D17, D26, D32, U6; docs/CONTRACT_CRM.md section 9.6. Lane P1's S7 to S12 (its
+-- Purpose:   PLAN_SELLTON_CRM_AND_CONNECTORS_A_TO_Z_2026_11_30 task I-8 (the pull); decisions D6, D8, D12, D13, D16, D17, D26, D32, U6; docs/CONTRACT_CRM.md section 9.6. Lane P1's S7 to S12 (its
 --            Python callers are selltonai-modal#719) and its ask crm_sync_company_customers (PR C of three, on 502).
 --              1. crm_sync_pipelines: a remote pipeline not linked yet becomes a Sellton pipeline.
 --              2. crm_sync_pipeline_stages: its stages; a linked stage keeps the meaning and probability the customer
@@ -15,9 +14,12 @@
 --            record (353's switch). No function writes crm_sync_outbox (a pull that queued a push would echo), and the
 --            links of the records they change get last_pulled_at, so crm_outbox_sweep (502) leaves them alone.
 -- Projects:  selltonai-database/supabase (owner); selltonai-modal crm_connect (resolver_sync.py, #719) is the caller.
--- Contract:  Additive: eight functions. No table, column, trigger or existing function changes. Service role only.
+--            Vendor neutral (Borce 2026-12-02: one normalization layer, connectors on top): no vendor name in any function;
+--            words a customer reads take the display name of the connection's provider (crm_provider_display_name, from
+--            505 on the crm_providers table).
+-- Contract:  Additive: nine functions. No table, column, trigger or existing function changes. Service role only.
 -- Depends:   349, 352, 353, 456, 459, 460, 462, 464, 465, 467, 473 (the lines bulk switch), 481, 482, 501, 502.
--- Rollback:  rollback/503_crm-pipedrive-pull.rollback.sql
+-- Rollback:  rollback/503_crm-connector-pull.rollback.sql
 -- ============================================================
 
 SET LOCAL lock_timeout = '10s';
@@ -44,13 +46,26 @@ BEGIN
 END;
 $$;
 
+-- A provider's name for words a customer reads. 505 replaces the body by the crm_providers table.
+CREATE OR REPLACE FUNCTION public.crm_provider_display_name(p_provider text)
+RETURNS text
+LANGUAGE sql
+STABLE
+SECURITY DEFINER
+SET search_path = public, pg_temp
+AS $$
+  SELECT initcap(NULLIF(btrim(p_provider), ''));
+$$;
+
 -- ------------------------------------------------------------
 -- 1. S7: pipelines. Python sends only remote pipelines without a link, so each row is a new Sellton pipeline
---    (D12, follow-ups off: D17). A name already taken gets " (Pipedrive)", then " (Pipedrive 2)".
+--    (D12, follow-ups off: D17). A name already taken gets " (<provider>)", then " (<provider> 2)", by the display name
+--    of the connection's provider (without p_connection_id: of the workspace's one open connection that signs in; with
+--    none or several: " (2)", " (3)").
 --    A pull that stopped between this call and the writing of its links is run again: an empty pipeline of the sync
 --    with that name and no link is taken instead of making another.
 -- ------------------------------------------------------------
-CREATE OR REPLACE FUNCTION public.crm_sync_pipelines(p_organization_id text, p_rows jsonb)
+CREATE OR REPLACE FUNCTION public.crm_sync_pipelines(p_organization_id text, p_rows jsonb, p_connection_id uuid DEFAULT NULL)
 RETURNS TABLE (key text, pipeline_id uuid, created boolean, name_used text, skip_reason text)
 LANGUAGE plpgsql
 SECURITY DEFINER
@@ -66,8 +81,17 @@ DECLARE
   v_id    uuid;
   v_new   boolean;
   v_taken uuid[] := '{}'::uuid[];
+  v_word  text;
+  v_end   text;
   v_state text; v_detail text;
 BEGIN
+  IF p_connection_id IS NOT NULL THEN
+    v_word := public.crm_provider_display_name((public.crm_connection_of(p_organization_id, p_connection_id)).provider);
+  ELSE
+    SELECT public.crm_provider_display_name(min(c.provider)) INTO v_word FROM public.crm_connections c
+     WHERE c.organization_id = p_organization_id AND c.status <> 'disconnected' AND c.auth_type <> 'none'
+    HAVING count(*) = 1;
+  END IF;
   -- The workspace's own default pipeline first, so a pulled "Sales" never takes its name.
   PERFORM public.ensure_crm_default_pipeline(p_organization_id);
   -- Two pulls of one workspace name their pipelines one after the other.
@@ -83,9 +107,11 @@ BEGIN
       END IF;
       v_n := 0;
       LOOP
-        v_name := CASE v_n WHEN 0 THEN btrim(left(v_base, 80))
-                           WHEN 1 THEN btrim(left(v_base, 68)) || ' (Pipedrive)'
-                           ELSE btrim(left(v_base, 64)) || ' (Pipedrive ' || v_n || ')' END;
+        v_end := CASE WHEN v_n = 0 THEN ''
+                      WHEN v_word IS NULL THEN ' (' || (v_n + 1) || ')'
+                      WHEN v_n = 1 THEN ' (' || v_word || ')'
+                      ELSE ' (' || v_word || ' ' || v_n || ')' END;
+        v_name := btrim(left(v_base, 80 - length(v_end))) || v_end;
         SELECT p.id INTO v_id FROM public.pipelines p
          WHERE p.organization_id = p_organization_id AND lower(p.name) = lower(v_name);
         EXIT WHEN v_id IS NULL;
@@ -123,8 +149,8 @@ BEGIN
   END LOOP;
 END;
 $$;
-COMMENT ON FUNCTION public.crm_sync_pipelines(text, jsonb) IS
-  '503 (P1 S7): remote pipelines not linked yet become Sellton pipelines (source crm_sync, follow-ups off); a taken name gets " (Pipedrive)".';
+COMMENT ON FUNCTION public.crm_sync_pipelines(text, jsonb, uuid) IS
+  '503 (P1 S7): remote pipelines not linked yet become Sellton pipelines (source crm_sync, follow-ups off); a taken name gets the display name of the connection''s provider in brackets.';
 
 -- ------------------------------------------------------------
 -- 2. S8: stages. Linked (stage_id given): name and position from the row, meaning and probability kept. New: all from
@@ -811,7 +837,7 @@ DECLARE
   v_fn text;
 BEGIN
   FOREACH v_fn IN ARRAY ARRAY[
-    'crm_sync_rows(text, jsonb)', 'crm_sync_pipelines(text, jsonb)', 'crm_sync_pipeline_stages(text, jsonb)',
+    'crm_sync_rows(text, jsonb)', 'crm_provider_display_name(text)', 'crm_sync_pipelines(text, jsonb, uuid)', 'crm_sync_pipeline_stages(text, jsonb)',
     'crm_sync_offers(text, jsonb)', 'crm_sync_deal_labels(text, jsonb)', 'crm_sync_deals(text, uuid, uuid, jsonb)',
     'crm_sync_deal_lines(text, jsonb)', 'crm_sync_company_customers(text, uuid[])']
   LOOP
