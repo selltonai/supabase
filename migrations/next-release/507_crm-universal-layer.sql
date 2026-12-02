@@ -82,7 +82,7 @@ $$;
 CREATE OR REPLACE FUNCTION public.crm_token_release(
   p_organization_id text,
   p_connection_id   uuid,
-  p_lease           timestamptz DEFAULT NULL
+  p_lease           timestamptz
 ) RETURNS boolean
 LANGUAGE plpgsql
 SECURITY DEFINER
