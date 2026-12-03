@@ -88,12 +88,12 @@ BEGIN
     AND NOT has_table_privilege('anon', 'public.activation_fees', 'INSERT') AND NOT has_table_privilege('anon', 'public.discount_code_redemptions', 'SELECT')
     AND has_table_privilege('service_role', 'public.discount_codes', 'UPDATE') AND has_table_privilege('service_role', 'public.activation_fees', 'INSERT'),
     'D2 codes and activation records are server-only');
-  PERFORM contract_fixture.check((SELECT count(*) = 11 AND bool_and(NOT has_function_privilege('anon', p.oid, 'EXECUTE')
+  PERFORM contract_fixture.check((SELECT count(*) = 12 AND bool_and(NOT has_function_privilege('anon', p.oid, 'EXECUTE')
       AND NOT has_function_privilege('authenticated', p.oid, 'EXECUTE') AND has_function_privilege('service_role', p.oid, 'EXECUTE')
       AND p.prosecdef AND p.proconfig = ARRAY['search_path=public'])
     FROM pg_proc p WHERE p.proname IN ('start_workspace_grant', 'extend_workspace_grant', 'end_workspace_grant',
       'payment_lock_card_added', 'payment_lock_card_removed', 'activate_with_discount_code', 'lock_unpaid_workspace',
-      'workspace_card_on_file', 'workspace_is_archived', 'redeem_package_code', 'activate_package_checkout')),
+      'workspace_card_on_file', 'workspace_is_archived', 'close_past_workspace_grant', 'redeem_package_code', 'activate_package_checkout')),
     'D2 functions: service role only, definer, search_path');
   SET LOCAL ROLE service_role;
   UPDATE public.organization SET payment_lock = NULL WHERE id = 'org_3MpXT6SkEF3nL5lF6mbDOhb9vQG';
@@ -409,4 +409,129 @@ BEGIN
     AND contract_fixture.is_open('l_card'), 'D11 never one with a card');
   PERFORM public.start_workspace_grant('l_grant', 10, 5, 'x', 'a', NULL, true);
   PERFORM contract_fixture.check((public.lock_unpaid_workspace('l_grant', 'b'))->>'status' = 'grant_running', 'D11 never during a Grant');
+END $$;
+
+-- D12. The review's cases ---------------------------------------------------------------------------------
+INSERT INTO public.organization (id, name) VALUES ('org_3MpXT6SkEF3nL5lF6mbDOhb9vQH', 'Two step');
+DO $$
+BEGIN
+  PERFORM contract_fixture.check(contract_fixture.lock_of('org_3MpXT6SkEF3nL5lF6mbDOhb9vQH') = 'not_paid', 'D12 locked');
+  BEGIN
+    SET LOCAL ROLE anon;
+    UPDATE public.organization SET signup_source = 'mobile' WHERE id = 'org_3MpXT6SkEF3nL5lF6mbDOhb9vQH';
+    RAISE EXCEPTION 'contract: D12 a browser set signup_source';
+  EXCEPTION WHEN insufficient_privilege THEN NULL; END;
+  RESET ROLE;
+  BEGIN
+    SET LOCAL ROLE anon;
+    INSERT INTO public.organization (id, name, signup_source) VALUES ('org_3MpXT6SkEF3nL5lF6mbDOhb9vQI', 'x', 'mobile');
+    RAISE EXCEPTION 'contract: D12 a browser inserted a phone workspace';
+  EXCEPTION WHEN insufficient_privilege THEN NULL; END;
+  RESET ROLE;
+  SET LOCAL ROLE anon;
+  INSERT INTO public.organization (id, name, payment_lock) VALUES ('org_3MpXT6SkEF3nL5lF6mbDOhb9vQJ', 'x', 'card_required');
+  RESET ROLE;
+  PERFORM contract_fixture.check(contract_fixture.lock_of('org_3MpXT6SkEF3nL5lF6mbDOhb9vQJ') = 'not_paid', 'D12 a browser cannot pick its lock');
+END $$;
+
+INSERT INTO public.organization (id, name, payment_lock, payment_lock_by) VALUES
+  ('v_old', 'Old budget', NULL, NULL), ('v_card', 'Card at start', NULL, NULL), ('v_late', 'Late job', 'not_paid', 's'),
+  ('v_ext', 'Extend race', 'not_paid', 's'), ('v_freed', 'Freed', 'not_paid', 's'), ('v_removed', 'Card removed', NULL, NULL),
+  ('v_buy', 'Removed then bought', NULL, NULL), ('v_exist', 'Existing', NULL, NULL), ('v_phone', 'Phone', NULL, NULL),
+  ('v_billed', 'Billed before', NULL, NULL), ('v_admin', 'Admin block', NULL, NULL), ('v_activated', 'Activated, not_paid', 'not_paid', 's'),
+  ('v_bill', 'Billing start', 'not_paid', 's'), ('v_susp', 'Suspended card', NULL, NULL);
+INSERT INTO public.package_codes (code, kind, package_id, grant_usd, validity_days, price_usd, email_domain, invoice_ref, expires_at, created_by) VALUES
+  ('G-LATE', 'grant', NULL, 10, 5, 0, 'late.io', NULL, now() + interval '3 days', 's'),
+  ('P-REM', 'package', 'solo', NULL, NULL, 500, 'rem.io', 'INV-9', now() + interval '3 days', 's'),
+  ('P-ADM', 'package', 'solo', NULL, NULL, 500, 'adm.io', 'INV-8', now() + interval '3 days', 's');
+DO $$
+DECLARE r jsonb; v uuid; d timestamptz;
+BEGIN
+  -- 2: a Grant over an ended budget, then a card: open.
+  UPDATE public.organization SET work_access_mode = 'force_block', work_access_reason = 'Allowance spent: x',
+    dispatch_suspended = true, dispatch_suspended_reason = 'backoffice_manual_block' WHERE id = 'v_old';
+  PERFORM public.start_workspace_grant('v_old', 5, 5, 'x', 'a', NULL, true);
+  PERFORM contract_fixture.add_card('v_old'); PERFORM public.payment_lock_card_added('v_old');
+  SELECT id INTO v FROM public.workspace_allowances WHERE organization_id = 'v_old' AND status = 'active';
+  PERFORM public.end_workspace_grant(v, 'spent', 'job', 5);
+  PERFORM contract_fixture.check(contract_fixture.is_open('v_old'), 'D12 an old budget leaves no stop');
+
+  -- 3 and 8: a card at the start: limit and auto charge stay, the end activates.
+  PERFORM contract_fixture.add_card('v_card');
+  UPDATE public.billing_customers SET monthly_spend_limit = 300, auto_charge_enabled = false WHERE organization_id = 'v_card';
+  PERFORM public.start_workspace_grant('v_card', 5, 5, 'x', 'a', NULL, true);
+  SELECT id INTO v FROM public.workspace_allowances WHERE organization_id = 'v_card' AND status = 'active';
+  PERFORM public.end_workspace_grant(v, 'spent', 'job', 5);
+  PERFORM contract_fixture.check((SELECT monthly_spend_limit = 300 AND NOT auto_charge_enabled FROM public.billing_customers WHERE organization_id = 'v_card')
+    AND (SELECT activation_paid_at IS NOT NULL AND payment_lock IS NULL FROM public.organization WHERE id = 'v_card'), 'D12 a card at the start');
+
+  -- 5: the date passed, the job is late: a new code and a lock both work.
+  PERFORM public.start_workspace_grant('v_late', 5, 5, 'x', 'a', NULL, true);
+  PERFORM contract_fixture.pass_time('v_late');
+  r := public.redeem_package_code('G-LATE', 'v_late', 'a@late.io', 'u');
+  PERFORM contract_fixture.check((r->>'ok')::boolean AND contract_fixture.is_open('v_late'), 'D12 a new code before the job: ' || r::text);
+  PERFORM contract_fixture.pass_time('v_late');
+  r := public.lock_unpaid_workspace('v_late', 'b');
+  PERFORM contract_fixture.check(r->>'status' = 'already_locked', 'D12 a past Grant does not count as running: ' || r::text);
+
+  -- 6: an extension between the job's read and its end.
+  PERFORM public.start_workspace_grant('v_ext', 5, 5, 'x', 'a', NULL, true);
+  SELECT id, expires_at INTO v, d FROM public.workspace_allowances WHERE organization_id = 'v_ext' AND status = 'active';
+  PERFORM public.extend_workspace_grant(v, 100, 0, 'b');
+  r := public.end_workspace_grant(v, 'spent', 'job', 5, 5, d);
+  PERFORM contract_fixture.check(r->>'status' = 'not_running' AND contract_fixture.is_open('v_ext'), 'D12 a stale end: ' || r::text);
+  r := public.end_workspace_grant(v, 'spent', 'job', 105, 105, d);
+  PERFORM contract_fixture.check(r->>'status' = 'ended', 'D12 a current end: ' || r::text);
+
+  -- 7: freed by staff (activated, unlocked) during the Grant: its end locks nothing.
+  PERFORM public.start_workspace_grant('v_freed', 5, 5, 'x', 'a', NULL, true);
+  UPDATE public.organization SET activation_paid_at = now(), payment_lock = NULL WHERE id = 'v_freed';
+  SELECT id INTO v FROM public.workspace_allowances WHERE organization_id = 'v_freed' AND status = 'active';
+  r := public.end_workspace_grant(v, 'ended', 'b');
+  PERFORM contract_fixture.check(NOT (r->>'locked')::boolean AND contract_fixture.is_open('v_freed'), 'D12 freed stays free');
+
+  -- 10: card_removed, then a paid deal, and a purchase.
+  UPDATE public.organization SET activation_paid_at = now(), dispatch_suspended = true, dispatch_suspended_reason = 'card_removed',
+    fees_paused_at = now() WHERE id IN ('v_removed', 'v_buy');
+  r := public.redeem_package_code('P-REM', 'v_removed', 'a@rem.io', 'u');
+  PERFORM contract_fixture.check((r->>'ok')::boolean AND contract_fixture.is_open('v_removed')
+    AND (SELECT NOT dispatch_suspended AND fees_paused_at IS NULL FROM public.organization WHERE id = 'v_removed'), 'D12 a paid deal after a removed card: ' || r::text);
+  PERFORM public.activate_package_checkout('cs_v', 'v_buy', 'solo', 50000, 'usd', 'pi_v', 'u');
+  PERFORM contract_fixture.check(contract_fixture.is_open('v_buy'), 'D12 a purchase after a removed card');
+
+  -- 4: who can be locked.
+  UPDATE public.organization SET billing_cohort = 'existing' WHERE id = 'v_exist';
+  UPDATE public.organization SET signup_source = 'mobile' WHERE id = 'v_phone';
+  INSERT INTO public.billing_customers (organization_id, billing_started_at) VALUES ('v_billed', now() - interval '90 days');
+  PERFORM contract_fixture.check((public.lock_unpaid_workspace('v_exist', 'b'))->>'status' = 'paying'
+    AND (public.lock_unpaid_workspace('v_phone', 'b'))->>'status' = 'phone'
+    AND (public.lock_unpaid_workspace('v_billed', 'b'))->>'payment_lock' = 'card_required', 'D12 who can be locked');
+
+  -- 22: staff's block refuses every code.
+  UPDATE public.organization SET work_access_mode = 'force_block', work_access_reason = 'Debt' WHERE id = 'v_admin';
+  r := public.redeem_package_code('P-ADM', 'v_admin', 'a@adm.io', 'u');
+  PERFORM contract_fixture.check(r->>'reason' = 'blocked_by_admin' AND (SELECT redeemed_at IS NULL FROM public.package_codes WHERE code = 'P-ADM'), 'D12 blocked by staff: ' || r::text);
+
+  -- 17: activated but still not_paid: a card opens it.
+  UPDATE public.organization SET activation_paid_at = now() WHERE id = 'v_activated';
+  PERFORM contract_fixture.add_card('v_activated');
+  r := public.payment_lock_card_added('v_activated');
+  PERFORM contract_fixture.check((r->>'cleared')::boolean AND contract_fixture.is_open('v_activated'), 'D12 no dead end');
+
+  -- 15: card added and removed during the Grant: billing starts again only at the next card.
+  PERFORM public.start_workspace_grant('v_bill', 5, 5, 'x', 'a', NULL, true);
+  PERFORM contract_fixture.add_card('v_bill'); PERFORM public.payment_lock_card_added('v_bill');
+  UPDATE public.billing_customers SET billing_started_at = now() WHERE organization_id = 'v_bill';
+  UPDATE public.billing_customers SET stripe_payment_method_id = NULL, card_last4 = NULL WHERE organization_id = 'v_bill';
+  PERFORM public.payment_lock_card_removed('v_bill');
+  PERFORM contract_fixture.check((SELECT billing_started_at IS NULL FROM public.billing_customers WHERE organization_id = 'v_bill'), 'D12 the billing start goes with the card');
+
+  -- 21: a suspended customer with a card gets no Grant.
+  PERFORM contract_fixture.add_card('v_susp');
+  UPDATE public.billing_customers SET status = 'suspended' WHERE organization_id = 'v_susp';
+  PERFORM contract_fixture.check((public.start_workspace_grant('v_susp', 5, 5, 'x', 'a', NULL, true))->>'status' = 'payment_failed', 'D12 suspended');
+
+  -- A refund of a package after it opened the workspace: the grant ends, as 454, nothing locks or unlocks.
+  r := public.end_package_grant_for_payment('pi_v', 'refund', 50000, 50000);
+  PERFORM contract_fixture.check(r->>'status' = 'ended', 'D12 refund: ' || r::text);
 END $$;

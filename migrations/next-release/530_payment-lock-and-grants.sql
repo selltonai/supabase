@@ -106,12 +106,20 @@ BEGIN
   END IF;
   IF TG_OP = 'INSERT' THEN
     IF NEW.activation_paid_at IS NOT NULL OR NEW.work_access_mode IS DISTINCT FROM 'auto'
-       OR NEW.billing_cohort IS NOT NULL OR NEW.fees_paused_at IS NOT NULL THEN
+       OR NEW.work_access_reason IS NOT NULL OR NEW.work_access_until IS NOT NULL
+       OR NEW.dispatch_suspended IS TRUE OR NEW.dispatch_suspended_reason IS NOT NULL
+       OR NEW.signup_source IS NOT NULL OR NEW.billing_cohort IS NOT NULL
+       OR NEW.billing_cycle_anchor IS NOT NULL OR NEW.fees_paused_at IS NOT NULL THEN
       RAISE EXCEPTION 'workspace access is set by Sellton only' USING ERRCODE = '42501';
     END IF;
+    -- The lock itself is set after this trigger (lock_new_workspace runs later by name); a browser cannot pick one.
+    NEW.payment_lock := NULL;
+    NEW.payment_locked_at := NULL;
+    NEW.payment_lock_by := NULL;
     RETURN NEW;
   END IF;
-  IF NEW.payment_lock IS DISTINCT FROM OLD.payment_lock
+  IF NEW.signup_source IS DISTINCT FROM OLD.signup_source
+     OR NEW.payment_lock IS DISTINCT FROM OLD.payment_lock
      OR NEW.payment_locked_at IS DISTINCT FROM OLD.payment_locked_at
      OR NEW.payment_lock_by IS DISTINCT FROM OLD.payment_lock_by
      OR NEW.activation_paid_at IS DISTINCT FROM OLD.activation_paid_at
@@ -186,6 +194,20 @@ BEGIN
 END;
 $$;
 
+-- A Grant whose date has passed is over, whether or not the 15-minute job has closed its row yet. Called with the
+-- workspace's row locked.
+CREATE OR REPLACE FUNCTION public.close_past_workspace_grant(p_org_id text, p_actor text)
+RETURNS void
+LANGUAGE sql
+SECURITY DEFINER
+SET search_path = public
+AS $$
+  UPDATE public.workspace_allowances
+     SET status = 'expired', ended_by = left(coalesce(p_actor, 'system'), 320), ended_at = expires_at,
+         last_alert_percent = 100, claimed_at = NULL
+   WHERE organization_id = p_org_id AND status = 'active' AND starts_with(reason, 'Grant: ') AND expires_at <= now();
+$$;
+
 -- 5. Grants ---------------------------------------------------------------------------------------------
 
 -- The single Grant. p_by_staff: given by hand, so a manual "allowed" override is replaced (a code never replaces
@@ -244,7 +266,8 @@ BEGIN
   IF v_org.billing_cohort = 'existing' OR (v_card AND v_customer.billing_started_at IS NOT NULL) THEN
     RETURN jsonb_build_object('status', 'paying');
   END IF;
-  IF v_org.dispatch_suspended AND v_org.dispatch_suspended_reason IN ('payment_failed', 'card_removed') THEN
+  IF (v_org.dispatch_suspended AND v_org.dispatch_suspended_reason = 'payment_failed')
+     OR (v_card AND v_customer.status = 'suspended') THEN
     RETURN jsonb_build_object('status', 'payment_failed');
   END IF;
   v_override := v_org.work_access_mode <> 'auto' AND (v_org.work_access_until IS NULL OR v_org.work_access_until > v_now);
@@ -253,6 +276,7 @@ BEGIN
     RETURN jsonb_build_object('status', 'blocked_by_admin');
   END IF;
 
+  PERFORM public.close_past_workspace_grant(p_org_id, v_actor);
   SELECT * INTO v_active FROM public.workspace_allowances
    WHERE organization_id = p_org_id AND status = 'active' FOR UPDATE;
   IF v_active.id IS NOT NULL AND v_active.kind <> 'goodwill' THEN
@@ -278,16 +302,12 @@ BEGIN
   RETURNING id INTO v_id;
 
   IF NOT v_card THEN
-    -- Nothing from before a card may ever be billed, and the grant is the only limit while it runs.
+    -- With no card, billing has not started: it starts at the card, later. The grant is the only limit while it runs.
+    -- A customer with a card keeps their own monthly limit and auto-charge setting.
     UPDATE public.billing_customers
        SET billing_started_at = NULL, card_added_at = NULL, monthly_spend_limit = NULL, spend_limit_paused_at = NULL,
            spend_warning_sent_at = NULL, auto_charge_enabled = true,
            status = CASE WHEN status = 'suspended' THEN 'active' ELSE status END, updated_at = v_now
-     WHERE organization_id = p_org_id;
-  ELSE
-    UPDATE public.billing_customers
-       SET monthly_spend_limit = NULL, spend_limit_paused_at = NULL, spend_warning_sent_at = NULL,
-           auto_charge_enabled = true, updated_at = v_now
      WHERE organization_id = p_org_id;
   END IF;
 
@@ -305,11 +325,17 @@ BEGIN
          fees_paused_at = NULL,
          billing_cohort = coalesce(billing_cohort, 'new'),
          billing_cycle_anchor = CASE WHEN v_card THEN billing_cycle_anchor ELSE NULL END,
-         dispatch_suspended = CASE WHEN dispatch_suspended_reason IN ('card_required', 'spend_limit_reached', 'billing_setup_required')
+         dispatch_suspended = CASE WHEN (dispatch_suspended_reason IN ('card_required', 'card_removed', 'spend_limit_reached', 'billing_setup_required')
+                                    OR (dispatch_suspended_reason = 'backoffice_manual_block' AND work_access_mode = 'force_block'
+                                        AND starts_with(coalesce(work_access_reason, ''), 'Allowance')))
                                    THEN false ELSE dispatch_suspended END,
-         dispatch_suspended_at = CASE WHEN dispatch_suspended_reason IN ('card_required', 'spend_limit_reached', 'billing_setup_required')
+         dispatch_suspended_at = CASE WHEN (dispatch_suspended_reason IN ('card_required', 'card_removed', 'spend_limit_reached', 'billing_setup_required')
+                                    OR (dispatch_suspended_reason = 'backoffice_manual_block' AND work_access_mode = 'force_block'
+                                        AND starts_with(coalesce(work_access_reason, ''), 'Allowance')))
                                       THEN NULL ELSE dispatch_suspended_at END,
-         dispatch_suspended_reason = CASE WHEN dispatch_suspended_reason IN ('card_required', 'spend_limit_reached', 'billing_setup_required')
+         dispatch_suspended_reason = CASE WHEN (dispatch_suspended_reason IN ('card_required', 'card_removed', 'spend_limit_reached', 'billing_setup_required')
+                                    OR (dispatch_suspended_reason = 'backoffice_manual_block' AND work_access_mode = 'force_block'
+                                        AND starts_with(coalesce(work_access_reason, ''), 'Allowance')))
                                           THEN NULL ELSE dispatch_suspended_reason END
    WHERE id = p_org_id;
 
@@ -375,7 +401,10 @@ CREATE OR REPLACE FUNCTION public.end_workspace_grant(
   p_allowance_id uuid,
   p_status text,
   p_actor text,
-  p_spent_usd numeric DEFAULT NULL
+  p_spent_usd numeric DEFAULT NULL,
+  -- What the caller decided on: an extension in between makes the end stale, and it answers not_running.
+  p_expected_amount numeric DEFAULT NULL,
+  p_expected_expires_at timestamptz DEFAULT NULL
 )
 RETURNS jsonb
 LANGUAGE plpgsql
@@ -387,6 +416,7 @@ DECLARE
   v_org_id text;
   v_row public.workspace_allowances%ROWTYPE;
   v_card boolean;
+  v_locked boolean;
   v_actor text := left(coalesce(nullif(btrim(p_actor), ''), 'system'), 320);
 BEGIN
   IF p_status NOT IN ('spent', 'expired', 'ended') THEN
@@ -395,7 +425,9 @@ BEGIN
   SELECT organization_id INTO v_org_id FROM public.workspace_allowances WHERE id = p_allowance_id;
   PERFORM 1 FROM public.organization WHERE id = v_org_id FOR UPDATE;
   SELECT * INTO v_row FROM public.workspace_allowances WHERE id = p_allowance_id FOR UPDATE;
-  IF NOT FOUND OR v_row.status <> 'active' OR NOT starts_with(v_row.reason, 'Grant: ') THEN
+  IF NOT FOUND OR v_row.status <> 'active' OR NOT starts_with(v_row.reason, 'Grant: ')
+     OR (p_expected_amount IS NOT NULL AND p_expected_amount <> v_row.amount_usd)
+     OR (p_expected_expires_at IS NOT NULL AND abs(extract(epoch FROM p_expected_expires_at - v_row.expires_at)) > 1) THEN
     RETURN jsonb_build_object('status', 'not_running');
   END IF;
   UPDATE public.workspace_allowances
@@ -410,12 +442,19 @@ BEGIN
    WHERE id = v_org_id AND work_access_mode = 'force_allow' AND starts_with(coalesce(work_access_reason, ''), 'Allowance');
   UPDATE public.organization
      SET payment_lock = CASE WHEN v_card THEN NULL
-                             WHEN payment_lock = 'card_required' THEN payment_lock ELSE 'grant_ended' END,
-         payment_locked_at = CASE WHEN v_card THEN NULL ELSE v_now END,
-         payment_lock_by = CASE WHEN v_card THEN NULL ELSE v_actor END
+                             WHEN payment_lock = 'card_required' THEN payment_lock
+                             -- Activated and unlocked meanwhile (staff freed it): not locked again.
+                             WHEN payment_lock IS NULL AND activation_paid_at IS NOT NULL THEN NULL
+                             ELSE 'grant_ended' END,
+         -- With a card they go on as a paying customer.
+         activation_paid_at = CASE WHEN v_card THEN coalesce(activation_paid_at, v_now) ELSE activation_paid_at END
+   WHERE id = v_org_id
+  RETURNING payment_lock IS NOT NULL INTO v_locked;
+  UPDATE public.organization
+     SET payment_locked_at = CASE WHEN v_locked THEN v_now END, payment_lock_by = CASE WHEN v_locked THEN v_actor END
    WHERE id = v_org_id;
   RETURN jsonb_build_object('status', 'ended', 'allowance_id', p_allowance_id, 'organization_id', v_org_id,
-                            'locked', NOT v_card, 'card_on_file', v_card);
+                            'locked', v_locked, 'card_on_file', v_card);
 END;
 $$;
 
@@ -429,20 +468,32 @@ LANGUAGE plpgsql
 SECURITY DEFINER
 SET search_path = public
 AS $$
-DECLARE v_lock text;
+DECLARE
+  v_org public.organization%ROWTYPE;
+  v_grant boolean;
 BEGIN
-  SELECT payment_lock INTO v_lock FROM public.organization WHERE id = p_org_id FOR UPDATE;
-  IF v_lock IS NULL OR NOT public.workspace_card_on_file(p_org_id) THEN
-    RETURN jsonb_build_object('cleared', false, 'payment_lock', v_lock);
+  SELECT * INTO v_org FROM public.organization WHERE id = p_org_id FOR UPDATE;
+  IF v_org.id IS NULL OR NOT public.workspace_card_on_file(p_org_id) THEN
+    RETURN jsonb_build_object('cleared', false, 'payment_lock', v_org.payment_lock);
   END IF;
-  IF v_lock = 'not_paid' THEN
-    RETURN jsonb_build_object('cleared', false, 'payment_lock', v_lock);
+  IF v_org.payment_lock IS NULL THEN
+    -- A card during a Grant that needed no lock still makes them a customer.
+    SELECT EXISTS (SELECT 1 FROM public.workspace_allowances
+                    WHERE organization_id = p_org_id AND status = 'active' AND starts_with(reason, 'Grant: ')) INTO v_grant;
+    IF v_grant THEN
+      UPDATE public.organization SET activation_paid_at = coalesce(activation_paid_at, now()) WHERE id = p_org_id;
+    END IF;
+    RETURN jsonb_build_object('cleared', false, 'payment_lock', NULL);
+  END IF;
+  -- not_paid holds only while nothing was paid: an activated workspace opens with its card.
+  IF v_org.payment_lock = 'not_paid' AND v_org.activation_paid_at IS NULL THEN
+    RETURN jsonb_build_object('cleared', false, 'payment_lock', v_org.payment_lock);
   END IF;
   UPDATE public.organization
      SET payment_lock = NULL, payment_locked_at = NULL, payment_lock_by = NULL,
          activation_paid_at = coalesce(activation_paid_at, now())
    WHERE id = p_org_id;
-  RETURN jsonb_build_object('cleared', true, 'payment_lock', v_lock);
+  RETURN jsonb_build_object('cleared', true, 'payment_lock', v_org.payment_lock);
 END;
 $$;
 
@@ -494,7 +545,7 @@ END;
 $$;
 
 -- Staff lock a workspace that is open without paying. Statuses: locked | already_locked | card_on_file |
--- grant_running | archived | unknown_organization.
+-- grant_running | paying | phone | archived | unknown_organization.
 CREATE OR REPLACE FUNCTION public.lock_unpaid_workspace(p_org_id text, p_actor text)
 RETURNS jsonb
 LANGUAGE plpgsql
@@ -512,6 +563,9 @@ BEGIN
   IF NOT FOUND THEN RETURN jsonb_build_object('status', 'unknown_organization'); END IF;
   IF public.workspace_is_archived(p_org_id) THEN RETURN jsonb_build_object('status', 'archived'); END IF;
   IF public.workspace_card_on_file(p_org_id) THEN RETURN jsonb_build_object('status', 'card_on_file'); END IF;
+  IF v_org.billing_cohort = 'existing' THEN RETURN jsonb_build_object('status', 'paying'); END IF;
+  IF v_org.signup_source = 'mobile' THEN RETURN jsonb_build_object('status', 'phone'); END IF;
+  PERFORM public.close_past_workspace_grant(p_org_id, v_actor);
   IF EXISTS (SELECT 1 FROM public.workspace_allowances
               WHERE organization_id = p_org_id AND status = 'active' AND kind <> 'goodwill') THEN
     RETURN jsonb_build_object('status', 'grant_running');
@@ -520,7 +574,11 @@ BEGIN
   IF v_org.payment_lock IS NOT NULL AND NOT v_override THEN
     RETURN jsonb_build_object('status', 'already_locked', 'payment_lock', v_org.payment_lock);
   END IF;
-  v_lock := CASE WHEN v_org.activation_paid_at IS NULL THEN 'not_paid' ELSE 'card_required' END;
+  -- Someone who was activated or billed here before opens it with a card; the rest were never customers.
+  v_lock := CASE WHEN v_org.activation_paid_at IS NULL
+                      AND NOT EXISTS (SELECT 1 FROM public.billing_customers
+                                       WHERE organization_id = p_org_id AND billing_started_at IS NOT NULL)
+                 THEN 'not_paid' ELSE 'card_required' END;
   UPDATE public.organization
      SET payment_lock = v_lock, payment_locked_at = v_now, payment_lock_by = v_actor,
          work_access_mode = CASE WHEN work_access_mode = 'force_allow' THEN 'auto' ELSE work_access_mode END,
@@ -604,6 +662,7 @@ BEGIN
 
   IF v_reason IS NULL THEN
     SELECT * INTO v_org FROM public.organization WHERE id = p_org_id FOR UPDATE;
+    PERFORM public.close_past_workspace_grant(p_org_id, 'system:package_code');
     v_flag := false;
     -- Archived as the backoffice reads it (app/cs/deletion/exclusion.ts): the deleted marker, the 'archived'
     -- dispatch reason, or an open workspace_deletions request. A workspace that does not exist counts as deleted.
@@ -630,8 +689,10 @@ BEGIN
       v_reason := 'package_pending';
     ELSIF v_row.kind = 'card_only' AND v_org.activation_paid_at IS NOT NULL THEN
       v_reason := 'already_activated';
-    ELSIF v_row.kind <> 'card_only' AND v_org.dispatch_suspended
-          AND v_org.dispatch_suspended_reason IN ('payment_failed', 'card_removed') THEN
+    ELSIF v_org.work_access_mode = 'force_block' AND (v_org.work_access_until IS NULL OR v_org.work_access_until > v_now)
+          AND NOT starts_with(coalesce(v_org.work_access_reason, ''), 'Allowance') THEN
+      v_reason := 'blocked_by_admin';
+    ELSIF v_row.kind <> 'card_only' AND v_org.dispatch_suspended AND v_org.dispatch_suspended_reason = 'payment_failed' THEN
       v_reason := 'payment_failed';
     END IF;
   END IF;
@@ -734,16 +795,17 @@ BEGIN
          payment_lock = CASE WHEN v_card THEN NULL ELSE 'card_required' END,
          payment_locked_at = CASE WHEN v_card THEN NULL ELSE v_until END,
          payment_lock_by = CASE WHEN v_card THEN NULL ELSE 'system:package_code' END,
-         fees_paused_at = CASE WHEN starts_with(coalesce(work_access_reason, ''), 'Allowance') THEN NULL ELSE fees_paused_at END,
-         dispatch_suspended = CASE WHEN dispatch_suspended_reason IN ('card_required', 'spend_limit_reached', 'billing_setup_required')
+         fees_paused_at = CASE WHEN starts_with(coalesce(work_access_reason, ''), 'Allowance')
+                                 OR dispatch_suspended_reason = 'card_removed' THEN NULL ELSE fees_paused_at END,
+         dispatch_suspended = CASE WHEN dispatch_suspended_reason IN ('card_required', 'card_removed', 'spend_limit_reached', 'billing_setup_required')
                                      OR (dispatch_suspended_reason = 'backoffice_manual_block'
                                          AND starts_with(coalesce(work_access_reason, ''), 'Allowance'))
                                    THEN false ELSE dispatch_suspended END,
-         dispatch_suspended_at = CASE WHEN dispatch_suspended_reason IN ('card_required', 'spend_limit_reached', 'billing_setup_required')
+         dispatch_suspended_at = CASE WHEN dispatch_suspended_reason IN ('card_required', 'card_removed', 'spend_limit_reached', 'billing_setup_required')
                                         OR (dispatch_suspended_reason = 'backoffice_manual_block'
                                             AND starts_with(coalesce(work_access_reason, ''), 'Allowance'))
                                       THEN NULL ELSE dispatch_suspended_at END,
-         dispatch_suspended_reason = CASE WHEN dispatch_suspended_reason IN ('card_required', 'spend_limit_reached', 'billing_setup_required')
+         dispatch_suspended_reason = CASE WHEN dispatch_suspended_reason IN ('card_required', 'card_removed', 'spend_limit_reached', 'billing_setup_required')
                                             OR (dispatch_suspended_reason = 'backoffice_manual_block'
                                                 AND starts_with(coalesce(work_access_reason, ''), 'Allowance'))
                                           THEN NULL ELSE dispatch_suspended_reason END
@@ -824,17 +886,18 @@ BEGIN
   -- ended grant or budget left (its block and the paused fees). Any other block keeps its own reason.
   UPDATE public.organization
      SET payment_lock = NULL, payment_locked_at = NULL, payment_lock_by = NULL,
-         fees_paused_at = CASE WHEN work_access_mode = 'force_block' AND starts_with(coalesce(work_access_reason, ''), 'Allowance')
+         fees_paused_at = CASE WHEN (work_access_mode = 'force_block' AND starts_with(coalesce(work_access_reason, ''), 'Allowance'))
+                                    OR dispatch_suspended_reason = 'card_removed'
                                THEN NULL ELSE fees_paused_at END,
-         dispatch_suspended = CASE WHEN dispatch_suspended_reason IN ('card_required', 'billing_setup_required')
+         dispatch_suspended = CASE WHEN dispatch_suspended_reason IN ('card_required', 'card_removed', 'billing_setup_required')
                                      OR (dispatch_suspended_reason = 'backoffice_manual_block' AND work_access_mode = 'force_block'
                                          AND starts_with(coalesce(work_access_reason, ''), 'Allowance'))
                                    THEN false ELSE dispatch_suspended END,
-         dispatch_suspended_at = CASE WHEN dispatch_suspended_reason IN ('card_required', 'billing_setup_required')
+         dispatch_suspended_at = CASE WHEN dispatch_suspended_reason IN ('card_required', 'card_removed', 'billing_setup_required')
                                         OR (dispatch_suspended_reason = 'backoffice_manual_block' AND work_access_mode = 'force_block'
                                             AND starts_with(coalesce(work_access_reason, ''), 'Allowance'))
                                       THEN NULL ELSE dispatch_suspended_at END,
-         dispatch_suspended_reason = CASE WHEN dispatch_suspended_reason IN ('card_required', 'billing_setup_required')
+         dispatch_suspended_reason = CASE WHEN dispatch_suspended_reason IN ('card_required', 'card_removed', 'billing_setup_required')
                                             OR (dispatch_suspended_reason = 'backoffice_manual_block' AND work_access_mode = 'force_block'
                                                 AND starts_with(coalesce(work_access_reason, ''), 'Allowance'))
                                           THEN NULL ELSE dispatch_suspended_reason END,
@@ -954,6 +1017,9 @@ BEGIN
   UPDATE public.organization
      SET payment_lock = 'grant_ended', payment_locked_at = v_row.expires_at, payment_lock_by = 'system:card_removed'
    WHERE id = p_org_id;
+  -- Billing starts again at the next card, never in between.
+  UPDATE public.billing_customers SET billing_started_at = NULL, card_added_at = NULL, updated_at = now()
+   WHERE organization_id = p_org_id AND NOT public.workspace_card_on_file(p_org_id);
   RETURN jsonb_build_object('grant_running', true, 'allowance_id', v_row.id, 'expires_at', v_row.expires_at);
 END;
 $$;
@@ -989,9 +1055,10 @@ BEGIN
   FOREACH f IN ARRAY ARRAY[
     'public.workspace_card_on_file(text)',
     'public.workspace_is_archived(text)',
+    'public.close_past_workspace_grant(text, text)',
     'public.start_workspace_grant(text, numeric, integer, text, text, text, boolean, uuid)',
     'public.extend_workspace_grant(uuid, numeric, integer, text)',
-    'public.end_workspace_grant(uuid, text, text, numeric)',
+    'public.end_workspace_grant(uuid, text, text, numeric, numeric, timestamptz)',
     'public.payment_lock_card_added(text)',
     'public.payment_lock_card_removed(text)',
     'public.activate_with_discount_code(text, text, text, integer)',
