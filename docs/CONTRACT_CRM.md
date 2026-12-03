@@ -729,6 +729,9 @@ Faults F1 and F2 of reads/CRM_CSV_RERUN_ON_STAGE_2026_12_03.md. No signature cha
 - **No import starts beside an undo**: an import made `waiting`, started again, or begun by its job is refused (55000 `undo_under_way`); the job waits. Deals of an import being undone do not count as there.
 - `crm_import_deals`: more keys of a row: `row`, `own_id`, `sellton_id`, `person_named`; `crm_imports.file_sha256`, `crm_external_ids.own_id`, `crm_import_repeats` (import, key, deal: which deal a row was the repeat of). **One rule for closed deals. A row is a repeat only when** (i) it carries the id of a Sellton deal of the workspace; (ii) the same row of the same bytes was imported before and that deal is still there (these two: `deal_already_there`, open rows too); or (iii) everything the row says is equal to a deal that is there: own id (if either has one), company, main person, name, amount, currency, won or lost, UTC day and pipeline (`closed_deal_exists`). A deal stands for one row of an import. A row without a name or a close date, or whose person could not be found, says too little for (iii) and is made. **Nothing else skips a closed row**: an equal own id with anything else different is made and answered with the deal it looks like (`existing_deal_id` with `created` true; the list of rows names it), different own ids are two deals. The open-deal rule is 485's. Two rows of one call with one key: `same_key_in_file`. A `sellton_id` that is no UUID fails its row (`bad_sellton_id`). A row that meets 40P01, 40001 or 55P03 fails the page, which the job tries again. The job takes a closed row's expected close date for its close day when it has no close date and that day has been; rows with no day or no name are counted in `crm_imports.counts.closed_without_day` and in the app's preview. Proof: `tests/crm-import-repeats-random.sql`.
 
+### 9.17 The undo of a file that was imported twice (519, 2026-12-03)
+Finding N1 of reads/CRM_IMPORT_UNDO_ON_STAGE_2026_12_03.md. A deal that a row of another import was the repeat of is kept by an undo only when that import is of another file: an import of the same bytes (`file_sha256`) does not keep it, so the first of two imports of one file can be undone, in either order, and the second then has nothing to take back. Not known bytes keep it. `counts.undo.also_imported` (only when it is not 0): how many of the kept records are also in another import, by such a row or by another import's own link.
+
 ## 10. Hooks between lanes (plan 10.1)
 | Hook | From | To | Shape |
 |---|---|---|---|
@@ -787,6 +790,7 @@ Customer words (COPY.md), the model prompts (template files), secrets (server en
 | 515 | CSV fixes | a failed import, its restart and undo, file links of deleted records (9.14) |
 | 517 | imported companies | `crm_restore_imported_companies` (9.15) |
 | 518 | CSV fixes | the undo at any size, indexes for deletes, closed deals once (9.16) |
+| 519 | CSV fixes | the undo of a file that was imported twice (9.17) |
 | 509 to 519 | spare (DB) | lane DB's range from 2026-12-02 (main session); 480 to 499 stay lane I's |
 | 512 | lane C, C1 | `move_crm_deal_to_pipeline`, `crm_open_deal_links`, `crm_linked_to_connection` (5.9) |
 | 513 | lane C, C2 and C3 | `pipelines.mode`, the follow-up start, the needs-attention list (6.6) |
