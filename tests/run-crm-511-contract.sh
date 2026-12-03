@@ -46,6 +46,7 @@ CORE=(
   migrations/next-release/508_crm-opt-out-addresses.sql
   migrations/next-release/510_crm-app-fixes.sql
   migrations/next-release/512_crm-move-deal-pipeline.sql
+  migrations/next-release/515_crm-file-import-recovery.sql
   tests/fixtures/crm-timeline-bootstrap.sql
   migrations/next-release/511_crm-schedule-timeline-fields.sql
 )
@@ -55,6 +56,10 @@ SUITES=(
   tests/crm-schedule-scale.sql
   tests/crm-timeline-fields-contract.sql
   tests/crm-timeline-fields-scale.sql
+  tests/crm-timeline-privacy-contract.sql
+  tests/crm-timeline-privacy-random.sql
+  tests/crm-timeline-privacy-scale.sql
+  tests/crm-timeline-privacy-locks.sql
   tests/crm-task-sweep-locks.sql
   tests/crm-pipedrive-outbox-webhooks-contract.sql
   tests/crm-connector-pull-contract.sql

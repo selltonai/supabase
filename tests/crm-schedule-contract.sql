@@ -1,5 +1,6 @@
--- Disposable database only, after 480 to 482, 501 to 505 and 511. Rolled back.
--- docs/CONTRACT_CRM.md 9.14 (511): crm_schedule_due and the id list of a reconcile.
+-- Disposable database only, after 480 to 482, 501 to 505 and 511. Rolled back. Never together with 514: its cron would queue what
+-- this suite counts.
+-- docs/CONTRACT_CRM.md 9.15 (511): crm_schedule_due and the id list of a reconcile.
 BEGIN;
 SET LOCAL TIME ZONE 'UTC';
 INSERT INTO organization(id) VALUES ('sc-a'), ('sc-b') ON CONFLICT DO NOTHING;
@@ -264,7 +265,7 @@ END $$;
 -- the id list of a reconcile
 DO $$
 DECLARE
-  o text := 'sc-b'; c uuid := (SELECT connection_id FROM crm_sync_schedule WHERE organization_id = 'sc-b'); run uuid; a jsonb; n integer;
+  o text := 'sc-b'; c uuid := (SELECT connection_id FROM crm_sync_schedule WHERE organization_id = 'sc-b'); run uuid; a jsonb; n integer; nth integer := 0;
 BEGIN
   INSERT INTO crm_external_ids (organization_id, connection_id, object, sellton_id, remote_id, created_at)
   SELECT o, c, 'person', gen_random_uuid(), 'p' || i, now() - interval '1 day' FROM generate_series(1, 100) i;
@@ -275,7 +276,7 @@ BEGIN
   -- p99 was read by a poll since the run began; p100 is gone
   UPDATE crm_external_ids SET remote_read_at = now() WHERE connection_id = c AND remote_id = 'p99';
   a := crm_reconcile_end(o, c, run, 'person', 0.02);
-  PERFORM pg_temp.eq('gone', a, '{"linked": 100, "missing": 1, "marked": 1, "stopped": false, "remote_ids": []}'::jsonb);
+  PERFORM pg_temp.eq('gone', a, '{"linked": 100, "missing": 1, "marked": 1, "stopped": false, "remote_ids": [], "more": false}'::jsonb);
   PERFORM pg_temp.eq('the one', (SELECT string_agg(remote_id, ',') FROM crm_external_ids WHERE connection_id = c AND remote_deleted_at IS NOT NULL), 'p100');
   PERFORM pg_temp.eq('listed', (SELECT count(*) FROM crm_sync_issues WHERE connection_id = c AND kind = 'remote_deleted'), 1::bigint);
   -- a worker that died after the end asks again, with its last page only: the list is still whole
@@ -321,12 +322,35 @@ BEGIN
   INSERT INTO crm_external_ids (organization_id, connection_id, object, sellton_id, remote_id, created_at) VALUES (o, c, 'company', gen_random_uuid(), 'k2', now());
   PERFORM crm_reconcile_page(o, c, run, 'company', ARRAY['k1']);
   PERFORM pg_temp.eq('made since', crm_reconcile_end(o, c, run, 'company')->>'missing', '0');
-  -- notes: named, not marked, no line for each
+  -- in parts: each call marks so many and says whether there are more
+  INSERT INTO crm_external_ids (organization_id, connection_id, object, sellton_id, remote_id, created_at)
+  SELECT o, c, 'company', gen_random_uuid(), 'm' || i, now() - interval '1 day' FROM generate_series(1, 400) i;
+  PERFORM crm_reconcile_page(o, c, run, 'company', ARRAY(SELECT 'm' || i FROM generate_series(6, 400) i));
+  FOREACH n IN ARRAY ARRAY[2, 2, 1, 0] LOOP
+    a := crm_reconcile_end(o, c, run, 'company', 0.02, 1, 2);
+    PERFORM pg_temp.eq('a part', (a->>'marked') || COALESCE(a->>'more', 'false'), n || CASE WHEN n = 2 THEN 'true' ELSE 'false' END);
+  END LOOP;
+  -- notes: named when two lists in a row have missed it, not marked, no line for each; without a floor: one of three stops it
   INSERT INTO crm_external_ids (organization_id, connection_id, object, sellton_id, remote_id, created_at)
   SELECT o, c, 'note', gen_random_uuid(), 'n' || i, now() - interval '1 day' FROM generate_series(1, 3) i;
   PERFORM crm_reconcile_page(o, c, run, 'note', ARRAY['n1', 'n2']);
-  a := crm_reconcile_end(o, c, run, 'note');
-  PERFORM pg_temp.eq('a note', a, '{"linked": 3, "missing": 1, "marked": 0, "stopped": false, "remote_ids": ["n3"]}'::jsonb);
+  PERFORM pg_temp.eq('one of three', (crm_reconcile_end(o, c, run, 'note')->>'stopped')::boolean, true);
+  DELETE FROM crm_sync_issues WHERE connection_id = c AND object = 'note';
+  INSERT INTO crm_external_ids (organization_id, connection_id, object, sellton_id, remote_id, created_at)
+  SELECT o, c, 'note', gen_random_uuid(), 'n' || i, now() - interval '1 day' FROM generate_series(4, 100) i;
+  PERFORM crm_reconcile_page(o, c, run, 'note', ARRAY(SELECT 'n' || i FROM generate_series(1, 99) i));
+  FOR n IN 1..2 LOOP   -- the same list asked again is one list
+    a := crm_reconcile_end(o, c, run, 'note');
+    PERFORM pg_temp.eq('missed once', a, '{"linked": 100, "missing": 1, "marked": 0, "stopped": false, "remote_ids": []}'::jsonb);
+  END LOOP;
+  FOREACH n IN ARRAY ARRAY[100, 99, 99] LOOP   -- held by the next: not missed; then twice in a row
+    UPDATE crm_sync_runs SET status = 'done', finished_at = now() WHERE id = run;
+    INSERT INTO crm_sync_runs (organization_id, connection_id, mode, objects, started_at) VALUES (o, c, 'reconcile', '{note}', now() - interval '1 hour') RETURNING id INTO run;
+    PERFORM crm_reconcile_page(o, c, run, 'note', ARRAY(SELECT 'n' || i FROM generate_series(1, n) i));
+    a := crm_reconcile_end(o, c, run, 'note');
+    nth := nth + 1;
+    PERFORM pg_temp.eq('week ' || nth, a->'remote_ids', CASE WHEN nth = 3 THEN '["n100"]'::jsonb ELSE '[]'::jsonb END);
+  END LOOP;
   IF EXISTS (SELECT 1 FROM crm_external_ids WHERE connection_id = c AND object = 'note' AND remote_deleted_at IS NOT NULL)
      OR EXISTS (SELECT 1 FROM crm_sync_issues WHERE connection_id = c AND object = 'note') THEN RAISE EXCEPTION 'marked'; END IF;
   UPDATE crm_sync_runs SET status = 'done', finished_at = now() WHERE id = run;
