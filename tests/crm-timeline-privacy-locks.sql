@@ -40,7 +40,7 @@ BEGIN
   v := jsonb_build_object('key', p_key, 'names', to_jsonb(p_names), 'title', 'T', 'content', w, 'deal_id', d, 'contact_id', p, 'company_id', k);
   IF p_task THEN
     v := v || jsonb_build_object('deal_id', NULL, 'contact_id', NULL, 'company_id', NULL, 'task', jsonb_build_object('title', w,
-      'description', w, 'assigned_to_user_id', 'tp-u1', 'deal_id', d, 'contact_id', p, 'company_id', k));
+      'description', w, 'due_at', '2026-12-09', 'assigned_to_user_id', 'tp-u1', 'deal_id', d, 'contact_id', p, 'company_id', k));
   END IF;
   SELECT * INTO r FROM crm_sync_timeline('tp-a', pg_temp.id('c'), p_object, jsonb_build_array(v),
     COALESCE(p_choice, (SELECT settings FROM crm_connections WHERE id = pg_temp.id('c'))));
@@ -62,6 +62,10 @@ CREATE FUNCTION pg_temp.words(p_object text, p_key text) RETURNS integer LANGUAG
 $$;
 CREATE FUNCTION pg_temp.asked(p_object text) RETURNS text LANGUAGE sql AS $$
   SELECT COALESCE(string_agg(q, ',' ORDER BY q), '') FROM crm_timeline_asked('tp-a', pg_temp.id('c'), p_object, 200) q
+$$;
+-- asked for, and answered once
+CREATE FUNCTION pg_temp.tried(p_object text) RETURNS integer LANGUAGE sql AS $$
+  SELECT crm_timeline_answered('tp-a', pg_temp.id('c'), p_object, ARRAY(SELECT q FROM crm_timeline_asked('tp-a', pg_temp.id('c'), p_object, 200) q), '{}')
 $$;
 
 SELECT pg_temp.make();
@@ -94,6 +98,121 @@ COMMIT;
 SELECT * FROM dblink_get_result('other') AS t(s text);
 SELECT * FROM dblink_get_result('other') AS t(s text);
 SELECT pg_temp.eq('off', pg_temp.words('note', 'n4'), 0);
+
+-- a person deletes a contact, a deal or a company while a row on it is written: both come through, nobody is a deadlock's victim
+UPDATE crm_external_ids SET private_remote_at = NULL, remote_deleted_at = NULL, tombstoned_at = NULL WHERE connection_id = pg_temp.id('c');
+SELECT dblink_connect('third', format('host=%s dbname=%s user=%s', split_part(current_setting('unix_socket_directories'), ',', 1),
+                                       current_database(), current_user));
+CREATE FUNCTION pg_temp.row_of(p_key text, p_n integer) RETURNS text LANGUAGE sql AS $$
+  SELECT format('SELECT (crm_sync_timeline(''tp-a'', %L, ''note'', %L, ''{}'')).skip_reason', pg_temp.id('c'), jsonb_build_array(
+    jsonb_build_object('key', p_key || 'x', 'names', jsonb_build_array('deal:1'), 'title', 'T', 'content', 'x', 'deal_id', pg_temp.of('deal', 1)),
+    jsonb_build_object('key', p_key, 'names', jsonb_build_array('deal:' || p_n, 'person:' || p_n, 'company:' || p_n), 'title', 'T', 'content', 'words-note-' || p_key || '.',
+      'deal_id', pg_temp.of('deal', p_n), 'contact_id', pg_temp.of('person', p_n), 'company_id', pg_temp.of('company', p_n)))::text)
+$$;
+INSERT INTO pg_temp.world SELECT k, 2 + i, gen_random_uuid() FROM unnest(ARRAY['person', 'company', 'deal']) k, generate_series(1, 3) i;
+INSERT INTO companies (id, organization_id, name) SELECT sellton_id, 'tp-a', 'Company ' || n FROM pg_temp.world WHERE kind = 'company' AND n > 2;
+INSERT INTO contacts (id, organization_id, name) SELECT sellton_id, 'tp-a', 'Person ' || n FROM pg_temp.world WHERE kind = 'person' AND n > 2;
+UPDATE pg_temp.world w SET sellton_id = k.deal_id FROM pg_temp.world co, pg_temp.ids, deals d1,
+  LATERAL crm_sync_deals('tp-a', pg_temp.ids.id, NULL, jsonb_build_array(jsonb_build_object('key', co.n::text, 'company_id', co.sellton_id, 'contact_ids', '[]'::jsonb, 'pipeline_id', d1.pipeline_id, 'pipeline_stage_id', d1.pipeline_stage_id, 'name', 'Deal ' || co.n, 'status', 'open'))) k
+ WHERE w.kind = 'deal' AND w.n = co.n AND co.kind = 'company' AND co.n > 2 AND d1.id = pg_temp.of('deal', 1);
+INSERT INTO crm_external_ids (organization_id, connection_id, object, sellton_id, remote_id) SELECT 'tp-a', pg_temp.id('c'), kind, sellton_id, n::text FROM pg_temp.world WHERE n > 2 ON CONFLICT DO NOTHING;
+CREATE FUNCTION pg_temp.deletes(p_table text, p_kind text, p_n integer) RETURNS void LANGUAGE plpgsql AS $$
+DECLARE v text;
+BEGIN
+  -- the delete first, the writer meets it
+  PERFORM dblink_exec('other', 'BEGIN');
+  PERFORM dblink_exec('other', format('DELETE FROM %I WHERE id = %L', p_table, pg_temp.of(p_kind, p_n)));
+  PERFORM dblink_send_query('third', pg_temp.row_of('d' || p_n, p_n));
+  PERFORM pg_sleep(0.4);
+  PERFORM pg_temp.eq(p_table || ': the writer waits', dblink_is_busy('third'), 1);
+  PERFORM dblink_exec('other', 'COMMIT');
+  SELECT string_agg(COALESCE(t.s, '-'), ' ') INTO v FROM dblink_get_result('third') AS t(s text);
+  PERFORM * FROM dblink_get_result('third') AS t(s text);
+  PERFORM pg_temp.eq(p_table || ': written after it', v, '- parent_not_pulled');
+END $$;
+SELECT dblink_exec('other', 'SET deadlock_timeout = ''100ms'''), dblink_exec('third', 'SET deadlock_timeout = ''100ms''');
+SELECT pg_temp.deletes('contacts', 'person', 3);
+SELECT pg_temp.deletes('deals', 'deal', 4);
+SELECT pg_temp.deletes('companies', 'company', 5);
+CREATE FUNCTION pg_temp.beside(p_what text, p_sql text, p_row text) RETURNS text LANGUAGE plpgsql AS $$
+DECLARE v text;
+BEGIN
+  PERFORM dblink_exec('other', 'BEGIN');
+  PERFORM * FROM dblink('other', p_sql) AS t(s text);
+  PERFORM dblink_send_query('third', p_row);
+  PERFORM pg_sleep(0.4);
+  PERFORM dblink_exec('other', 'COMMIT');
+  SELECT string_agg(COALESCE(t.s, '-'), ' ') INTO v FROM dblink_get_result('third', false) AS t(s text);
+  PERFORM * FROM dblink_get_result('third', false) AS t(s text);
+  RETURN COALESCE(v, dblink_error_message('third'));
+END $$;
+-- a company without a deal
+INSERT INTO companies (id, organization_id, name) VALUES ('00000000-0000-4000-8000-0000000000c6', 'tp-a', 'Alone');
+INSERT INTO crm_external_ids (organization_id, connection_id, object, sellton_id, remote_id) VALUES ('tp-a', pg_temp.id('c'), 'company', '00000000-0000-4000-8000-0000000000c6', '6');
+SELECT pg_temp.eq('a company alone', pg_temp.beside('company', 'DELETE FROM companies WHERE id = ''00000000-0000-4000-8000-0000000000c6'' RETURNING name', format(
+  'SELECT (crm_sync_timeline(''tp-a'', %L, ''note'', %L, ''{}'')).skip_reason', pg_temp.id('c'), jsonb_build_array(
+    jsonb_build_object('key', 'd6', 'names', '["company:6"]'::jsonb, 'content', 'words-note-d6.', 'company_id', '00000000-0000-4000-8000-0000000000c6')))), 'parent_not_pulled');
+SELECT pg_temp.eq('none of them', pg_temp.words('note', 'd3') + pg_temp.words('note', 'd4') + pg_temp.words('note', 'd5'), 0);
+
+-- the writer first: the delete waits for the end of it and takes it off
+BEGIN;
+SELECT pg_temp.eq('written', pg_temp.put('note', 'e1', ARRAY['deal:2', 'person:2']), NULL);
+SELECT dblink_send_query('other', format('DELETE FROM contacts WHERE id = %L', pg_temp.of('person', 2)));
+SELECT pg_sleep(0.3);
+COMMIT;
+SELECT * FROM dblink_get_result('other') AS t(s text);
+SELECT * FROM dblink_get_result('other') AS t(s text);
+SELECT pg_temp.eq('off', pg_temp.words('note', 'e1'), 0);
+
+-- somebody takes off, and holds the lock: a person's delete never waits for it, and what it left is taken off by whoever comes next
+SELECT pg_temp.eq('written', pg_temp.put('note', 'f1', ARRAY['deal:1', 'company:1']), NULL);
+BEGIN;
+SELECT crm_timeline_lock(pg_temp.id('c'));
+SET LOCAL lock_timeout = '3s';
+SELECT dblink_exec('other', 'SET statement_timeout = ''3s''');
+SELECT dblink_exec('other', format('UPDATE crm_external_ids SET tombstoned_at = now() WHERE connection_id = %L AND object = ''company'' AND remote_id = ''1''', pg_temp.id('c')));
+COMMIT;
+SELECT pg_temp.eq('left', (SELECT string_agg(named, ',') FROM crm_timeline_due), 'company:1');
+SELECT purge_crm_remote_fields();
+SELECT pg_temp.eq('off', pg_temp.words('note', 'f1')::bigint + (SELECT count(*) FROM crm_timeline_due), 0::bigint);
+
+-- the connection is closed, its choice changed or its maps saved, while a row is written
+UPDATE crm_external_ids SET tombstoned_at = NULL WHERE connection_id = pg_temp.id('c') AND object IN ('deal', 'person', 'company') AND remote_id IN ('1', '2');
+SELECT pg_temp.eq('the choice', pg_temp.beside('choice', format('WITH l AS (SELECT id FROM crm_connections WHERE id = %L FOR UPDATE) UPDATE crm_connections c SET settings = c.settings || ''{"pull_filter_remote_id": "9"}'' FROM l WHERE c.id = l.id RETURNING c.status', pg_temp.id('c')), format(
+  'SELECT (crm_sync_timeline(''tp-a'', %L, ''note'', %L, ''{}'')).skip_reason', pg_temp.id('c'), jsonb_build_array(jsonb_build_object('key', 'h0', 'names', '["deal:1"]'::jsonb, 'content', 'words-note-h0.', 'deal_id', pg_temp.of('deal', 1))))), 'parent_not_pulled');
+UPDATE crm_connections SET settings = '{}' WHERE id = pg_temp.id('c');
+SELECT pg_temp.eq('maps', pg_temp.beside('maps', format('SELECT id::text FROM crm_connections WHERE id = %L FOR UPDATE', pg_temp.id('c')), format(
+  'SELECT (crm_sync_timeline(''tp-a'', %L, ''note'', %L, ''{}'')).skip_reason', pg_temp.id('c'), jsonb_build_array(jsonb_build_object('key', 'h1', 'names', '["deal:1"]'::jsonb, 'content', 'words-note-h1.', 'deal_id', pg_temp.of('deal', 1))))), '-');
+SELECT pg_temp.eq('written', pg_temp.words('note', 'h1'), 1);
+-- merged there (506) beside it: the note that names the record that went is off and asked for, the writer comes through
+SELECT pg_temp.eq('merged beside it', pg_temp.beside('merge', format('SELECT crm_move_link(''tp-a'', %L, NULL, ''deal'', ''1'', ''2'')', pg_temp.id('c')), format(
+  'SELECT (crm_sync_timeline(''tp-a'', %L, ''note'', %L, ''{}'')).skip_reason', pg_temp.id('c'), jsonb_build_array(jsonb_build_object('key', 'h2', 'names', '["deal:1"]'::jsonb, 'content', 'words-note-h2.', 'deal_id', pg_temp.of('deal', 1))))), '-');
+SELECT pg_temp.eq('off', pg_temp.words('note', 'h1') + pg_temp.words('note', 'h2'), 0);
+SELECT pg_temp.eq('and asked for', (SELECT string_agg(remote_id, ',' ORDER BY remote_id) FROM crm_timeline_items WHERE ask AND remote_id IN ('h1', 'h2')), 'h1,h2');
+-- the writer holds the lock, the merge waits for its end
+BEGIN;
+SELECT pg_temp.eq('written', pg_temp.put('note', 'h3', ARRAY['deal:2']), NULL);
+SELECT dblink_send_query('other', format('SELECT crm_move_link(''tp-a'', %L, NULL, ''deal'', ''2'', ''4'')', pg_temp.id('c')));
+SELECT pg_sleep(0.3);
+COMMIT;
+SELECT * FROM dblink_get_result('other') AS t(s text);
+SELECT * FROM dblink_get_result('other') AS t(s text);
+SELECT pg_temp.eq('off and asked for', pg_temp.words('note', 'h3') || (SELECT ask::text FROM crm_timeline_items WHERE remote_id = 'h3'), '0true');
+
+-- one person linked to two connections, taken off in two sessions the other way round: neither waits for the other
+INSERT INTO crm_providers (provider, display_name, is_crm) VALUES ('zed_crm', 'Zed CRM', true);
+INSERT INTO crm_connections (organization_id, provider, status, auth_type) VALUES ('tp-a', 'zed_crm', 'active', 'oauth');
+INSERT INTO crm_external_ids (organization_id, connection_id, object, sellton_id, remote_id)
+SELECT 'tp-a', c.id, 'person', gen_random_uuid(), 'two' || n FROM crm_connections c, generate_series(1, 2) n WHERE c.organization_id = 'tp-a';
+CREATE FUNCTION pg_temp.tomb(p_provider text, p_ref text) RETURNS text LANGUAGE sql AS $$
+  SELECT format('UPDATE crm_external_ids SET tombstoned_at = now() WHERE connection_id = %L AND remote_id = %L', c.id, p_ref) FROM crm_connections c WHERE c.organization_id = 'tp-a' AND c.provider = p_provider
+$$;
+SELECT dblink_exec('other', 'SET statement_timeout = ''5s'''), dblink_exec('third', 'SET statement_timeout = ''5s''');
+SELECT dblink_exec('other', 'BEGIN; SET CONSTRAINTS ALL IMMEDIATE'), dblink_exec('third', 'BEGIN; SET CONSTRAINTS ALL IMMEDIATE');
+SELECT dblink_exec('other', pg_temp.tomb('acme_crm', 'two1')), dblink_exec('third', pg_temp.tomb('zed_crm', 'two2'));
+SELECT dblink_exec('other', pg_temp.tomb('zed_crm', 'two1')), dblink_exec('third', pg_temp.tomb('acme_crm', 'two2'));
+SELECT dblink_exec('other', 'COMMIT'), dblink_exec('third', 'COMMIT');
+SELECT pg_temp.eq('two each', (SELECT count(*) FROM crm_external_ids WHERE remote_id LIKE 'two%' AND tombstoned_at IS NOT NULL), 4::bigint);
 
 -- the role's own limit: the change is short, its commit has its own time
 SELECT dblink_exec('other', 'SET statement_timeout = ''400ms''');
