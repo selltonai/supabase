@@ -15,7 +15,7 @@
 --            4. crm_save_connection_maps and crm_set_user_pairs: what the screen saves in one go is saved whole or not at all.
 -- Projects:  selltonai-database/supabase (owner); selltonai api/crm-connect (calls 1 to 4); selltonai-modal crm_connect
 --            (runs the job of 3: webhook_process with action unregister and closing true, also when disconnected).
--- Contract:  Additive. No function of an earlier migration is changed. docs/CONTRACT_CRM.md 9.12.
+-- Contract:  Additive. No function of an earlier migration is changed. docs/CONTRACT_CRM.md 9.13.
 -- Depends:   480, 481, 501, 502, 505, 506. Merged after 506 to 509.
 -- Rollback:  rollback/510_crm-app-fixes.rollback.sql
 -- ============================================================
@@ -113,9 +113,15 @@ BEGIN
   END IF;
   PERFORM public.crm_connection_of(p_organization_id, p_connection_id);
   SELECT count(*) INTO v_unread FROM (
-    SELECT 1 FROM public.crm_webhook_events e
-     WHERE e.connection_id = p_connection_id AND e.processed_at IS NULL AND e.object IS NULL
-     LIMIT public.crm_webhook_unread_limit()) u;
+    (SELECT 1 FROM public.crm_webhook_events e
+      WHERE e.connection_id = p_connection_id AND e.processed_at IS NULL AND e.object IS NULL
+      LIMIT public.crm_webhook_unread_limit())
+    UNION ALL
+    -- one too large to keep is ended as it is stored: it counts for a day, else there would be no limit for them
+    (SELECT 1 FROM public.crm_webhook_events e
+      WHERE e.organization_id = p_organization_id AND e.connection_id = p_connection_id
+        AND e.received_at > now() - interval '24 hours' AND e.error_code = 'raw_too_large'
+      LIMIT public.crm_webhook_unread_limit())) u;
   IF v_unread >= public.crm_webhook_unread_limit() THEN
     RAISE EXCEPTION 'crm_receive_webhook: too many unread deliveries' USING ERRCODE = '54000', DETAIL = 'too_many_unread';
   END IF;
@@ -135,7 +141,9 @@ COMMENT ON COLUMN public.crm_connections.closing_until IS
 CREATE INDEX IF NOT EXISTS idx_crm_connections_closing
   ON public.crm_connections (closing_until) WHERE closing_until IS NOT NULL;
 
--- Answers {closing: the sign-in is kept for the unregister job, job_id}. A job that is making webhooks now ends within 10
+-- Answers {closing: the sign-in is kept for the unregister job, job_id}. A connection that needs a new sign-in: here its
+-- secrets are cleared at once, for no job could sign in; there its webhooks stay, named in the settings, answered 410, and
+-- made anew by the next connect of the same account. A job that is making webhooks now ends within 10
 -- minutes (a worker's whole time); the unregister waits for that.
 CREATE OR REPLACE FUNCTION public.crm_close_connection(
   p_organization_id text,
@@ -170,7 +178,9 @@ BEGIN
         p_organization_id, 'webhook_process',
         jsonb_build_object('source', 'crm_connect', 'connection_id', p_connection_id, 'workspace_id', p_organization_id,
                            'action', 'unregister', 'closing', true),
-        'webhook_close:' || p_connection_id::text,
+        -- the moment of this close: a connection that came back while its unregister job ran, and is closed again, must not
+        -- be given that job, which may have left the webhooks as they are
+        format('webhook_close:%s:%s', p_connection_id, (extract(epoch FROM clock_timestamp()) * 1000000)::bigint),
         CASE WHEN v_making THEN now() + interval '10 minutes' ELSE now() END) j;
     EXCEPTION WHEN OTHERS THEN
       -- a job that cannot be queued never holds up a disconnect

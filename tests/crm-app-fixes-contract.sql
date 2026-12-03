@@ -1,5 +1,5 @@
 -- Disposable database only, after 480 to 483 and 501 to 510. Rolled back.
--- docs/CONTRACT_CRM.md 9.12 (510): the one-time state of a sign-in, the limit of unread deliveries, the closing of a
+-- docs/CONTRACT_CRM.md 9.13 (510): the one-time state of a sign-in, the limit of unread deliveries, the closing of a
 -- connection, maps and pairs saved whole or not at all, rights.
 BEGIN;
 SET LOCAL TIME ZONE 'UTC';
@@ -71,7 +71,9 @@ BEGIN
   IF v <> '{"content-type":"application/json"}' THEN RAISE EXCEPTION 'headers: %', v; END IF;
   INSERT INTO crm_webhook_events (organization_id, connection_id, event_id, raw, headers)
     SELECT a, c.id, 'raw:' || g, '{}', '{}' FROM generate_series(1, crm_webhook_unread_limit() - 2) g;
-  -- events the engine read do not count, nor do ended deliveries
+  -- events the engine read do not count, nor do ended deliveries, nor what was too large long ago
+  INSERT INTO crm_webhook_events (organization_id, connection_id, event_id, processed_at, outcome, error_code, received_at)
+    SELECT a, c.id, 'raw:old' || g, now(), 'ignored', 'raw_too_large', now() - interval '25 hours' FROM generate_series(1, 50) g;
   INSERT INTO crm_webhook_events (organization_id, connection_id, event_id, object, action, remote_id)
     SELECT a, c.id, 'evt:' || g, 'deal', 'change', g::text FROM generate_series(1, 50) g;
   INSERT INTO crm_webhook_events (organization_id, connection_id, event_id, processed_at, outcome)
@@ -87,6 +89,16 @@ BEGIN
   -- the engine itself still stores
   v := crm_store_webhook_events(a, c.id, '[{"event_id":"evt:new","object":"deal","action":"change","remote_id":"9"}]');
   IF (v->>'stored')::int <> 1 THEN RAISE EXCEPTION 'the engine is limited: %', v; END IF;
+  -- one too large to keep counts as well, and is refused over the limit
+  UPDATE crm_webhook_events SET processed_at = now(), outcome = 'parsed' WHERE connection_id = c.id AND event_id = 'raw:6';
+  v := crm_receive_webhook(a, c.id, repeat('x', 262145), NULL);
+  SELECT count(*) INTO n FROM crm_webhook_events WHERE connection_id = c.id AND error_code = 'raw_too_large' AND received_at > now() - interval '1 hour';
+  IF n <> 1 THEN RAISE EXCEPTION 'too large: % %', v, n; END IF;
+  BEGIN
+    PERFORM crm_receive_webhook(a, c.id, repeat('x', 262145), NULL);
+    RAISE EXCEPTION 'one too large was stored over the limit';
+  EXCEPTION WHEN SQLSTATE '54000' THEN NULL;
+  END;
   -- read ones make room
   UPDATE crm_webhook_events SET processed_at = now(), outcome = 'parsed' WHERE connection_id = c.id AND event_id = 'raw:5';
   PERFORM crm_receive_webhook(a, c.id, '{}', NULL);
@@ -108,7 +120,7 @@ BEGIN
   INSERT INTO crm_jobs (organization_id, kind, payload, dedupe_key) VALUES (a, 'sync_run', jsonb_build_object('connection_id', c.id), 'sync_run:' || c.id);
   v := crm_close_connection(a, c.id, 'af-u1');
   SELECT * INTO c FROM crm_connections WHERE id = c.id;
-  SELECT * INTO j FROM crm_jobs WHERE organization_id = a AND dedupe_key = 'webhook_close:' || c.id;
+  SELECT * INTO j FROM crm_jobs WHERE organization_id = a AND dedupe_key LIKE 'webhook_close:' || c.id || ':%';
   IF v <> jsonb_build_object('closing', true, 'job_id', j.id) OR c.status <> 'disconnected' OR c.secret_ciphertext IS NULL
      OR c.closing_job_id <> j.id OR c.closing_until NOT BETWEEN now() + interval '23 hours' AND now() + interval '24 hours'
      OR c.settings->>'disconnected_by' <> 'af-u1' THEN RAISE EXCEPTION 'closing: % %', v, c; END IF;
@@ -152,6 +164,23 @@ BEGIN
   SELECT count(*) INTO n FROM crm_connections WHERE id = c.id AND secret_ciphertext IS NOT NULL;
   IF n <> 1 THEN RAISE EXCEPTION 'an open connection lost its sign-in'; END IF;
 
+  -- it came back while the job ran, and is closed again: a job of its own, and the sign-in waits for that one
+  v := crm_close_connection(a, c.id, 'af-u1');
+  UPDATE crm_jobs SET status = 'running' WHERE id = (v->>'job_id')::uuid;
+  c := crm_connect(a, 'acme_crm', '1', 'api_token', '{}', 'af-u1');
+  SELECT count(*) INTO n FROM crm_jobs WHERE id = (v->>'job_id')::uuid AND status = 'running';
+  IF n <> 1 THEN RAISE EXCEPTION 'a running job was ended'; END IF;
+  PERFORM pg_sleep(0.002);
+  v_text := crm_close_connection(a, c.id, 'af-u1')->>'job_id';
+  SELECT * INTO j FROM crm_jobs WHERE id = v_text::uuid;
+  IF j.id IS NULL OR j.id = (v->>'job_id')::uuid OR j.status <> 'waiting' THEN RAISE EXCEPTION 'closed again with the old job: %', j; END IF;
+  UPDATE crm_jobs SET status = 'done' WHERE id = (v->>'job_id')::uuid;
+  IF crm_sweep_closing() <> 0 THEN RAISE EXCEPTION 'cleared before the second job ended'; END IF;
+  UPDATE crm_jobs SET status = 'done' WHERE id = j.id;
+  IF crm_sweep_closing() <> 1 THEN RAISE EXCEPTION 'not cleared after the second job'; END IF;
+  c := crm_connect(a, 'acme_crm', '1', 'api_token', '{}', 'af-u1');
+  PERFORM crm_set_connection_secret(a, c.id, 'v1:AAAA:CCDD', NULL);
+
   -- webhooks in the making: the unregister waits for a worker's whole time
   UPDATE crm_connections SET settings = settings - 'webhook_ids' - 'webhook_url' WHERE id = c.id;
   INSERT INTO crm_jobs (organization_id, kind, payload, dedupe_key, status) VALUES (a, 'webhook_process', jsonb_build_object('connection_id', c.id, 'action', 'register'), 'webhook_setup:' || c.id, 'running');
@@ -171,6 +200,9 @@ BEGIN
   PERFORM crm_set_connection_secret(a, c.id, 'v1:AAAA:EEEE', NULL);
   UPDATE crm_connections SET status = 'needs_reconnect' WHERE id = c.id;
   IF crm_close_connection(a, c.id, 'af-u1')->>'closing' <> 'false' THEN RAISE EXCEPTION 'waits for a sign-in that does not work'; END IF;
+  -- both sides: no sign-in and no job here, and what was made there is still named for the next connect
+  SELECT * INTO c FROM crm_connections WHERE id = c.id;
+  IF c.secret_ciphertext IS NOT NULL OR c.closing_until IS NOT NULL OR c.settings->'webhook_ids' <> '["5"]' THEN RAISE EXCEPTION 'needs a sign-in: %', c; END IF;
   BEGIN
     PERFORM crm_close_connection(b, c.id, 'af-u1');
     RAISE EXCEPTION 'another workspace closed it';
