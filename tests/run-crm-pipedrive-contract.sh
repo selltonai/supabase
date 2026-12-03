@@ -59,6 +59,8 @@ SUITES=(
   tests/crm-connector-contract.sql
 )
 
+operations/hetzner-migrations/tests/migration-guards.test.sh
+
 container="sellton-crm-pipedrive-$$"
 trap 'docker rm -f "$container" >/dev/null 2>&1 || true' EXIT
 docker run --rm -d --name "$container" -e POSTGRES_HOST_AUTH_METHOD=trust postgres:15-alpine >/dev/null
