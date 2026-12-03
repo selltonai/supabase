@@ -155,3 +155,4 @@ migrations/next-release/502_crm-pipedrive-outbox-webhooks-audit.sql
 migrations/next-release/503_crm-connector-pull.sql
 migrations/next-release/504_crm-sync-guard-fixes.sql
 migrations/next-release/505_crm-providers.sql
+migrations/next-release/509_signals-scope-imported-deals.sql
