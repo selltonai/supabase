@@ -104,6 +104,9 @@ BEGIN
   PERFORM pg_temp.is(pg_temp.off(k), 'new: read without it in between');
   PERFORM crm_take_opt_outs('oo-a', pg_temp.conn(), '[]', ARRAY['r3'], '{}', 'nine');
   PERFORM pg_temp.is(pg_temp.off(k), 'no flag is taken off');
+  PERFORM pg_temp.say('r3', NULL, 'crm@two.example');   -- said with no map known: withdrawn under any
+  PERFORM crm_take_opt_outs('oo-a', pg_temp.conn(), '[]', ARRAY['r3'], '{}', 'nine');
+  PERFORM pg_temp.is(pg_temp.listed('crm@two.example') = '[]', 'no map known when it was said');
 END $$;
 
 -- 4. Two addresses, another workspace, shared addresses, a contact that cannot be written (it counts as new the next time)
@@ -127,11 +130,18 @@ BEGIN
   PERFORM pg_temp.is(v->'refused' = '[{"person": 0, "reason": "no_record"}]' AND pg_temp.listed('x@three.example', 'y@three.example') = '["y@three.example"]', 'no record: ' || v::text);
   PERFORM pg_temp.say('r10', NULL, 'n1@three.example', 'n2@three.example');
   PERFORM pg_temp.is(pg_temp.off(k), 'taken the next time');
+  -- not taken under a map, taken later with none known: the map stays
+  ALTER TABLE contacts ADD CONSTRAINT oo_never CHECK (email <> 'n4@three.example' OR NOT do_not_contact) NOT VALID;
+  PERFORM pg_temp.made('n4@three.example');
+  PERFORM crm_take_opt_outs('oo-a', pg_temp.conn(), '[{"record":"r12","emails":["n4@three.example"]}]', '{}', '{}', 'm4');
+  ALTER TABLE contacts DROP CONSTRAINT oo_never;
+  PERFORM pg_temp.say('r12', NULL, 'n4@three.example');
+  PERFORM pg_temp.is((SELECT count(*) FROM crm_opt_out_records WHERE organization_id = 'oo-a' AND map = 'm4' AND taken) = 1, 'the map stays');
   -- what was taken stays taken (M3): a contact that cannot be written later does not make it new
   PERFORM pg_temp.clear(k, k2);
   ALTER TABLE contacts ADD CONSTRAINT oo_never CHECK (email <> 'n3@three.example' OR NOT do_not_contact) NOT VALID;
   late := pg_temp.made('n3@three.example');
-  v := crm_take_opt_outs('oo-a', pg_temp.conn(), jsonb_build_array(jsonb_build_object('record', 'r10', 'contact_id', late, 'first_met', true)));
+  v := crm_take_opt_outs('oo-a', pg_temp.conn(), jsonb_build_array(jsonb_build_object('record', 'r10', 'contact_id', late, 'first_met', true)), '{}', '{}', 'm3');
   ALTER TABLE contacts DROP CONSTRAINT oo_never;
   PERFORM pg_temp.say('r10', late, 'n1@three.example', 'n2@three.example');
   PERFORM pg_temp.is(v->'refused'->0->>'id' = late::text AND NOT pg_temp.off(k) AND NOT pg_temp.off(k2) AND NOT pg_temp.off(late)
