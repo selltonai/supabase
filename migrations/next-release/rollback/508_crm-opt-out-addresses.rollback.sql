@@ -284,12 +284,16 @@ REVOKE ALL ON FUNCTION public.crm_reopen_opt_out_notes() FROM PUBLIC, anon, auth
 GRANT EXECUTE ON FUNCTION public.crm_reopen_opt_out_notes() TO service_role;
 
 DROP FUNCTION IF EXISTS public.crm_look_for_opt_outs();
-DROP FUNCTION IF EXISTS public.crm_take_opt_outs(text, uuid, jsonb, text[], text[]);
+DROP FUNCTION IF EXISTS public.crm_take_opt_outs(text, uuid, jsonb, text[], text[], text);
 DROP FUNCTION IF EXISTS public.crm_opt_out_erase_address(text, text);
 DROP FUNCTION IF EXISTS public.crm_opt_out_erase_workspace(text);
 DROP FUNCTION IF EXISTS public.crm_opt_out_hash(bytea, text, text);
 DROP FUNCTION IF EXISTS public.crm_opt_out_address(text);
 DROP FUNCTION IF EXISTS public.crm_opt_out_secret(text);
+DELETE FROM public.crm_sync_issues WHERE object = 'connection';
+ALTER TABLE public.crm_sync_issues DROP CONSTRAINT IF EXISTS crm_sync_issues_object_check;
+ALTER TABLE public.crm_sync_issues ADD CONSTRAINT crm_sync_issues_object_check CHECK (object IN (
+  'user', 'company', 'person', 'pipeline', 'stage', 'offer', 'deal', 'deal_line', 'note', 'activity', 'label', 'close_reason'));
 ALTER TABLE public.crm_opt_out_notes DROP COLUMN IF EXISTS left_at, DROP COLUMN IF EXISTS reached;
 
 NOTIFY pgrst, 'reload schema';

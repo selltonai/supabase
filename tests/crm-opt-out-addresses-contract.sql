@@ -72,12 +72,25 @@ BEGIN
   PERFORM crm_take_opt_outs('oo-a', pg_temp.conn('oo_second'), '[]', ARRAY['r2']);   -- another connection's record of that name
   PERFORM pg_temp.is((pg_temp.say('r2', here, 'crm@two.example')->'set') = '[]', 'another connection');
   PERFORM crm_take_opt_outs('oo-a', pg_temp.conn(), '[]', ARRAY['r2', 'unknown']);   -- read without it
-  PERFORM pg_temp.is(pg_temp.listed('crm@two.example') <> '[]', 'the address stays');
+  PERFORM pg_temp.is(pg_temp.listed('crm@two.example') = '[]', 'the address goes with its last record');
   v := pg_temp.say('r2', here, 'crm@two.example');
   PERFORM pg_temp.is(pg_temp.off(k) AND pg_temp.off(tagged) AND pg_temp.off(here), 'a new opt-out');
   PERFORM pg_temp.clear(k, tagged, here);
   PERFORM pg_temp.say('r3', NULL, 'crm@two.example');
   PERFORM pg_temp.is(pg_temp.off(k) AND NOT pg_temp.off(here), 'a new record');
+  PERFORM crm_take_opt_outs('oo-a', pg_temp.conn(), '[]', ARRAY['r2']);
+  PERFORM pg_temp.is(pg_temp.listed('crm@two.example') <> '[]' AND pg_temp.listed('new@two.example') = '[]', 'another record still says it');
+  -- another map: what it says now is new; the same map, or none, is not; whoever does not say it under the new one is forgotten
+  PERFORM pg_temp.clear(k, tagged, here);
+  PERFORM crm_take_opt_outs('oo-a', pg_temp.conn(), '[{"record":"r3","emails":["crm@two.example"]}]', '{}', '{}', 'seven');
+  PERFORM pg_temp.is(NOT pg_temp.off(k), 'taken with no map known: none of its own');
+  PERFORM crm_take_opt_outs('oo-a', pg_temp.conn(), '[{"record":"r3","emails":["crm@two.example"]}]', '{}', '{}', 'seven');
+  PERFORM crm_take_opt_outs('oo-a', pg_temp.conn(), '[{"record":"r3","emails":["crm@two.example"]}]');
+  PERFORM pg_temp.is(NOT pg_temp.off(k), 'the same map, and none');
+  PERFORM crm_take_opt_outs('oo-a', pg_temp.conn(), '[{"record":"r3","emails":["crm@two.example"]}]', '{}', '{}', 'nine');
+  PERFORM pg_temp.is(pg_temp.off(k), 'another map');
+  PERFORM crm_take_opt_outs('oo-a', pg_temp.conn(), '[]', ARRAY['r3'], '{}', 'eleven');
+  PERFORM pg_temp.is(pg_temp.off(k) AND pg_temp.listed('crm@two.example') = '[]', 'forgotten, no flag taken off');
 END $$;
 
 -- 4. Two addresses, another workspace, shared addresses, a contact that cannot be written (it counts as new the next time)
@@ -97,6 +110,8 @@ BEGIN
   v := pg_temp.say('r10', NULL, 'n1@three.example', 'n2@three.example');
   PERFORM pg_temp.is(v->'refused'->0->>'id' = k::text AND v->'refused'->0->>'reason' = 'refused:23514' AND pg_temp.off(k2), 'refused: ' || v::text);
   ALTER TABLE contacts DROP CONSTRAINT oo_never;
+  v := crm_take_opt_outs('oo-a', pg_temp.conn(), '[{"emails":["x@three.example"]},{"record":"r11","emails":["y@three.example"]}]');
+  PERFORM pg_temp.is(v->'refused' = '[{"person": 0, "reason": "no_record"}]' AND pg_temp.listed('x@three.example', 'y@three.example') = '["y@three.example"]', 'no record: ' || v::text);
   PERFORM pg_temp.say('r10', NULL, 'n1@three.example', 'n2@three.example');
   PERFORM pg_temp.is(pg_temp.off(k), 'taken the next time');
   BEGIN
@@ -116,7 +131,13 @@ BEGIN
     sha256(convert_to('jane@acme.example', 'UTF8')), sha256(convert_to('oo-a:jane@acme.example', 'UTF8')))), 'not without the secret');
   PERFORM pg_temp.is(crm_opt_out_erase_address('oo-a', 'Jane+q@acme.example') AND pg_temp.listed('jane@acme.example') = '[]'
                      AND pg_temp.listed('other@acme.example') <> '[]' AND NOT crm_opt_out_erase_address('oo-a', 'jane@acme.example'), 'one address');
-  SELECT count(*) INTO n FROM crm_opt_out_addresses WHERE organization_id = 'oo-a';
+  SELECT count(DISTINCT address_hash) INTO n FROM crm_opt_out_addresses WHERE organization_id = 'oo-a';
+  DELETE FROM crm_opt_out_secrets WHERE organization_id = 'oo-a';
+  BEGIN
+    PERFORM pg_temp.listed('other@acme.example');
+    RAISE EXCEPTION 'a new secret in silence';
+  EXCEPTION WHEN object_not_in_prerequisite_state THEN NULL;
+  END;
   PERFORM pg_temp.is(crm_opt_out_erase_workspace('oo-a') = n AND n > 5, 'a workspace''s count');
   PERFORM pg_temp.is(NOT EXISTS (SELECT 1 FROM crm_opt_out_addresses WHERE organization_id = 'oo-a')
                      AND NOT EXISTS (SELECT 1 FROM crm_opt_out_records WHERE organization_id = 'oo-a')
@@ -222,7 +243,7 @@ BEGIN
     RAISE EXCEPTION 'any key';
   EXCEPTION WHEN invalid_parameter_value THEN NULL;
   END;
-  FOREACH t IN ARRAY ARRAY['crm_take_opt_outs(text, uuid, jsonb, text[], text[])', 'crm_look_for_opt_outs()', 'crm_opt_out_erase_address(text, text)',
+  FOREACH t IN ARRAY ARRAY['crm_take_opt_outs(text, uuid, jsonb, text[], text[], text)', 'crm_look_for_opt_outs()', 'crm_opt_out_erase_address(text, text)',
                            'crm_opt_out_erase_workspace(text)', 'crm_connection_admin_keys()'] LOOP
     PERFORM pg_temp.is(NOT has_function_privilege('anon', 'public.' || t, 'EXECUTE') AND NOT has_function_privilege('authenticated', 'public.' || t, 'EXECUTE')
                        AND has_function_privilege('service_role', 'public.' || t, 'EXECUTE'), 'rights of ' || t);
@@ -238,6 +259,7 @@ BEGIN
   END LOOP;
   PERFORM pg_temp.is(to_regprocedure('public.crm_reopen_opt_out_notes()') IS NULL, 'the old function');
   PERFORM crm_take_opt_outs('oo-a', c, '[{"record":"z","emails":["z@z.example"]}]');
+  INSERT INTO crm_sync_issues (organization_id, connection_id, object, kind, reason) VALUES ('oo-a', c, 'connection', 'skipped', 'x');
   PERFORM crm_opt_out_secret('oo-b');
   DELETE FROM organization WHERE id = 'oo-b';
   PERFORM pg_temp.is(NOT EXISTS (SELECT 1 FROM crm_opt_out_secrets WHERE organization_id = 'oo-b'), 'goes with its workspace');

@@ -5,10 +5,14 @@
 --            connector engine, 1; narrowed by the main session 2026-12-03 after the check of the first 508), and G1 to G4 of the
 --            fifth check of 506 and 507. Nothing on contacts: no trigger, no index, no column, no lock.
 --              1. crm_opt_out_addresses: the addresses that were read as opted out, as a hash with a random secret of the
---                 workspace (crm_opt_out_secrets, readable by nobody; a table of hashes alone cannot be tested).
---                 crm_opt_out_records: which record said so, the same way. An opt-out is taken once: a person who takes it off a
---                 contact in Sellton is not overruled by the same opt-out read again, whatever else changed there; only by
---                 one that is new (the record was read without it in between, or it is another record, or another file).
+--                 workspace (crm_opt_out_secrets, no grant to any role: the table of hashes alone cannot be tested; a database
+--                 admin and a backup hold both).
+--                 crm_opt_out_records: which record said so, the same way, and under which Do Not Contact map. An opt-out is taken
+--                 once: a person who takes it off a contact in Sellton is not overruled by the same opt-out read again,
+--                 whatever else changed there; only by one that is new (the record was read without it in between, it is
+--                 another record or another file, or the map says now what it did not say before). An address is remembered as
+--                 long as one record that says it: read without it, under any map, the record goes and its addresses with it. No
+--                 flag of a contact is ever taken off.
 --                 crm_take_opt_outs is the only way in and the only check, one call a page: fed by what a connector or a CSV
 --                 import reads from outside (private, filtered, deleted and tombstoned people too), never by Sellton's own
 --                 flags; asked for the addresses a connector or a CSV import makes a contact with or gives one.
@@ -36,30 +40,35 @@ CREATE TABLE IF NOT EXISTS public.crm_opt_out_secrets (
   organization_id text PRIMARY KEY REFERENCES public.organization(id) ON DELETE CASCADE,
   secret          bytea NOT NULL CHECK (octet_length(secret) = 32)
 );
-CREATE TABLE IF NOT EXISTS public.crm_opt_out_addresses (
-  organization_id text NOT NULL REFERENCES public.organization(id) ON DELETE CASCADE,
-  address_hash    bytea NOT NULL CHECK (octet_length(address_hash) = 32),
-  source          text NOT NULL,
-  at              timestamptz NOT NULL DEFAULT clock_timestamp(),
-  PRIMARY KEY (organization_id, address_hash)
-);
 CREATE TABLE IF NOT EXISTS public.crm_opt_out_records (
   organization_id text NOT NULL REFERENCES public.organization(id) ON DELETE CASCADE,
   record_hash     bytea NOT NULL CHECK (octet_length(record_hash) = 32),
+  map             text NOT NULL,
+  taken           boolean NOT NULL,
   at              timestamptz NOT NULL DEFAULT clock_timestamp(),
   PRIMARY KEY (organization_id, record_hash)
 );
+CREATE TABLE IF NOT EXISTS public.crm_opt_out_addresses (
+  organization_id text NOT NULL,
+  address_hash    bytea NOT NULL CHECK (octet_length(address_hash) = 32),
+  record_hash     bytea NOT NULL,
+  source          text NOT NULL,
+  at              timestamptz NOT NULL DEFAULT clock_timestamp(),
+  PRIMARY KEY (organization_id, address_hash, record_hash),
+  FOREIGN KEY (organization_id, record_hash) REFERENCES public.crm_opt_out_records (organization_id, record_hash) ON DELETE CASCADE
+);
+CREATE INDEX IF NOT EXISTS idx_crm_opt_out_addresses_record ON public.crm_opt_out_addresses (organization_id, record_hash);
 ALTER TABLE public.crm_opt_out_secrets ENABLE ROW LEVEL SECURITY;
 ALTER TABLE public.crm_opt_out_addresses ENABLE ROW LEVEL SECURITY;
 ALTER TABLE public.crm_opt_out_records ENABLE ROW LEVEL SECURITY;
 REVOKE ALL ON public.crm_opt_out_secrets, public.crm_opt_out_addresses, public.crm_opt_out_records FROM PUBLIC, anon, authenticated, service_role;
 GRANT SELECT ON public.crm_opt_out_addresses, public.crm_opt_out_records TO service_role;
 COMMENT ON TABLE public.crm_opt_out_secrets IS
-  'A random secret of each workspace, for the hashes of crm_opt_out_addresses and crm_opt_out_records. Nobody reads it but the functions of 508.';
+  'A random secret of each workspace, for the hashes of crm_opt_out_addresses and crm_opt_out_records. No role has a grant on it; the functions of 508 read it.';
 COMMENT ON TABLE public.crm_opt_out_addresses IS
-  'The email addresses a connector or a CSV import read as opted out (a keyed hash, no plain address): a contact a connector or a CSV import makes with one, or gives one, is set to Do Not Contact. source: the provider that said it first. Kept as long as the workspace, unless erased.';
+  'The email addresses a connector or a CSV import read as opted out (a keyed hash, no plain address): a contact a connector or a CSV import makes with one, or gives one, is set to Do Not Contact. A row a record that says it; source: its provider. Gone with its last record; kept as long as the workspace, unless erased.';
 COMMENT ON TABLE public.crm_opt_out_records IS
-  'The records outside that said an opt-out that was taken (a keyed hash): the same one is not taken again. Gone when the record is read without it.';
+  'The records outside that say an opt-out (a keyed hash), and under which Do Not Contact map (a signature): taken under the same one it is not taken again. taken false: a contact could not be written. Gone when the record is read without it.';
 
 CREATE OR REPLACE FUNCTION public.crm_opt_out_secret(p_organization_id text)
 RETURNS bytea
@@ -72,6 +81,10 @@ DECLARE
 BEGIN
   SELECT s.secret INTO v FROM public.crm_opt_out_secrets s WHERE s.organization_id = p_organization_id;
   IF v IS NULL THEN
+    IF EXISTS (SELECT 1 FROM public.crm_opt_out_records r WHERE r.organization_id = p_organization_id) THEN
+      -- a new one would make everything that is remembered unreadable, in silence
+      RAISE EXCEPTION 'crm_opt_out_secret_missing: the secret of a workspace with remembered opt-outs is gone' USING ERRCODE = '55000';
+    END IF;
     INSERT INTO public.crm_opt_out_secrets (organization_id, secret)
     VALUES (p_organization_id, sha256(uuid_send(gen_random_uuid()) || uuid_send(gen_random_uuid()) || uuid_send(gen_random_uuid())))
     ON CONFLICT (organization_id) DO NOTHING;
@@ -102,7 +115,8 @@ $$;
 -- A page that was read from outside. p_people [{record, contact_id, first_met, emails}]: who says opted out; record: what names the record at
 -- its source, contact_id: the Sellton contact it is linked to or meets (first_met), or null. p_withdrawn: the records that were read without it.
 -- p_check: the addresses contacts are about to be made with, or given. Answers {set [contact ids], refused [{id, reason}], shared
--- [{person (index), address (a mark)}], listed [of p_check, the remembered ones]}. Of an opt-out that is new, the contact and whoever
+-- [{person (index), address (a mark)}], listed [of p_check, the remembered ones]}. p_map: what is mapped as Do Not Contact,
+-- as a signature ('': not known, a file or a row that was read before the map was taken away: it is none of its own). A person without a record is refused ({person, no_record}) and costs the others nothing. Of an opt-out that is new, the contact and whoever
 -- has one of the addresses is set to Do Not Contact; of one that was taken before, only the contact the record meets for the first time,
 -- and whoever has an address that is remembered for the first time. One whose contact could not be written counts as new the next time. A lock or a deadlock ends the call.
 CREATE OR REPLACE FUNCTION public.crm_take_opt_outs(
@@ -110,7 +124,8 @@ CREATE OR REPLACE FUNCTION public.crm_take_opt_outs(
   p_connection_id   uuid,
   p_people          jsonb,
   p_withdrawn       text[] DEFAULT '{}',
-  p_check           text[] DEFAULT '{}'
+  p_check           text[] DEFAULT '{}',
+  p_map             text DEFAULT ''
 ) RETURNS jsonb
 LANGUAGE plpgsql
 SECURITY DEFINER
@@ -137,10 +152,11 @@ BEGIN
 
   IF jsonb_array_length(p_people) > 0 THEN
     -- one entry an address of a person, and one without an address: {n, contact_id, record, new, first_met, address, hash, role, first}
-    SELECT jsonb_agg(to_jsonb(s)) INTO v_said FROM (
+    SELECT COALESCE(jsonb_agg(to_jsonb(s)), '[]'::jsonb) INTO v_said FROM (
       SELECT p.n - 1 AS n, p.v->>'contact_id' AS contact_id, encode(h.record, 'hex') AS record,
              NOT EXISTS (SELECT 1 FROM public.crm_opt_out_records r
-                          WHERE r.organization_id = p_organization_id AND r.record_hash = h.record) AS new,
+                          WHERE r.organization_id = p_organization_id AND r.record_hash = h.record AND r.taken
+                             AND (r.map = p_map OR '' IN (r.map, p_map))) AS new,
              COALESCE((p.v->>'first_met')::boolean, false) AS first_met,
              e.address, encode(e.hash, 'hex') AS hash,
              split_part(e.address, '@', 1) = ANY (ARRAY[
@@ -157,7 +173,10 @@ BEGIN
          SELECT x.address, public.crm_opt_out_hash(v_secret, 'address', x.address)
            FROM (SELECT DISTINCT public.crm_opt_out_address(t) AS address FROM jsonb_array_elements_text(
                    CASE WHEN jsonb_typeof(p.v->'emails') = 'array' THEN p.v->'emails' ELSE '[]'::jsonb END) t) x
-          WHERE x.address IS NOT NULL) e) s;
+          WHERE x.address IS NOT NULL) e
+       WHERE p.v->>'record' IS NOT NULL) s;
+    SELECT COALESCE(jsonb_agg(jsonb_build_object('person', p.n - 1, 'reason', 'no_record')), '[]'::jsonb) INTO v_refused
+      FROM jsonb_array_elements(p_people) WITH ORDINALITY AS p(v, n) WHERE p.v->>'record' IS NULL;
     v_addresses := ARRAY(SELECT DISTINCT s.v->>'address' FROM jsonb_array_elements(v_said) s(v)
                           WHERE s.v->>'address' IS NOT NULL AND ((s.v->>'new')::boolean OR (s.v->>'first')::boolean));
 
@@ -194,31 +213,26 @@ BEGIN
       END;
     END LOOP;
 
-    WITH said AS (
-      SELECT decode(s.v->>'hash', 'hex') AS hash, min(s.v->>'address') AS address, min((s.v->>'n')::integer) AS n,
-             count(DISTINCT s.v->>'n') AS people, bool_or((s.v->>'role')::boolean) AS role
-        FROM jsonb_array_elements(v_said) s(v) WHERE s.v->>'hash' IS NOT NULL GROUP BY 1
-    ), kept AS (
-      INSERT INTO public.crm_opt_out_addresses (organization_id, address_hash, source)
-      SELECT p_organization_id, said.hash, v_conn.provider FROM said ORDER BY said.hash
-      ON CONFLICT (organization_id, address_hash) DO NOTHING
-      RETURNING address_hash
-    )
-    SELECT COALESCE(jsonb_agg(jsonb_build_object('person', said.n, 'address', left(said.mark, 12)) ORDER BY said.n), '[]'::jsonb) INTO v_shared
-      FROM (SELECT *, encode(hash, 'hex') AS mark FROM said) said JOIN kept ON kept.address_hash = said.hash
-     WHERE said.role OR said.people > 1;
-
-    INSERT INTO public.crm_opt_out_records (organization_id, record_hash)
-    SELECT DISTINCT p_organization_id, decode(s.v->>'record', 'hex') FROM jsonb_array_elements(v_said) s(v)
-     WHERE NOT (s.v->>'n')::integer = ANY (v_refused_of)
-     ORDER BY 2
+    INSERT INTO public.crm_opt_out_records AS r (organization_id, record_hash, map, taken)
+    SELECT p_organization_id, decode(s.v->>'record', 'hex'), p_map, NOT bool_or((s.v->>'n')::integer = ANY (v_refused_of))
+      FROM jsonb_array_elements(v_said) s(v) GROUP BY 2 ORDER BY 2
+    ON CONFLICT (organization_id, record_hash) DO UPDATE
+       SET map = COALESCE(NULLIF(EXCLUDED.map, ''), r.map), taken = EXCLUDED.taken, at = clock_timestamp()
+     WHERE r.map <> EXCLUDED.map OR r.taken <> EXCLUDED.taken;
+    INSERT INTO public.crm_opt_out_addresses (organization_id, address_hash, record_hash, source)
+    SELECT DISTINCT p_organization_id, decode(s.v->>'hash', 'hex'), decode(s.v->>'record', 'hex'), v_conn.provider
+      FROM jsonb_array_elements(v_said) s(v) WHERE s.v->>'hash' IS NOT NULL ORDER BY 2, 3
     ON CONFLICT DO NOTHING;
+    SELECT COALESCE(jsonb_agg(jsonb_build_object('person', said.n, 'address', left(said.hash, 12)) ORDER BY said.n), '[]'::jsonb) INTO v_shared
+      FROM (SELECT s.v->>'hash' AS hash, min((s.v->>'n')::integer) AS n
+              FROM jsonb_array_elements(v_said) s(v) WHERE (s.v->>'first')::boolean
+             GROUP BY 1 HAVING bool_or((s.v->>'role')::boolean) OR count(DISTINCT s.v->>'n') > 1) said;
   END IF;
 
   SELECT COALESCE(jsonb_agg(c.email), '[]'::jsonb) INTO v_listed
     FROM (SELECT DISTINCT email FROM unnest(p_check) email) c
-    JOIN public.crm_opt_out_addresses a ON a.organization_id = p_organization_id
-                                       AND a.address_hash = public.crm_opt_out_hash(v_secret, 'address', public.crm_opt_out_address(c.email));
+   WHERE EXISTS (SELECT 1 FROM public.crm_opt_out_addresses a WHERE a.organization_id = p_organization_id
+                    AND a.address_hash = public.crm_opt_out_hash(v_secret, 'address', public.crm_opt_out_address(c.email)));
   RETURN jsonb_build_object('set', to_jsonb(v_set), 'refused', v_refused, 'shared', v_shared, 'listed', v_listed);
 END;
 $$;
@@ -249,8 +263,7 @@ AS $$
 DECLARE
   n integer;
 BEGIN
-  DELETE FROM public.crm_opt_out_addresses a WHERE a.organization_id = p_organization_id;
-  GET DIAGNOSTICS n = ROW_COUNT;
+  SELECT count(DISTINCT a.address_hash) INTO n FROM public.crm_opt_out_addresses a WHERE a.organization_id = p_organization_id;
   DELETE FROM public.crm_opt_out_records r WHERE r.organization_id = p_organization_id;
   DELETE FROM public.crm_opt_out_secrets s WHERE s.organization_id = p_organization_id;
   RETURN n;
@@ -595,7 +608,7 @@ DECLARE
   f text;
 BEGIN
   FOREACH f IN ARRAY ARRAY[
-    'FUNCTION public.crm_take_opt_outs(text, uuid, jsonb, text[], text[])',
+    'FUNCTION public.crm_take_opt_outs(text, uuid, jsonb, text[], text[], text)',
     'FUNCTION public.crm_opt_out_erase_address(text, text)',
     'FUNCTION public.crm_opt_out_erase_workspace(text)',
     'FUNCTION public.crm_look_for_opt_outs()',
@@ -613,6 +626,11 @@ BEGIN
   REVOKE ALL ON FUNCTION public.crm_opt_out_address(text) FROM PUBLIC, anon, authenticated, service_role;
 END;
 $$;
+
+-- What is listed of a connection itself (that it cannot be told there who may see a record).
+ALTER TABLE public.crm_sync_issues DROP CONSTRAINT IF EXISTS crm_sync_issues_object_check;
+ALTER TABLE public.crm_sync_issues ADD CONSTRAINT crm_sync_issues_object_check CHECK (object IN (
+  'user', 'company', 'person', 'pipeline', 'stage', 'offer', 'deal', 'deal_line', 'note', 'activity', 'label', 'close_reason', 'connection'));
 
 -- Last, the lock on crm_connections. G2: nothing is done in a write of a connection any more.
 DROP TRIGGER IF EXISTS trg_crm_reopen_opt_out_notes ON public.crm_connections;
