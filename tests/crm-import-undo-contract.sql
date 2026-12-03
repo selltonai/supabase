@@ -149,80 +149,108 @@ BEGIN IF p_ok IS NOT TRUE THEN RAISE EXCEPTION 'not so: %', p_what; END IF; END 
 
 DO $$
 DECLARE
-  co UUID; other UUID; ann UUID; ben UUID; s1 TEXT := repeat('a', 64); s2 TEXT := repeat('b', 64); s3 TEXT := repeat('c', 64);
-  x RECORD; y RECORD; jan JSONB; feb JSONB; undated JSONB; d UUID; up UUID;
+  co UUID; other UUID; ann UUID; ben UUID; x RECORD; y RECORD; jan JSONB; feb JSONB; undated JSONB; d UUID; up UUID; w RECORD; n INTEGER;
 BEGIN
   INSERT INTO public.companies (organization_id, name) VALUES ('org_und_a', 'Customer GmbH') RETURNING id INTO co;
   INSERT INTO public.companies (organization_id, name) VALUES ('org_und_a', 'Other GmbH') RETURNING id INTO other;
   INSERT INTO public.contacts (organization_id, name) VALUES ('org_und_a', 'Ann') RETURNING id INTO ann;
   INSERT INTO public.contacts (organization_id, name) VALUES ('org_und_a', 'Ben') RETURNING id INTO ben;
   INSERT INTO public.company_contacts (organization_id, company_id, contact_id) VALUES ('org_und_a', co, ann), ('org_und_a', co, ben);
-  jan := jsonb_build_object('row', 2, 'company_id', co, 'contact_ids', jsonb_build_array(ann), 'status', 'won', 'name', 'Licence', 'amount', '100', 'closed_at', '2026-01-15');
+  jan := jsonb_build_object('row', 2, 'company_id', co, 'contact_ids', jsonb_build_array(ann), 'person_named', true, 'status', 'won',
+                            'name', 'Licence', 'amount', '100', 'currency', 'EUR', 'closed_at', '2026-01-15');
   feb := jan || '{"row": 3, "closed_at": "2026-02-15"}';
-  undated := jsonb_build_object('row', 4, 'company_id', co, 'contact_ids', jsonb_build_array(ann), 'status', 'lost', 'name', 'Pilot');
+  undated := (jan - 'closed_at') || '{"row": 4, "status": "lost", "name": "Pilot"}';
 
-  x := pg_temp.go(s1, jsonb_build_array(jan, feb, undated));
+  x := pg_temp.go(repeat('a', 64), jsonb_build_array(jan, feb, undated));
   PERFORM pg_temp.is(x.made = 3, 'two sales of one customer in two months, and a lost one without a date');
-  y := pg_temp.go(s1, jsonb_build_array(jan, feb, undated));
-  PERFORM pg_temp.is(y.made = 0 AND y.reasons = ARRAY['deal_already_there', 'deal_already_there', 'deal_already_there'], 'the same file: ' || y::text);
-
-  -- another file with the same sales: the dated ones are known, the undated one cannot be told apart and is made
-  y := pg_temp.go(s2, jsonb_build_array(feb || '{"row": 9}', undated || '{"row": 10}', jan || '{"row": 11, "closed_at": "2026-03-15"}'));
+  y := pg_temp.go(repeat('a', 64), jsonb_build_array(jan, feb, undated));
+  PERFORM pg_temp.is(y.made = 0 AND y.reasons = ARRAY['deal_already_there', 'deal_already_there', 'deal_already_there'], 'the same bytes: ' || y::text);
+  -- another file: everything equal is the repeat, without a date it is made
+  y := pg_temp.go(repeat('b', 64), jsonb_build_array(feb || '{"row": 9}', undated || '{"row": 10}', feb || '{"row": 11, "closed_at": "2026-03-15"}'));
   PERFORM pg_temp.is(y.made = 2 AND 'closed_deal_exists' = ANY (y.reasons), 'a second file: ' || y::text);
-  -- what is another sale: another day, person, name, company, pipeline, amount, currency, or won and not lost
+  -- the same bytes a third time, of a file whose row was a repeat itself
+  y := pg_temp.go(repeat('b', 64), jsonb_build_array(feb || '{"row": 9}', undated || '{"row": 10}', feb || '{"row": 11, "closed_at": "2026-03-15"}'));
+  PERFORM pg_temp.is(y.made = 0, 'the same bytes, a repeat among them: ' || y::text);
+
+  -- anything that differs is another sale
   up := (SELECT id FROM public.create_crm_pipeline('org_und_a', 'user_und_a', 'Upsell', 'new_business', '[{"name": "Lead", "meaning": "lead", "probability": 10}]'::jsonb));
-  y := pg_temp.go(s3, jsonb_build_array(jan || '{"row": 20, "closed_at": "2026-01-16"}', jan || jsonb_build_object('row', 21, 'contact_ids', jsonb_build_array(ben)),
-         jan || '{"row": 22, "name": "Licence B"}', jan || jsonb_build_object('row', 23, 'company_id', other, 'contact_ids', '[]'::jsonb),
-         jan || '{"row": 24, "status": "lost"}', jan || jsonb_build_object('row', 25, 'pipeline_id', up),
-         jan || '{"row": 26, "amount": "101"}', jan || '{"row": 27, "currency": "CHF"}', jan || '{"row": 28, "amount": null}'));
-  PERFORM pg_temp.is(y.made = 9, 'nine other sales: ' || y::text);
-  -- an empty name is no name: such rows are made
-  y := pg_temp.go(repeat('1', 64), jsonb_build_array(jan || '{"row": 29, "name": " "}'));
-  PERFORM pg_temp.is(y.made = 1, 'no name');
-  y := pg_temp.go(repeat('2', 64), jsonb_build_array(jan || '{"row": 29, "name": ""}'));
-  PERFORM pg_temp.is(y.made = 1, 'no name, again in another file: ' || y::text);
-  -- in doubt it is made and says which one it looks like
-  PERFORM pg_temp.is((SELECT bool_and(created AND existing_deal_id IS NOT NULL) FROM pg_temp.one(jan || '{"row": 31, "amount": "77"}')), 'the same day, another amount');
-  PERFORM pg_temp.is((SELECT bool_and(created AND existing_deal_id IS NOT NULL) FROM pg_temp.one(undated || '{"row": 32}')), 'no date');
-  PERFORM pg_temp.is((SELECT bool_and(created AND existing_deal_id IS NULL) FROM pg_temp.one(jan || '{"row": 33, "closed_at": "2025-07-01"}')), 'another month is no doubt');
-  -- letters, spaces and the hour do not make another sale
-  y := pg_temp.go(NULL, jsonb_build_array(jan || '{"row": 30, "name": "  LICENCE ", "closed_at": "2026-01-15T18:00:00Z"}'));
-  PERFORM pg_temp.is(y.made = 0 AND y.reasons[1] = 'closed_deal_exists', 'the same sale written another way: ' || y::text);
+  FOR w IN SELECT * FROM jsonb_each(jsonb_build_object(
+      'day', '{"closed_at": "2026-01-16"}', 'person', jsonb_build_object('contact_ids', jsonb_build_array(ben)), 'no person', '{"contact_ids": [], "person_named": false}',
+      'name', '{"name": "Licence B"}', 'letters', '{"name": "LICENCE"}', 'company', jsonb_build_object('company_id', other, 'contact_ids', '[]'::jsonb, 'person_named', false),
+      'lost', '{"status": "lost"}', 'pipeline', jsonb_build_object('pipeline_id', up), 'amount', '{"amount": "101"}', 'no amount', '{"amount": null}',
+      'currency', '{"currency": "CHF"}', 'own id', '{"own_id": "OPP-1"}')) LOOP
+    SELECT count(*) INTO n FROM pg_temp.one(jan || (CASE jsonb_typeof(w.value) WHEN 'string' THEN (w.value #>> '{}')::jsonb ELSE w.value END) || '{"row": 20}') o WHERE o.created;
+    PERFORM pg_temp.is(n = 1, 'differs in its ' || w.key);
+  END LOOP;
+  -- and each of them is the repeat of what was just made
+  SELECT count(*) INTO n FROM pg_temp.one(jan || '{"row": 21, "amount": "101"}') o WHERE o.skip_reason = 'closed_deal_exists';
+  PERFORM pg_temp.is(n = 1, 'equal in everything');
+  SELECT count(*) INTO n FROM pg_temp.one(jan || '{"row": 21, "amount": "100.00", "currency": "eur", "closed_at": "2026-01-15T18:00:00Z", "name": " Licence "}') o WHERE o.skip_reason = 'closed_deal_exists';
+  PERFORM pg_temp.is(n = 1, 'equal, written another way');
+  -- a person who could not be found says too little
+  SELECT count(*) INTO n FROM pg_temp.one(jan || '{"row": 22, "contact_ids": []}') o WHERE o.created;
+  PERFORM pg_temp.is(n = 1, 'a person is named and not found');
+  -- no name, no date: made
+  FOR n IN 1..2 LOOP
+    PERFORM pg_temp.is((SELECT bool_and(created) FROM pg_temp.one(jan || '{"row": 29, "name": " "}')), 'no name');
+    PERFORM pg_temp.is((SELECT bool_and(created) FROM pg_temp.one(undated || '{"row": 30}')), 'no date');
+  END LOOP;
 
-  -- two equal rows in one file are two sales, once
-  y := pg_temp.go(repeat('d', 64), jsonb_build_array(jan || '{"row": 40, "name": "Twin", "occurrence": 1}', jan || '{"row": 41, "name": "Twin", "occurrence": 2}'));
+  -- a deal stands for one row of an import: two equal rows are two sales, the first time and every time, also over two calls
+  y := pg_temp.go(repeat('d', 64), jsonb_build_array(jan || '{"row": 40, "name": "Twin"}', jan || '{"row": 41, "name": "Twin"}'));
   PERFORM pg_temp.is(y.made = 2, 'two equal rows: ' || y::text);
-  y := pg_temp.go(repeat('e', 64), jsonb_build_array(jan || '{"row": 50, "name": "Twin", "occurrence": 1}', jan || '{"row": 51, "name": "Twin", "occurrence": 2}',
-                                                     jan || '{"row": 52, "name": "Twin", "occurrence": 3}'));
+  y := pg_temp.go(repeat('e', 64), jsonb_build_array(jan || '{"row": 50, "name": "Twin"}', jan || '{"row": 51, "name": "Twin"}', jan || '{"row": 52, "name": "Twin"}'));
   PERFORM pg_temp.is(y.made = 1, 'a third one is new: ' || y::text);
+  y := pg_temp.go(repeat('f', 64), jsonb_build_array(jan || '{"row": 60, "name": "Twin"}', jan || '{"row": 61, "name": "Twin"}'));
+  SELECT count(*) FILTER (WHERE created) INTO n FROM public.crm_import_deals('org_und_a', y.imp, jsonb_build_array(
+    jan || jsonb_build_object('row', 60, 'name', 'Twin', 'key', y.imp || ':60'), jan || jsonb_build_object('row', 62, 'name', 'Twin', 'key', y.imp || ':62'),
+    jan || jsonb_build_object('row', 63, 'name', 'Twin', 'key', y.imp || ':63')));
+  PERFORM pg_temp.is(y.made = 0 AND n = 1, 'three deals, four rows in two calls, one row twice: ' || y::text || ' ' || n);
+  -- one of two equal deals of a file is deleted: the same bytes make that one again, and only that one
+  SELECT e.sellton_id INTO d FROM public.crm_external_ids e JOIN public.crm_imports i ON e.remote_id = i.id || ':40' WHERE i.file_sha256 = repeat('d', 64);
+  DELETE FROM public.deals WHERE id = d;
+  y := pg_temp.go(repeat('d', 64), jsonb_build_array(jan || '{"row": 40, "name": "Twin"}', jan || '{"row": 41, "name": "Twin"}'));
+  PERFORM pg_temp.is(y.made <= 1 AND 'deal_already_there' = ANY (y.reasons), 'a deleted one: ' || y::text);
 
-  -- a row with its own id, and one that names its Sellton deal
-  y := pg_temp.go(NULL, jsonb_build_array(undated || '{"row": 60, "key": "x:OPP-1"}'));
-  PERFORM pg_temp.is(y.made = 1, 'its own id');
-  y := pg_temp.go(NULL, jsonb_build_array(undated || '{"row": 61, "key": "x:OPP-1", "name": "renamed"}', undated || '{"row": 62, "key": "x:OPP-2"}'));
-  PERFORM pg_temp.is(y.made = 1 AND 'deal_already_there' = ANY (y.reasons), 'the same id again, and another: ' || y::text);
+  -- with no other deal like them: the deleted one is made again, the other row's deal is that row's
+  y := pg_temp.go(repeat('7', 64), jsonb_build_array(jan || '{"row": 40, "name": "Pair"}', jan || '{"row": 41, "name": "Pair"}'));
+  DELETE FROM public.deals WHERE id = (SELECT e.sellton_id FROM public.crm_external_ids e WHERE e.remote_id = y.imp || ':40');
+  y := pg_temp.go(repeat('7', 64), jsonb_build_array(jan || '{"row": 40, "name": "Pair"}', jan || '{"row": 41, "name": "Pair"}'));
+  PERFORM pg_temp.is(y.made = 1 AND (SELECT count(*) FROM public.deals WHERE organization_id = 'org_und_a' AND name = 'Pair') = 2, 'one of a pair: ' || y::text);
+
+  -- own ids
+  PERFORM pg_temp.is((SELECT bool_and(created AND existing_deal_id IS NULL) FROM pg_temp.one(jan || '{"row": 70, "name": "Own", "own_id": "A-1"}')), 'its own id');
+  PERFORM pg_temp.is((SELECT bool_and(skip_reason = 'closed_deal_exists') FROM pg_temp.one(jan || '{"row": 71, "name": "Own", "own_id": "A-1"}')), 'the same id and everything');
+  PERFORM pg_temp.is((SELECT bool_and(created AND existing_deal_id IS NOT NULL) FROM pg_temp.one(jan || '{"row": 72, "name": "Own", "own_id": "A-1", "amount": "5"}')), 'the same id, another amount: made, and told');
+  PERFORM pg_temp.is((SELECT bool_and(created AND existing_deal_id IS NOT NULL) FROM pg_temp.one(jan || jsonb_build_object('row', 73, 'own_id', 'A-1', 'company_id', other, 'contact_ids', '[]'::jsonb, 'person_named', false, 'name', 'Else'))), 'the same id, another company');
+  PERFORM pg_temp.is((SELECT bool_and(created AND existing_deal_id IS NULL) FROM pg_temp.one(jan || '{"row": 74, "name": "Own", "own_id": "A-2"}')), 'another id, the rest equal: always two, no doubt');
+  PERFORM pg_temp.is((SELECT bool_and(created) FROM pg_temp.one(jan || '{"row": 75, "name": "Own"}')), 'no id beside one with an id');
+  PERFORM pg_temp.is((SELECT bool_and(skip_reason = 'closed_deal_exists') FROM pg_temp.one(jan || '{"row": 76, "name": "Own"}')), 'no id, and one without');
+  -- a Sellton id
   SELECT id INTO d FROM public.deals WHERE organization_id = 'org_und_a' AND name = 'Twin' LIMIT 1;
-  y := pg_temp.go(NULL, jsonb_build_array(jan || jsonb_build_object('row', 70, 'name', 'Anything', 'sellton_id', d)));
-  PERFORM pg_temp.is(y.made = 0 AND y.reasons[1] = 'deal_already_there', 'an export comes back: ' || y::text);
-  y := pg_temp.go(NULL, jsonb_build_array(jan || jsonb_build_object('row', 71, 'name', 'Anything', 'sellton_id', gen_random_uuid())));
-  PERFORM pg_temp.is(y.made = 1, 'an id that is nobody''s');
-
-  -- two rows of one call with one key: never one answer
-  y := pg_temp.go(NULL, jsonb_build_array(undated || '{"row": 63, "key": "x:SAME"}', undated || '{"row": 64, "key": "x:SAME", "name": "Second"}'));
+  PERFORM pg_temp.is((SELECT bool_and(skip_reason = 'deal_already_there' AND existing_deal_id = d) FROM pg_temp.one(jan || jsonb_build_object('row', 80, 'name', 'Anything', 'sellton_id', d, 'own_id', d))), 'an export comes back');
+  up := gen_random_uuid();
+  PERFORM pg_temp.is((SELECT bool_and(created) FROM pg_temp.one(jan || jsonb_build_object('row', 81, 'name', 'Anything', 'sellton_id', up, 'own_id', up))), 'an id that is nobody''s is an own id');
+  PERFORM pg_temp.is((SELECT bool_and(skip_reason = 'closed_deal_exists') FROM pg_temp.one(jan || jsonb_build_object('row', 82, 'name', 'Anything', 'sellton_id', up, 'own_id', up))), 'like any other');
+  -- one key twice in a call; an id that is no UUID fails its row only
+  y := pg_temp.go(NULL, jsonb_build_array(undated || '{"row": 83, "key": "x:SAME"}', undated || '{"row": 84, "key": "x:SAME", "name": "Second"}'));
   PERFORM pg_temp.is(y.made = 1 AND 'same_key_in_file' = ANY (y.reasons), 'one key twice: ' || y::text);
-  -- an id that is no UUID fails its row only
-  y := pg_temp.go(NULL, jsonb_build_array(undated || '{"row": 65, "sellton_id": "not-one"}', undated || '{"row": 66, "name": "Beside it"}'));
+  y := pg_temp.go(NULL, jsonb_build_array(undated || '{"row": 85, "sellton_id": "not-one"}', undated || '{"row": 86, "name": "Beside it"}'));
   PERFORM pg_temp.is(y.made = 1 AND 'bad_sellton_id' = ANY (y.reasons), 'a bad id: ' || y::text);
+  -- told: the same day with another amount, no date; no doubt: another month
+  PERFORM pg_temp.is((SELECT bool_and(created AND existing_deal_id IS NOT NULL) FROM pg_temp.one(jan || '{"row": 87, "amount": "77"}')), 'the same day, another amount');
+  PERFORM pg_temp.is((SELECT bool_and(created AND existing_deal_id IS NOT NULL) FROM pg_temp.one(undated || '{"row": 88}')), 'no date');
+  PERFORM pg_temp.is((SELECT bool_and(created AND existing_deal_id IS NULL) FROM pg_temp.one(jan || '{"row": 89, "closed_at": "2025-07-01"}')), 'another month');
 
   -- an open deal of the file was won since: the same file does not open it again
-  y := pg_temp.go(repeat('f', 64), jsonb_build_array(jsonb_build_object('row', 80, 'company_id', other, 'name', 'Open one')));
+  y := pg_temp.go(repeat('1', 64), jsonb_build_array(jsonb_build_object('row', 90, 'company_id', other, 'name', 'Open one')));
   PERFORM pg_temp.is(y.made = 1, 'open');
   UPDATE public.deals SET stage = 'WON' WHERE organization_id = 'org_und_a' AND name = 'Open one';
-  y := pg_temp.go(repeat('f', 64), jsonb_build_array(jsonb_build_object('row', 80, 'company_id', other, 'name', 'Open one')));
+  y := pg_temp.go(repeat('1', 64), jsonb_build_array(jsonb_build_object('row', 90, 'company_id', other, 'name', 'Open one')));
   PERFORM pg_temp.is(y.made = 0, 'the same row again: ' || y::text);
   -- a deal deleted in Sellton comes again with the file (515)
   DELETE FROM public.deals WHERE organization_id = 'org_und_a' AND name = 'Open one';
-  y := pg_temp.go(repeat('f', 64), jsonb_build_array(jsonb_build_object('row', 80, 'company_id', other, 'name', 'Open one')));
+  y := pg_temp.go(repeat('1', 64), jsonb_build_array(jsonb_build_object('row', 90, 'company_id', other, 'name', 'Open one')));
   PERFORM pg_temp.is(y.made = 1, 'deleted, then the file again: ' || y::text);
 
   -- the same page twice in one import answers the same deals
@@ -232,6 +260,25 @@ BEGIN
   SELECT deal_id INTO x FROM public.crm_import_deals('org_und_a', up, jsonb_build_array(jan || '{"key": "k1", "name": "Again"}')) WHERE created;
   SELECT deal_id INTO y FROM public.crm_import_deals('org_und_a', up, jsonb_build_array(jan || '{"key": "k1", "name": "Again"}')) WHERE created;
   PERFORM pg_temp.is(x.deal_id IS NOT NULL AND x.deal_id = y.deal_id, 'a page whose answer was lost');
+END;
+$$;
+
+-- a row somebody is in the way of is never refused for that: the page is tried again
+CREATE FUNCTION public.zz_way() RETURNS trigger LANGUAGE plpgsql AS $$
+BEGIN IF NEW.name LIKE 'Way %' THEN RAISE EXCEPTION 'x' USING ERRCODE = substr(NEW.name, 5); END IF; RETURN NEW; END $$;
+CREATE TRIGGER zz_way BEFORE INSERT ON public.deals FOR EACH ROW EXECUTE FUNCTION public.zz_way();
+DO $$
+DECLARE c TEXT; co UUID; got TEXT;
+BEGIN
+  SELECT id INTO co FROM public.companies WHERE organization_id = 'org_und_a' AND name = 'Other GmbH';
+  FOREACH c IN ARRAY ARRAY['40P01', '40001', '55P03', 'P0001'] LOOP
+    got := 'answered';
+    BEGIN
+      PERFORM pg_temp.one(jsonb_build_object('row', 1, 'company_id', co, 'status', 'won', 'name', 'Way ' || c, 'closed_at', '2026-01-01'));
+    EXCEPTION WHEN OTHERS THEN got := SQLSTATE;
+    END;
+    IF got <> (CASE c WHEN 'P0001' THEN 'answered' ELSE c END) THEN RAISE EXCEPTION '% gave %', c, got; END IF;
+  END LOOP;
 END;
 $$;
 
@@ -298,7 +345,14 @@ $$;
 
 -- 6. An undo that cannot go on, its way out, and what starts beside it (review 8, 11, 12) --------------------------------------------------
 CREATE FUNCTION public.zz_refuse() RETURNS trigger LANGUAGE plpgsql AS $$
-BEGIN IF OLD.name = 'R 3' THEN RAISE EXCEPTION 'no' USING ERRCODE = 'P0001'; END IF; RETURN OLD; END $$;
+BEGIN
+  IF OLD.name = 'R 3' THEN RAISE EXCEPTION 'no' USING ERRCODE = 'P0001'; END IF;
+  IF OLD.name LIKE 'V %' AND EXISTS (SELECT 1 FROM public.zz_code z WHERE z.name = OLD.name) THEN
+    RAISE EXCEPTION 'way' USING ERRCODE = (SELECT z.code FROM public.zz_code z WHERE z.name = OLD.name);
+  END IF;
+  RETURN OLD;
+END $$;
+CREATE TABLE public.zz_code (name text PRIMARY KEY, code text);
 CREATE TRIGGER zz_refuse BEFORE DELETE ON public.contacts FOR EACH ROW EXECUTE FUNCTION public.zz_refuse();
 CREATE FUNCTION pg_temp.people(p_name TEXT, p_n INTEGER) RETURNS UUID LANGUAGE plpgsql AS $$
 DECLARE a TEXT := 'org_und_c'; conn UUID; run UUID; imp UUID; t0 TIMESTAMPTZ := now() - interval '1 hour';
@@ -317,7 +371,7 @@ BEGIN
 END;
 $$;
 DO $$
-DECLARE a TEXT := 'org_und_c'; one UUID; two UUID; three UUID; failed UUID; v JSONB; r public.crm_imports; hint TEXT; code TEXT; n INTEGER; runs UUID[]; co UUID;
+DECLARE a TEXT := 'org_und_c'; way UUID; one UUID; two UUID; three UUID; failed UUID; v JSONB; r public.crm_imports; hint TEXT; code TEXT; n INTEGER; runs UUID[]; co UUID;
 BEGIN
   INSERT INTO public.organization (id, name) VALUES (a, 'Undo C');
   one := pg_temp.people('R', 5); two := pg_temp.people('S', 5); three := pg_temp.people('T', 5);
@@ -328,14 +382,44 @@ BEGIN
   IF r.status <> 'undone' OR (v->>'contacts')::int <> 4 OR (v->>'kept')::int <> 1 OR (r.counts->'undo'->>'errors')::int <> 1 THEN
     RAISE EXCEPTION 'a delete that fails: % %', v, r.counts;
   END IF;
+  -- a record somebody is in the way of is left for the next call, alone or beside one that fails for good
+  INSERT INTO public.zz_code VALUES ('V 1', '40P01'), ('V 2', '40001'), ('V 3', '55P03');
+  way := pg_temp.people('V', 8);
+  UPDATE public.crm_imports SET error_code = 'undo_P0001' WHERE id = way;
+  v := public.crm_undo_import(a, way, 2000);
+  SELECT * INTO r FROM public.crm_imports WHERE id = way;
+  IF (v->>'done')::boolean OR r.status <> 'undoing' OR (v->>'kept')::int <> 0 THEN RAISE EXCEPTION 'in the way: % %', v, r.counts; END IF;
+  DELETE FROM public.zz_code WHERE name = 'V 1';   -- the part's first fault is for good now: one by one
+  UPDATE public.zz_code SET code = 'P0001' WHERE name = 'V 2'; INSERT INTO public.zz_code VALUES ('V 4', '40001');
+  v := public.crm_undo_import(a, way, 2000);
+  IF (v->>'done')::boolean THEN RAISE EXCEPTION 'still in the way: %', v; END IF;
+  DELETE FROM public.zz_code WHERE name <> 'V 2';
+  v := public.crm_undo_import(a, way, 2000);
+  SELECT * INTO r FROM public.crm_imports WHERE id = way;
+  IF r.status <> 'undone' OR (r.counts->'undo'->>'contacts')::int <> 7 OR (r.counts->'undo'->>'kept')::int <> 1 OR r.error_code IS NOT NULL THEN
+    RAISE EXCEPTION 'out of the way: % % %', v, r.counts, r.error_code;
+  END IF;
+  -- not begun while another import of the workspace runs
+  INSERT INTO public.crm_imports (organization_id, kind, object, status) VALUES (a, 'import', 'deal', 'running') RETURNING id INTO way;
+  BEGIN
+    PERFORM public.crm_begin_undo(a, two);
+    RAISE EXCEPTION 'an undo beside a running import must not begin';
+  EXCEPTION WHEN SQLSTATE '55000' THEN
+    GET STACKED DIAGNOSTICS code = PG_EXCEPTION_DETAIL;
+    IF code <> 'import_running' THEN RAISE EXCEPTION 'wrong refusal %', code; END IF;
+  END;
+  UPDATE public.crm_imports SET status = 'done' WHERE id = way;
+  INSERT INTO public.crm_imports (organization_id, kind, object, status) VALUES (a, 'import', 'deal', 'waiting') RETURNING id INTO way;
   -- begun: under way from then on
   v := public.crm_begin_undo(a, two); PERFORM public.crm_begin_undo(a, three);
   IF v <> '{"left": 5}'::jsonb OR (SELECT count(*) FROM public.crm_imports WHERE organization_id = a AND status = 'undoing') <> 2 THEN RAISE EXCEPTION 'begun: %', v; END IF;
   -- nothing starts beside it
-  FOREACH hint IN ARRAY ARRAY['insert', 'restart'] LOOP
+  FOREACH hint IN ARRAY ARRAY['insert', 'restart', 'run'] LOOP
     BEGIN
       IF hint = 'insert' THEN
         INSERT INTO public.crm_imports (organization_id, kind, object, status) VALUES (a, 'import', 'deal', 'waiting');
+      ELSIF hint = 'run' THEN
+        UPDATE public.crm_imports SET status = 'running' WHERE id = way;
       ELSE
         PERFORM public.crm_restart_import(a, failed);
       END IF;
@@ -376,23 +460,19 @@ $$;
 
 -- 7. What an undo under way is about to take is not there ------------------------------------------------------------------------------------
 DO $$
-DECLARE co UUID; y RECORD; first UUID; jan JSONB; d UUID;
+DECLARE co UUID; y RECORD; z RECORD; jan JSONB; d UUID; n INTEGER;
 BEGIN
   INSERT INTO public.companies (organization_id, name) VALUES ('org_und_a', 'Undone GmbH') RETURNING id INTO co;
   jan := jsonb_build_object('company_id', co, 'status', 'won', 'name', 'Going', 'amount', '5', 'closed_at', '2026-01-15');
-  y := pg_temp.go(repeat('9', 64), jsonb_build_array(jan || '{"row": 1}', jan || '{"row": 2, "name": "Going too", "key": "x:GO"}', jan || '{"row": 3, "name": "Third"}'));
-  first := y.imp;
+  y := pg_temp.go(repeat('9', 64), jsonb_build_array(jan || '{"row": 1}', jan || '{"row": 2, "name": "Third"}'));
   SELECT id INTO d FROM public.deals WHERE company_id = co AND name = 'Third';
-  UPDATE public.crm_imports SET status = 'undoing', finished_at = now(), undo_until = now() + interval '1 day' WHERE id = first;
-  -- an import that was running already (its row is not made beside the undo)
-  UPDATE public.crm_imports SET status = 'done' WHERE id = first;
-  y := pg_temp.go(repeat('8', 64), '[]'::jsonb);
-  UPDATE public.crm_imports SET status = 'undoing' WHERE id = first;
-  UPDATE public.crm_imports SET file_sha256 = repeat('9', 64) WHERE id = y.imp;
-  PERFORM pg_temp.is((SELECT count(*) FROM public.crm_import_deals('org_und_a', y.imp, jsonb_build_array(
-    jan || jsonb_build_object('row', 1, 'key', y.imp || ':1'), jan || '{"row": 2, "name": "Going too", "key": "x:GO"}',
-    jan || jsonb_build_object('row', 3, 'key', y.imp || ':3', 'name', 'Third', 'sellton_id', d))) WHERE created) = 3, 'made, although the going ones are still here');
-  PERFORM pg_temp.is((SELECT count(*) FROM public.crm_external_ids WHERE object = 'deal' AND remote_id IN (y.imp || ':1', y.imp || ':2', y.imp || ':3')) = 3, 'with links of their own');
+  z := pg_temp.go(repeat('8', 64), '[]'::jsonb);   -- an import that runs already
+  UPDATE public.crm_imports SET status = 'undoing', finished_at = now(), undo_until = now() + interval '1 day' WHERE id = y.imp;
+  UPDATE public.crm_imports SET file_sha256 = repeat('9', 64) WHERE id = z.imp;
+  SELECT count(*) INTO n FROM public.crm_import_deals('org_und_a', z.imp, jsonb_build_array(
+    jan || jsonb_build_object('row', 1, 'key', z.imp || ':1'), jan || jsonb_build_object('row', 7, 'key', z.imp || ':7'),
+    jan || jsonb_build_object('row', 3, 'key', z.imp || ':3', 'name', 'Third', 'sellton_id', d))) WHERE created;
+  PERFORM pg_temp.is(n = 3, 'made, although the going ones are still here: ' || n);
 END;
 $$;
 

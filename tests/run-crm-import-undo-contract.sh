@@ -53,6 +53,7 @@ CORE=(
 SUITES=(
   tests/crm-import-undo-contract.sql
   tests/crm-import-undo-locks.sql
+  tests/crm-import-repeats-random.sql
   tests/crm-import-recovery-contract.sql
   tests/crm-csv-import-contract.sql
 )

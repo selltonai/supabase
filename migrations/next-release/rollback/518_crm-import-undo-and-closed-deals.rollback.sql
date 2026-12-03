@@ -405,6 +405,9 @@ DROP FUNCTION IF EXISTS public.crm_import_part_end(jsonb, timestamptz, timestamp
 DROP INDEX IF EXISTS public.idx_crm_imports_org_file;
 DROP INDEX IF EXISTS public.idx_crm_imports_undoing;
 ALTER TABLE public.crm_imports DROP COLUMN IF EXISTS file_sha256;
+DROP TABLE IF EXISTS public.crm_import_repeats;
+DROP INDEX IF EXISTS public.idx_crm_external_ids_own;
+ALTER TABLE public.crm_external_ids DROP COLUMN IF EXISTS own_id;
 DROP INDEX IF EXISTS public.idx_deals_close_contact_id_fk;
 DROP INDEX IF EXISTS public.idx_deal_people_contact_id_fk;
 DROP INDEX IF EXISTS public.idx_mobile_scheduled_actions_contact_id_fk;
