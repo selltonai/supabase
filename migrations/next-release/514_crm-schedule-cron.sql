@@ -4,7 +4,7 @@
 -- Purpose:   Starts the schedule of 511: crm_schedule_due every minute (pg_cron). Merged and applied only when selltonai-modal#733
 --            is deployed: a worker without it fails a sync_run job that names no objects, and a failed poll backs off and shows an
 --            error on the connection.
--- Projects:  selltonai-database/supabase (owner). Contract: docs/CONTRACT_CRM.md 9.13. Depends: 511.
+-- Projects:  selltonai-database/supabase (owner). Contract: docs/CONTRACT_CRM.md 9.18. Depends: 511.
 -- Rollback:  rollback/514_crm-schedule-cron.rollback.sql (what is queued by then still runs)
 -- ============================================================
 
