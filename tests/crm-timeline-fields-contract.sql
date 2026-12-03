@@ -1,5 +1,5 @@
 -- Disposable database only, after 511 and tests/fixtures/crm-timeline-bootstrap.sql. Rolled back.
--- docs/CONTRACT_CRM.md 9.14 (511): pulled notes and activities, their tasks, what Sellton has no place for.
+-- docs/CONTRACT_CRM.md 9.15 (511): pulled notes and activities, their tasks, what Sellton has no place for.
 BEGIN;
 SET LOCAL TIME ZONE 'UTC';
 INSERT INTO organization(id) VALUES ('tl-a'), ('tl-b') ON CONFLICT DO NOTHING;
@@ -9,6 +9,14 @@ INSERT INTO crm_providers (provider, display_name, is_crm) VALUES ('acme_crm', '
 CREATE FUNCTION pg_temp.eq(p_what text, p_a anyelement, p_b anyelement) RETURNS void LANGUAGE plpgsql AS $$
 BEGIN IF p_a IS DISTINCT FROM p_b THEN RAISE EXCEPTION '%: % is not %', p_what, p_a, p_b; END IF; END $$;
 CREATE TABLE pg_temp.ids (name text PRIMARY KEY, id uuid);
+SET CONSTRAINTS ALL IMMEDIATE;
+-- what the engine passes: here every row names the deal d1, and it was judged under the settings as they are
+CREATE FUNCTION pg_temp.tl(p_org text, p_c uuid, p_object text, p_rows jsonb)
+RETURNS TABLE (key text, sellton_id uuid, task_id uuid, written integer, skip_reason text) LANGUAGE sql AS $$
+  SELECT * FROM crm_sync_timeline(p_org, p_c, p_object,
+    (SELECT COALESCE(jsonb_agg(CASE WHEN e ? 'names' OR e ? 'remove' THEN e ELSE e || '{"names": ["deal:d1"]}' END ORDER BY n), '[]') FROM jsonb_array_elements(p_rows) WITH ORDINALITY q(e, n)),
+    (SELECT settings FROM crm_connections WHERE id = p_c))
+$$;
 
 DO $$
 DECLARE
@@ -27,10 +35,11 @@ BEGIN
   IF d IS NULL OR d2 IS NULL THEN RAISE EXCEPTION 'the deals'; END IF;
   INSERT INTO pg_temp.ids VALUES ('c', c), ('co', co), ('co2', co2), ('ct', ct), ('d', d), ('d2', d2);
   UPDATE deals SET last_activity_at = '2026-01-01' WHERE id IN (d, d2);
+  INSERT INTO crm_external_ids (organization_id, connection_id, object, sellton_id, remote_id) VALUES (a, c, 'deal', d, 'd1') ON CONFLICT DO NOTHING;
 
   -- a note at three places, read again, changed, moved, taken away
   FOR n IN 1..2 LOOP
-    SELECT * INTO r FROM crm_sync_timeline(a, c, 'note', jsonb_build_array(jsonb_build_object('key', 'n1', 'deal_id', d, 'contact_id', ct, 'company_id', co,
+    SELECT * INTO r FROM pg_temp.tl(a, c, 'note', jsonb_build_array(jsonb_build_object('key', 'n1', 'deal_id', d, 'contact_id', ct, 'company_id', co,
       'title', 'Note in Acme CRM by Ana', 'content', 'They asked for a price', 'at', '2026-11-03T10:00:00Z', 'author_user_id', 'tl-u1', 'meta', jsonb_build_object('author', 'Ana'))));
     IF r.skip_reason IS NOT NULL OR r.written <> 3 OR r.sellton_id <> crm_timeline_id(c, 'note', 'n1', 'deal') THEN RAISE EXCEPTION 'written: %', to_jsonb(r); END IF;
   END LOOP;
@@ -42,30 +51,30 @@ BEGIN
                               + (SELECT count(*) FROM company_activities WHERE company_id = co AND created_by_user_id = 'system'), 2::bigint);
   IF (SELECT count(*) FROM contact_notes) > 0 THEN RAISE EXCEPTION 'contact_notes feed the writer'; END IF;
   PERFORM pg_temp.eq('the clock', (SELECT last_activity_at FROM deals WHERE id = d), '2026-01-01'::timestamptz);
-  PERFORM * FROM crm_sync_timeline(a, c, 'note', jsonb_build_array(jsonb_build_object('key', 'n1', 'deal_id', d2, 'title', 'T', 'content', 'changed', 'at', '2031-01-01T00:00:00Z')));
+  PERFORM * FROM pg_temp.tl(a, c, 'note', jsonb_build_array(jsonb_build_object('key', 'n1', 'deal_id', d2, 'title', 'T', 'content', 'changed', 'at', '2031-01-01T00:00:00Z')));
   IF (SELECT count(*) FROM deal_activities WHERE metadata->>'crm_remote_id' = 'n1') <> 1 OR (SELECT deal_id FROM deal_activities WHERE metadata->>'crm_remote_id' = 'n1') <> d2
      OR EXISTS (SELECT 1 FROM contact_activities) OR EXISTS (SELECT 1 FROM company_activities) THEN RAISE EXCEPTION 'moved'; END IF;
   IF (SELECT created_at FROM deal_activities WHERE metadata->>'crm_remote_id' = 'n1') > now() THEN RAISE EXCEPTION 'in the future'; END IF;
-  SELECT * INTO r FROM crm_sync_timeline(a, c, 'note', '[{"key": "n1", "remove": true}]');
+  SELECT * INTO r FROM pg_temp.tl(a, c, 'note', '[{"key": "n1", "remove": true}]');
   IF r.skip_reason IS NOT NULL OR EXISTS (SELECT 1 FROM deal_activities WHERE metadata->>'crm_remote_id' = 'n1') THEN RAISE EXCEPTION 'taken away: %', to_jsonb(r); END IF;
 
   -- the caps, another workspace's records and people, a bad row next to a good one
   big := repeat('x', 30000);
-  PERFORM * FROM crm_sync_timeline(a, c, 'note', jsonb_build_array(jsonb_build_object('key', 'n2', 'deal_id', d, 'title', repeat('t', 500), 'content', big)));
+  PERFORM * FROM pg_temp.tl(a, c, 'note', jsonb_build_array(jsonb_build_object('key', 'n2', 'deal_id', d, 'title', repeat('t', 500), 'content', big)));
   IF (SELECT length(metadata->>'content') FROM deal_activities WHERE metadata->>'crm_remote_id' = 'n2') <> 20000
      OR (SELECT length(title) FROM deal_activities WHERE metadata->>'crm_remote_id' = 'n2') <> 300 THEN RAISE EXCEPTION 'caps'; END IF;
-  SELECT jsonb_agg(to_jsonb(q) ORDER BY q.key) INTO x FROM crm_sync_timeline(a, c, 'note', jsonb_build_array(
+  SELECT jsonb_agg(to_jsonb(q) ORDER BY q.key) INTO x FROM pg_temp.tl(a, c, 'note', jsonb_build_array(
     jsonb_build_object('key', 'n3', 'company_id', other, 'content', 'x'), jsonb_build_object('key', 'n4', 'deal_id', 'not-a-uuid'),
     jsonb_build_object('key', 'n5', 'company_id', co, 'content', 'fine', 'author_user_id', 'tl-u9'))) q;
   IF x->0->>'skip_reason' <> 'not_stored' OR x->1->>'skip_reason' NOT LIKE 'refused:22P02%' OR x->2->>'skip_reason' IS NOT NULL THEN RAISE EXCEPTION 'rows: %', x; END IF;
   IF EXISTS (SELECT 1 FROM company_activities WHERE company_id = other) THEN RAISE EXCEPTION 'another workspace'; END IF;
   BEGIN
-    PERFORM * FROM crm_sync_timeline('tl-b', c, 'note', '[]');
+    PERFORM * FROM pg_temp.tl('tl-b', c, 'note', '[]');
     RAISE EXCEPTION 'another workspace''s connection';
   EXCEPTION WHEN SQLSTATE 'P0002' THEN NULL;
   END;
   BEGIN
-    PERFORM * FROM crm_sync_timeline(a, c, 'deal', '[]');
+    PERFORM * FROM pg_temp.tl(a, c, 'deal', '[]');
     RAISE EXCEPTION 'a deal';
   EXCEPTION WHEN invalid_parameter_value THEN NULL;
   END;
@@ -79,7 +88,7 @@ DECLARE
 BEGIN
   t := jsonb_build_object('title', 'Call Mia', 'description', 'the price', 'due_at', '2026-12-09T09:00:00Z', 'assigned_to_user_id', 'tl-u1', 'contact_id', ct, 'company_id', co, 'deal_id', d);
   FOR n IN 1..2 LOOP
-    SELECT * INTO r FROM crm_sync_timeline(a, c, 'activity', jsonb_build_array(jsonb_build_object('key', 'a1', 'title', 'x', 'task', t)));
+    SELECT * INTO r FROM pg_temp.tl(a, c, 'activity', jsonb_build_array(jsonb_build_object('key', 'a1', 'title', 'x', 'task', t)));
     IF r.task_id IS NULL OR r.sellton_id <> r.task_id OR r.skip_reason IS NOT NULL THEN RAISE EXCEPTION 'the task: %', to_jsonb(r); END IF;
   END LOOP;
   SELECT to_jsonb(v) INTO k FROM tasks v WHERE id = r.task_id;
@@ -88,7 +97,7 @@ BEGIN
   IF EXISTS (SELECT 1 FROM deal_activities WHERE metadata->>'crm_remote_id' = 'a1') THEN RAISE EXCEPTION 'an open one has no row'; END IF;
   INSERT INTO crm_external_ids (organization_id, connection_id, object, sellton_id, remote_id) VALUES (a, c, 'activity', r.task_id, 'a1');
   -- another owner there; then nobody here
-  PERFORM * FROM crm_sync_timeline(a, c, 'activity', jsonb_build_array(jsonb_build_object('key', 'a1', 'task', t || '{"assigned_to_user_id": "tl-u2", "title": "Call Mia now"}')));
+  PERFORM * FROM pg_temp.tl(a, c, 'activity', jsonb_build_array(jsonb_build_object('key', 'a1', 'task', t || '{"assigned_to_user_id": "tl-u2", "title": "Call Mia now"}')));
   PERFORM pg_temp.eq('changed', (SELECT title || assigned_to_user_id FROM tasks WHERE id = r.task_id), 'Call Mia nowtl-u2');
   PERFORM pg_temp.eq('nothing to send', crm_task_sweep(a, c), 0);
   -- a person completes it here: one push, once
@@ -97,14 +106,14 @@ BEGIN
   PERFORM pg_temp.eq('once', crm_task_sweep(a, c), 0);
   IF NOT EXISTS (SELECT 1 FROM crm_sync_outbox WHERE connection_id = c AND object = 'activity' AND sellton_id = r.task_id AND operation = 'update' AND fields = '{done}') THEN RAISE EXCEPTION 'the outbox'; END IF;
   -- read before the push: it stays completed; then done there; opened there again: no second push, not opened here
-  PERFORM * FROM crm_sync_timeline(a, c, 'activity', jsonb_build_array(jsonb_build_object('key', 'a1', 'task', t)));
-  PERFORM * FROM crm_sync_timeline(a, c, 'activity', jsonb_build_array(jsonb_build_object('key', 'a1', 'deal_id', d, 'content', 'done', 'task', t || '{"done": true}')));
-  PERFORM * FROM crm_sync_timeline(a, c, 'activity', jsonb_build_array(jsonb_build_object('key', 'a1', 'task', t)));
+  PERFORM * FROM pg_temp.tl(a, c, 'activity', jsonb_build_array(jsonb_build_object('key', 'a1', 'task', t)));
+  PERFORM * FROM pg_temp.tl(a, c, 'activity', jsonb_build_array(jsonb_build_object('key', 'a1', 'deal_id', d, 'content', 'done', 'task', t || '{"done": true}')));
+  PERFORM * FROM pg_temp.tl(a, c, 'activity', jsonb_build_array(jsonb_build_object('key', 'a1', 'task', t)));
   PERFORM pg_temp.eq('completed', (SELECT status::text || (metadata->>'remote_done') FROM tasks WHERE id = r.task_id), 'completedtrue');
   PERFORM pg_temp.eq('no fight', crm_task_sweep(a, c), 0);
   -- done there first: completed here, a row on the deal, nothing to send, the deal's clock stands
-  PERFORM * FROM crm_sync_timeline(a, c, 'activity', jsonb_build_array(jsonb_build_object('key', 'a2', 'task', t)));
-  SELECT * INTO r FROM crm_sync_timeline(a, c, 'activity', jsonb_build_array(jsonb_build_object('key', 'a2', 'deal_id', d, 'title', 'Done', 'content', 'x', 'task', t || '{"done": true, "done_at": "2026-12-01T08:00:00Z"}')));
+  PERFORM * FROM pg_temp.tl(a, c, 'activity', jsonb_build_array(jsonb_build_object('key', 'a2', 'task', t)));
+  SELECT * INTO r FROM pg_temp.tl(a, c, 'activity', jsonb_build_array(jsonb_build_object('key', 'a2', 'deal_id', d, 'title', 'Done', 'content', 'x', 'task', t || '{"done": true, "done_at": "2026-12-01T08:00:00Z"}')));
   INSERT INTO crm_external_ids (organization_id, connection_id, object, sellton_id, remote_id) VALUES (a, c, 'activity', r.task_id, 'a2');
   PERFORM pg_temp.eq('done there', (SELECT status::text FROM tasks WHERE id = r.task_id), 'completed');
   PERFORM pg_temp.eq('its time', (SELECT completed_at FROM tasks WHERE id = r.task_id), '2026-12-01 08:00+00'::timestamptz);
@@ -113,32 +122,32 @@ BEGIN
   PERFORM pg_temp.eq('the clock', (SELECT last_activity_at FROM deals WHERE id = d), '2026-01-01'::timestamptz);
   IF EXISTS (SELECT 1 FROM deal_activities WHERE activity_type IN ('task_created', 'task_completed')) THEN RAISE EXCEPTION 'the deal was told of the task'; END IF;
   -- a person a pulled note or task names does not become a person of the deal (457, 459: a reply of theirs is routed by it)
-  PERFORM * FROM crm_sync_timeline(a, c, 'note', jsonb_build_array(jsonb_build_object('key', 'n8', 'deal_id', (SELECT id FROM pg_temp.ids WHERE name = 'd2'), 'contact_id', ct, 'content', 'x')));
-  PERFORM * FROM crm_sync_timeline(a, c, 'activity', jsonb_build_array(jsonb_build_object('key', 'a8', 'task', t || jsonb_build_object('deal_id', (SELECT id FROM pg_temp.ids WHERE name = 'd2')))));
+  PERFORM * FROM pg_temp.tl(a, c, 'note', jsonb_build_array(jsonb_build_object('key', 'n8', 'deal_id', (SELECT id FROM pg_temp.ids WHERE name = 'd2'), 'contact_id', ct, 'content', 'x')));
+  PERFORM * FROM pg_temp.tl(a, c, 'activity', jsonb_build_array(jsonb_build_object('key', 'a8', 'task', t || jsonb_build_object('deal_id', (SELECT id FROM pg_temp.ids WHERE name = 'd2')))));
   IF crm_deal_has_contact((SELECT id FROM pg_temp.ids WHERE name = 'd2'), ct) THEN RAISE EXCEPTION 'on the deal by a pulled note'; END IF;
   -- gone there: its rows go, an open task is cancelled, a completed one stays
-  PERFORM * FROM crm_sync_timeline(a, c, 'activity', '[{"key": "a8", "remove": true}, {"key": "a2", "remove": true}]');
+  PERFORM * FROM pg_temp.tl(a, c, 'activity', '[{"key": "a8", "remove": true}, {"key": "a2", "remove": true}]');
   PERFORM pg_temp.eq('gone', (SELECT string_agg(status::text, ',' ORDER BY metadata->>'crm_remote_id') FROM tasks WHERE metadata->>'crm_remote_id' IN ('a2', 'a8')), 'completed,cancelled');
   -- what the sync closed the sync opens again; what a person closed stays closed
-  PERFORM * FROM crm_sync_timeline(a, c, 'activity', jsonb_build_array(jsonb_build_object('key', 'a6', 'task', t)));
-  PERFORM * FROM crm_sync_timeline(a, c, 'activity', '[{"key": "a6", "content": "x", "task": {"done": false}}]');
+  PERFORM * FROM pg_temp.tl(a, c, 'activity', jsonb_build_array(jsonb_build_object('key', 'a6', 'task', t)));
+  PERFORM * FROM pg_temp.tl(a, c, 'activity', '[{"key": "a6", "content": "x", "task": {"done": false}}]');
   PERFORM pg_temp.eq('off', (SELECT status::text FROM tasks WHERE metadata->>'crm_remote_id' = 'a6'), 'cancelled');
-  PERFORM * FROM crm_sync_timeline(a, c, 'activity', jsonb_build_array(jsonb_build_object('key', 'a6', 'task', t)));
+  PERFORM * FROM pg_temp.tl(a, c, 'activity', jsonb_build_array(jsonb_build_object('key', 'a6', 'task', t)));
   PERFORM pg_temp.eq('on again', (SELECT status::text || (metadata ? 'closed_by_sync') FROM tasks WHERE metadata->>'crm_remote_id' = 'a6'), 'pendingfalse');
-  PERFORM * FROM crm_sync_timeline(a, c, 'activity', '[{"key": "a6", "remove": true}]');
-  PERFORM * FROM crm_sync_timeline(a, c, 'activity', jsonb_build_array(jsonb_build_object('key', 'a6', 'task', t)));
+  PERFORM * FROM pg_temp.tl(a, c, 'activity', '[{"key": "a6", "remove": true}]');
+  PERFORM * FROM pg_temp.tl(a, c, 'activity', jsonb_build_array(jsonb_build_object('key', 'a6', 'task', t)));
   PERFORM pg_temp.eq('there again', (SELECT status::text FROM tasks WHERE metadata->>'crm_remote_id' = 'a6'), 'pending');
   UPDATE tasks SET status = 'cancelled' WHERE metadata->>'crm_remote_id' = 'a6';
-  PERFORM * FROM crm_sync_timeline(a, c, 'activity', jsonb_build_array(jsonb_build_object('key', 'a6', 'task', t)));
+  PERFORM * FROM pg_temp.tl(a, c, 'activity', jsonb_build_array(jsonb_build_object('key', 'a6', 'task', t)));
   PERFORM pg_temp.eq('a person''s', (SELECT status::text FROM tasks WHERE metadata->>'crm_remote_id' = 'a6'), 'cancelled');
   -- done here, but gone there: nothing is sent to what is not there
-  PERFORM * FROM crm_sync_timeline(a, c, 'activity', jsonb_build_array(jsonb_build_object('key', 'a7', 'task', t)));
+  PERFORM * FROM pg_temp.tl(a, c, 'activity', jsonb_build_array(jsonb_build_object('key', 'a7', 'task', t)));
   INSERT INTO crm_external_ids (organization_id, connection_id, object, sellton_id, remote_id, remote_deleted_at)
   VALUES (a, c, 'activity', crm_timeline_id(c, 'activity', 'a7', 'task'), 'a7', now());
   UPDATE tasks SET status = 'completed' WHERE id = crm_timeline_id(c, 'activity', 'a7', 'task');
   PERFORM pg_temp.eq('gone there', crm_task_sweep(a, c), 0);
   -- nobody here keeps it: no task, the row says so
-  SELECT * INTO r FROM crm_sync_timeline(a, c, 'activity', jsonb_build_array(jsonb_build_object('key', 'a9', 'deal_id', d, 'title', 'Open', 'content', 'x', 'task', t || '{"assigned_to_user_id": "tl-u9"}')));
+  SELECT * INTO r FROM pg_temp.tl(a, c, 'activity', jsonb_build_array(jsonb_build_object('key', 'a9', 'deal_id', d, 'title', 'Open', 'content', 'x', 'task', t || '{"assigned_to_user_id": "tl-u9"}')));
   IF r.task_id IS NOT NULL OR r.written <> 1 THEN RAISE EXCEPTION 'a task of nobody: %', to_jsonb(r); END IF;
   -- a deal that is deleted takes its rows along
   DELETE FROM deals WHERE id = (SELECT id FROM pg_temp.ids WHERE name = 'd2');
@@ -202,7 +211,7 @@ BEGIN
   PERFORM pg_temp.eq('not yet', purge_crm_remote_fields(), 0);
   PERFORM pg_temp.eq('then', purge_crm_remote_fields(now() + interval '25 hours'), 1);
   BEGIN
-    PERFORM * FROM crm_sync_timeline(a, c, 'note', '[]');
+    PERFORM * FROM pg_temp.tl(a, c, 'note', '[]');
     RAISE EXCEPTION 'of an ended connection';
   EXCEPTION WHEN SQLSTATE 'P0002' THEN NULL;
   END;
@@ -237,12 +246,13 @@ DECLARE
   f record;
 BEGIN
   FOR f IN SELECT p.oid::regprocedure AS sig, p.proname FROM pg_proc p JOIN pg_namespace s ON s.oid = p.pronamespace AND s.nspname = 'public'
-            WHERE p.proname IN ('crm_poll_slot', 'crm_reconcile_slot', 'crm_schedule_due', 'crm_reconcile_page', 'crm_reconcile_end', 'crm_timeline_id',
+            WHERE p.proname IN ('crm_poll_slot', 'crm_reconcile_slot', 'crm_schedule_due', 'crm_reconcile_page', 'crm_reconcile_end', 'crm_timeline_id', 'crm_timeline_lock', 'crm_timeline_choice', 'crm_timeline_take_off', 'crm_timeline_asked', 'crm_timeline_follow_link', 'crm_timeline_follow_connection',
                                 'crm_sync_timeline', 'crm_task_sweep', 'crm_note_records', 'crm_leave_out_links', 'purge_crm_remote_fields') LOOP
     IF has_function_privilege('anon', f.sig, 'EXECUTE') OR has_function_privilege('authenticated', f.sig, 'EXECUTE')
        OR NOT has_function_privilege('service_role', f.sig, 'EXECUTE') THEN RAISE EXCEPTION 'grants of %', f.sig; END IF;
     IF pg_get_functiondef(f.sig) ~* 'pipedrive|hubspot' THEN RAISE EXCEPTION 'a vendor in %', f.sig; END IF;
   END LOOP;
-  IF has_table_privilege('authenticated', 'crm_sync_schedule', 'SELECT') OR has_table_privilege('anon', 'crm_reconcile_seen', 'SELECT') THEN RAISE EXCEPTION 'tables'; END IF;
+  IF has_table_privilege('authenticated', 'crm_sync_schedule', 'SELECT') OR has_table_privilege('anon', 'crm_reconcile_seen', 'SELECT')
+     OR has_table_privilege('authenticated', 'crm_timeline_items', 'SELECT') OR has_table_privilege('anon', 'crm_timeline_names', 'SELECT') THEN RAISE EXCEPTION 'tables'; END IF;
 END $$;
 ROLLBACK;

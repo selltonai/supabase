@@ -707,7 +707,7 @@ Findings G1 and G3 of reads/CRM_STACK_ON_STAGE_2026_12_03.md. Service role only.
 - `crm_import_deals`: a deal's link is written with the deal; a row whose deal is there is answered with it (`created` true), never made twice.
 - `crm_undo_import`: also for a `failed` import. A record that is gone is not counted as kept. A record made before a restart (its link is older) is kept when something touched it after the part that made it had ended, also the resumed part itself (a won deal marks its company).
 
-### 9.14 The schedule, pulled notes and activities, kept fields (511, lane B of PLAN_CRM_CLOSE_GAPS_2026_12_03)
+### 9.15 The schedule, pulled notes and activities, kept fields (511, lane B of PLAN_CRM_CLOSE_GAPS_2026_12_03)
 After 506 to 510; vendor neutral; service role only. Callers: selltonai-modal `crm_connect` (runner.py, reconcile.py, timeline.py, resolver.py, push.py).
 
 - **`crm_sync_schedule`** (pk connection_id): `next_poll_at`, `next_reconcile_at`, `poll_job_id`, `reconcile_job_id` (queued, end not looked at yet), `poll_failures`. Written by **`crm_schedule_due(now, limit 200, max_per_org 2) returns jsonb {made, ended, polls, reconciles, faults}`** only (pg_cron `sellton-crm-sync-schedule`, every minute, made by 514 once the Modal code is deployed: an older worker fails a job without objects; spans workspaces like `crm_claim_jobs`). It queues `sync_run` jobs with payload `{workspace_id, connection_id, mode, scheduled: true}` and no objects: the poll hourly at the connection's own second (`crm_poll_slot`), key `sync_run:<connection>`; the reconcile on Sunday between 01:00 and 04:00 UTC (`crm_reconcile_slot`), only at night (01 to 04), key `sync_run:<connection>:reconcile`. Due: active, not paused, a CRM, first import done. Left for the next minute with its time kept: a job of the connection waits for the budget (`result.waiting_for` `budget`, `run_after` ahead), its webhooks are being unregistered, its own job under that key has begun. A job that was never begun stands for the poll. Missed hours are made up once. A poll that failed: the next after 1, 2, 4, 8, 16, then 24 hours, `last_error` `poll_failed: <code>: <text>` (a reason of another kind stays); one that ends well clears both. A reconcile that failed: the next night.
@@ -780,8 +780,8 @@ Customer words (COPY.md), the model prompts (template files), secrets (server en
 | 485 | I-12 | `crm_import_deals`, `crm_undo_import` (7.3) |
 | 486 | I-14 | deal files |
 | 487 to 499 | spare (I) | |
-| 511 | lane B | the sync schedule, the id list of a reconcile, pulled notes and activities, kept fields (9.14) |
-| 514 | lane B | the cron of the sync schedule, after the Modal code (9.14) |
+| 511 | lane B | the sync schedule, the id list of a reconcile, pulled notes and activities, kept fields (9.15) |
+| 514 | lane B | the cron of the sync schedule, after the Modal code (9.15) |
 
 Merge order per phase: supabase (DB, then I), Modal (M, then I), app (W, then I).
 

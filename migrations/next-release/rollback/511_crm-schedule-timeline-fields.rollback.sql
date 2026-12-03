@@ -10,6 +10,11 @@ BEGIN
   END IF;
 END;
 $do$;
+DROP TRIGGER IF EXISTS trg_crm_timeline_follow_connection ON public.crm_connections;
+DROP TRIGGER IF EXISTS trg_crm_timeline_follow_link_gone ON public.crm_external_ids;
+DROP TRIGGER IF EXISTS trg_crm_timeline_follow_link ON public.crm_external_ids;
+DROP FUNCTION IF EXISTS public.crm_timeline_follow_connection();
+DROP FUNCTION IF EXISTS public.crm_timeline_follow_link();
 DROP TRIGGER IF EXISTS trg_crm_drop_remote_fields ON public.crm_external_ids;
 DROP TRIGGER IF EXISTS trg_crm_cut_staged_fields ON public.crm_sync_records;
 DROP FUNCTION IF EXISTS public.crm_drop_remote_fields();
@@ -18,7 +23,11 @@ DROP FUNCTION IF EXISTS public.purge_crm_remote_fields(timestamptz, integer);
 DROP FUNCTION IF EXISTS public.crm_leave_out_links(text, uuid, text, text[]);
 DROP FUNCTION IF EXISTS public.crm_note_records(text, uuid, text, jsonb);
 DROP FUNCTION IF EXISTS public.crm_task_sweep(text, uuid, integer);
-DROP FUNCTION IF EXISTS public.crm_sync_timeline(text, uuid, text, jsonb);
+DROP FUNCTION IF EXISTS public.crm_sync_timeline(text, uuid, text, jsonb, jsonb);
+DROP FUNCTION IF EXISTS public.crm_timeline_asked(text, uuid, text, integer);
+DROP FUNCTION IF EXISTS public.crm_timeline_take_off(uuid, text[], text, text[], boolean);
+DROP FUNCTION IF EXISTS public.crm_timeline_choice(jsonb);
+DROP FUNCTION IF EXISTS public.crm_timeline_lock(uuid);
 DROP FUNCTION IF EXISTS public.crm_timeline_id(uuid, text, text, text);
 DROP FUNCTION IF EXISTS public.crm_schedule_due(timestamptz, integer, integer);
 DROP FUNCTION IF EXISTS public.crm_reconcile_page(text, uuid, uuid, text, text[]);
@@ -35,7 +44,9 @@ LANGUAGE sql
 IMMUTABLE
 AS $$ SELECT ARRAY['mostly_private_ok', 'pull_filter_remote_id', 'pull_pipeline_remote_ids', 'pull_private_records', 'push_pipeline_id', 'watch_signals']::text[] $$;
 
-DROP FUNCTION IF EXISTS public.crm_reconcile_end(text, uuid, uuid, text, numeric, integer);
+DROP FUNCTION IF EXISTS public.crm_reconcile_end(text, uuid, uuid, text, numeric, integer, integer);
+DROP TABLE IF EXISTS public.crm_timeline_names;
+DROP TABLE IF EXISTS public.crm_timeline_items;
 DROP TABLE IF EXISTS public.crm_reconcile_seen;
 DROP TABLE IF EXISTS public.crm_sync_schedule;
 DROP INDEX IF EXISTS public.idx_crm_sync_runs_first_import_done;
