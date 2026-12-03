@@ -42,7 +42,7 @@ BEGIN
   v := jsonb_build_object('key', p_key, 'names', to_jsonb(p_names), 'title', 'T', 'content', w, 'deal_id', d, 'contact_id', p, 'company_id', k);
   IF p_task THEN
     v := v || jsonb_build_object('deal_id', NULL, 'contact_id', NULL, 'company_id', NULL, 'task', jsonb_build_object('title', w,
-      'description', w, 'assigned_to_user_id', 'tp-u1', 'deal_id', d, 'contact_id', p, 'company_id', k));
+      'description', w, 'due_at', '2026-12-09', 'assigned_to_user_id', 'tp-u1', 'deal_id', d, 'contact_id', p, 'company_id', k));
   END IF;
   SELECT * INTO r FROM crm_sync_timeline('tp-a', pg_temp.id('c'), p_object, jsonb_build_array(v),
     COALESCE(p_choice, (SELECT settings FROM crm_connections WHERE id = pg_temp.id('c'))));
@@ -64,6 +64,10 @@ CREATE FUNCTION pg_temp.words(p_object text, p_key text) RETURNS integer LANGUAG
 $$;
 CREATE FUNCTION pg_temp.asked(p_object text) RETURNS text LANGUAGE sql AS $$
   SELECT COALESCE(string_agg(q, ',' ORDER BY q), '') FROM crm_timeline_asked('tp-a', pg_temp.id('c'), p_object, 200) q
+$$;
+-- asked for, and answered once
+CREATE FUNCTION pg_temp.tried(p_object text) RETURNS integer LANGUAGE sql AS $$
+  SELECT crm_timeline_answered('tp-a', pg_temp.id('c'), p_object, ARRAY(SELECT q FROM crm_timeline_asked('tp-a', pg_temp.id('c'), p_object, 200) q), '{}')
 $$;
 
 DO $$

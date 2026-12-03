@@ -43,7 +43,7 @@ BEGIN
   v := jsonb_build_object('key', p_key, 'names', to_jsonb(p_names), 'title', 'T', 'content', w, 'deal_id', d, 'contact_id', p, 'company_id', k);
   IF p_task THEN
     v := v || jsonb_build_object('deal_id', NULL, 'contact_id', NULL, 'company_id', NULL, 'task', jsonb_build_object('title', w,
-      'description', w, 'assigned_to_user_id', 'tp-u1', 'deal_id', d, 'contact_id', p, 'company_id', k));
+      'description', w, 'due_at', '2026-12-09', 'assigned_to_user_id', 'tp-u1', 'deal_id', d, 'contact_id', p, 'company_id', k));
   END IF;
   SELECT * INTO r FROM crm_sync_timeline('tp-a', pg_temp.id('c'), p_object, jsonb_build_array(v),
     COALESCE(p_choice, (SELECT settings FROM crm_connections WHERE id = pg_temp.id('c'))));
@@ -66,6 +66,10 @@ $$;
 CREATE FUNCTION pg_temp.asked(p_object text) RETURNS text LANGUAGE sql AS $$
   SELECT COALESCE(string_agg(q, ',' ORDER BY q), '') FROM crm_timeline_asked('tp-a', pg_temp.id('c'), p_object, 200) q
 $$;
+-- asked for, and answered once
+CREATE FUNCTION pg_temp.tried(p_object text) RETURNS integer LANGUAGE sql AS $$
+  SELECT crm_timeline_answered('tp-a', pg_temp.id('c'), p_object, ARRAY(SELECT q FROM crm_timeline_asked('tp-a', pg_temp.id('c'), p_object, 200) q), '{}')
+$$;
 
 CREATE TABLE pg_temp.remote (object text, key text, names text[], task boolean, PRIMARY KEY (object, key));
 CREATE FUNCTION pg_temp.seen(p_names text[]) RETURNS boolean LANGUAGE sql STABLE AS $$
@@ -75,7 +79,7 @@ CREATE FUNCTION pg_temp.seen(p_names text[]) RETURNS boolean LANGUAGE sql STABLE
 $$;
 DO $$
 DECLARE
-  c uuid; run integer; step integer; k integer; o2 text; key1 text; nm text[]; w record; i record; what text; shown integer := 0; hidden integer := 0; ended boolean; flips integer := 0;
+  c uuid; run integer; step integer; k integer; o2 text; key1 text; nm text[]; w record; i record; what text; shown integer := 0; hidden integer := 0; ended boolean; flips integer := 0; begun timestamptz;
 BEGIN
   PERFORM setseed(0.511);
   PERFORM pg_temp.make();
@@ -88,6 +92,7 @@ BEGIN
     UPDATE crm_external_ids SET private_remote_at = NULL, remote_deleted_at = NULL, tombstoned_at = NULL WHERE connection_id = c;
     INSERT INTO crm_external_ids (organization_id, connection_id, object, sellton_id, remote_id) SELECT 'tp-a', c, x.kind, x.sellton_id, x.n::text FROM pg_temp.world x ON CONFLICT DO NOTHING;
     UPDATE crm_connections SET status = 'active', settings = '{}' WHERE id = c;
+    begun := (SELECT q.timeline_choice_at FROM crm_connections q WHERE q.id = c);
     FOR k IN 1..4 LOOP
       o2 := CASE WHEN k <= 2 THEN 'note' ELSE 'activity' END;
       nm := ARRAY(SELECT x.kind || ':' || x.n FROM pg_temp.world x WHERE random() < 0.35 ORDER BY x.kind, x.n);
@@ -111,7 +116,7 @@ BEGIN
         WHEN 'link' THEN INSERT INTO crm_external_ids (organization_id, connection_id, object, sellton_id, remote_id) VALUES ('tp-a', c, w.kind, w.sellton_id, w.n::text) ON CONFLICT DO NOTHING;
         WHEN 'choice' THEN UPDATE crm_connections SET settings = (ARRAY['{}', '{"pull_private_records": true}', '{"pull_pipeline_remote_ids": ["1"]}', '{"pull_pipeline_remote_ids": ["2"]}'])[1 + floor(random() * 4)::int]::jsonb WHERE id = c;
         WHEN 'end' THEN UPDATE crm_connections SET status = CASE WHEN status = 'active' THEN 'disconnected' ELSE 'active' END WHERE id = c;
-        WHEN 'ask' THEN PERFORM pg_temp.asked(i.object);
+        WHEN 'ask' THEN PERFORM pg_temp.tried(i.object);
       END CASE;
       ended := (SELECT status = 'disconnected' FROM crm_connections WHERE id = c);
       FOR i IN SELECT r.*, pg_temp.seen(r.names) AS seen FROM pg_temp.remote r LOOP
@@ -121,10 +126,11 @@ BEGIN
     END LOOP;
     -- the connection is open; what is asked for is read by its id, and what never came is read by the list
     UPDATE crm_connections SET status = 'active' WHERE id = c;
-    FOR i IN SELECT r.* FROM pg_temp.remote r WHERE NOT EXISTS (SELECT 1 FROM crm_timeline_items x WHERE x.object = r.object AND x.remote_id = r.key) LOOP
+    FOR i IN SELECT r.* FROM pg_temp.remote r WHERE NOT EXISTS (SELECT 1 FROM crm_timeline_items x WHERE x.object = r.object AND x.remote_id = r.key)
+               OR (SELECT q.timeline_choice_at FROM crm_connections q WHERE q.id = c) IS DISTINCT FROM begun LOOP   -- the lists are read in full
       PERFORM pg_temp.put(i.object, i.key, i.names, i.task);
     END LOOP;
-    UPDATE crm_timeline_items SET tries = 0;   -- after five tries: its next change
+    UPDATE crm_timeline_items SET tries = 0;   -- after five answers: the next weekly list
     FOREACH o2 IN ARRAY ARRAY['note', 'activity'] LOOP
       FOR key1 IN SELECT * FROM crm_timeline_asked('tp-a', c, o2, 200) LOOP
         SELECT * INTO i FROM pg_temp.remote r WHERE r.object = o2 AND r.key = key1;
