@@ -30,10 +30,14 @@ BEGIN
   IF (r::JSONB->>'skipped_locked')::INTEGER <> 1 OR (r::JSONB->>'written')::INTEGER <> 4 OR (r::JSONB->>'finished')::BOOLEAN THEN RAISE EXCEPTION 'beside a held deal: %', r; END IF;
   PERFORM dblink_exec('a', 'COMMIT');
   SELECT x INTO r FROM dblink('b', 'SELECT public.crm_run_followup_starts(10)::TEXT') AS t(x TEXT);
-  IF (r::JSONB->>'written')::INTEGER <> 1 OR NOT (r::JSONB->>'finished')::BOOLEAN THEN RAISE EXCEPTION 'once it is free: %', r; END IF;
+  IF (r::JSONB->>'written')::INTEGER <> 1 THEN RAISE EXCEPTION 'once it is free: %', r; END IF;
+  SELECT x INTO r FROM dblink('b', 'SELECT public.crm_run_followup_starts(10)::TEXT') AS t(x TEXT);
+  IF NOT (r::JSONB->>'finished')::BOOLEAN THEN RAISE EXCEPTION 'the last pass: %', r; END IF;
   IF (SELECT COUNT(DISTINCT next_nurture_at) FROM public.deals WHERE organization_id = 'org_fsc') <> 1 THEN RAISE EXCEPTION 'one day for five deals'; END IF;
 
-  -- two runners: the second finds the start taken and takes nothing
+  -- N4: a row that points at a deal (a foreign key's share lock) is no reason to skip it
+  PERFORM public.set_crm_pipeline_mode('org_fsc', id, 'u_fsc', 'engage') FROM public.pipelines WHERE organization_id = 'org_fsc';
+  UPDATE public.deals SET next_nurture_at = NULL WHERE organization_id = 'org_fsc';
   PERFORM public.set_crm_pipeline_mode('org_fsc', id, 'u_fsc', 'engage') FROM public.pipelines WHERE organization_id = 'org_fsc';
   PERFORM dblink_disconnect('a');
   PERFORM dblink_disconnect('b');
@@ -46,6 +50,13 @@ DECLARE
 BEGIN
   PERFORM dblink_connect('a', c);
   PERFORM dblink_connect('b', c);
+  PERFORM dblink_exec('a', 'BEGIN');
+  PERFORM * FROM dblink('a', 'SELECT id::TEXT FROM public.deals WHERE id = ''d5150000-0000-4000-8000-000000000003'' FOR KEY SHARE') AS t(x TEXT);
+  SELECT x INTO r FROM dblink('b', 'SELECT public.crm_run_followup_starts(10)::TEXT') AS t(x TEXT);
+  IF (r::JSONB->>'skipped_locked')::INTEGER <> 0 OR (r::JSONB->>'written')::INTEGER <> 5 THEN RAISE EXCEPTION 'beside a key share lock: %', r; END IF;
+  PERFORM dblink_exec('a', 'COMMIT');
+
+  -- two runners: the second finds the start taken and takes nothing
   PERFORM dblink_exec('a', 'BEGIN');
   PERFORM * FROM dblink('a', 'SELECT public.crm_run_followup_starts(10)::TEXT') AS t(x TEXT);
   SELECT x INTO r FROM dblink('b', 'SELECT public.crm_run_followup_starts(10)::TEXT') AS t(x TEXT);

@@ -143,7 +143,6 @@ BEGIN
   -- the switch touches no deal, and until the deals are spread nothing of the pipeline is due, ever
   PERFORM pg_temp.eq((SELECT COUNT(*)::INTEGER FROM public.deals WHERE pipeline_id = pg_temp.p('Upsell') AND next_nurture_at > NOW()), 1, '3 no deal touched');
   PERFORM pg_temp.eq((SELECT COUNT(*)::INTEGER FROM public.claim_crm_due_deals('org_md_a', NOW() + INTERVAL '300 days', 500)), 0, '3 not due before the spread');
-  PERFORM pg_temp.eq((SELECT COUNT(*)::INTEGER FROM public.crm_due_nurture_workspaces(NOW() + INTERVAL '300 days') WHERE organization_id = 'org_md_a'), 0, '3 not asked for before the spread');
   r := public.crm_run_followup_starts(7);
   PERFORM pg_temp.eq((r->>'looked_at')::INTEGER, 7, '3 a batch');
   PERFORM pg_temp.eq((r->>'finished')::BOOLEAN, FALSE, '3 not finished');
@@ -153,7 +152,7 @@ BEGIN
     r := public.crm_run_followup_starts(7);
     n := n + 1;
   END LOOP;
-  PERFORM pg_temp.eq(n, 7, '3 forty-nine deals in seven batches and one that finds nothing');
+  PERFORM pg_temp.eq(n, 7, '3 forty-nine deals in seven batches, then the pass that finds none left');
   PERFORM pg_temp.eq((r->>'waiting')::INTEGER, 0, '3 none waits');
   PERFORM pg_temp.eq((public.crm_run_followup_starts())->>'pipeline_id', NULL::TEXT, '3 nothing left');
   PERFORM pg_temp.eq((SELECT COUNT(*)::INTEGER FROM public.deals WHERE pipeline_id = pg_temp.p('Upsell') AND updated_at > v_updated), 0, '3 updated_at stays');
@@ -183,6 +182,53 @@ BEGIN
   PERFORM public.set_crm_pipeline_mode('org_md_a', pg_temp.p('Upsell'), 'u_md', 'monitor');
   PERFORM pg_temp.eq((SELECT COUNT(*)::INTEGER FROM public.crm_followup_starts WHERE pipeline_id = pg_temp.p('Upsell')), 0, '3 off: the start goes');
   PERFORM pg_temp.eq((SELECT COUNT(*)::INTEGER FROM public.claim_crm_due_deals('org_md_a', NOW() + INTERVAL '300 days', 500)), 0, '3 monitor: nothing due, ever');
+  -- N1: a start done 30 days late counts from its first batch, never from when the switch was turned
+  PERFORM public.set_crm_pipeline_mode('org_md_a', pg_temp.p('Upsell'), 'u_md', 'nurture');
+  SET LOCAL session_replication_role = replica;
+  UPDATE public.deals SET next_nurture_at = NOW() - INTERVAL '60 days' WHERE pipeline_id = pg_temp.p('Upsell');
+  SET LOCAL session_replication_role = origin;
+  UPDATE public.crm_followup_starts SET started_at = NOW() - INTERVAL '30 days' WHERE pipeline_id = pg_temp.p('Upsell');
+  r := public.crm_run_followup_starts(7);
+  PERFORM pg_temp.eq((SELECT MIN(next_nurture_at) FROM public.deals WHERE pipeline_id = pg_temp.p('Upsell') AND next_nurture_at > NOW()), NOW() + INTERVAL '10 days', '3 N1 the first day');
+  -- and a gap of more than a day between two batches counts again, from the first deal
+  UPDATE public.crm_followup_starts SET anchor_at = anchor_at - INTERVAL '30 days', first_at = first_at - INTERVAL '30 days' WHERE pipeline_id = pg_temp.p('Upsell');
+  SET LOCAL session_replication_role = replica;
+  UPDATE public.deals SET next_nurture_at = next_nurture_at - INTERVAL '30 days' WHERE pipeline_id = pg_temp.p('Upsell');
+  SET LOCAL session_replication_role = origin;
+  n := 0;
+  LOOP
+    r := public.crm_run_followup_starts(7);
+    n := n + 1;
+    EXIT WHEN (r->>'finished')::BOOLEAN OR n > 20;
+  END LOOP;
+  PERFORM pg_temp.eq((r->>'finished')::BOOLEAN, TRUE, '3 N1 finished');
+  PERFORM pg_temp.eq((SELECT COUNT(*)::INTEGER FROM public.claim_crm_due_deals('org_md_a', NOW() + INTERVAL '9 days', 500)), 0, '3 N1 none due before the days are over');
+  PERFORM pg_temp.eq((SELECT MAX(c)::INTEGER FROM (SELECT COUNT(*) AS c FROM public.deals WHERE pipeline_id = pg_temp.p('Upsell') AND nurture_enabled GROUP BY next_nurture_at) x) <= 20, TRUE, '3 N1 twenty a day');
+
+  -- N3: a deal the cursor went past (no time, or one before the first day) is done before the start is finished
+  PERFORM public.set_crm_pipeline_mode('org_md_a', pg_temp.p('Upsell'), 'u_md', 'suggest');
+  PERFORM public.set_crm_pipeline_mode('org_md_a', pg_temp.p('Upsell'), 'u_md', 'nurture');
+  FOR n IN 1..7 LOOP r := public.crm_run_followup_starts(7); END LOOP;
+  SET LOCAL session_replication_role = replica;
+  UPDATE public.deals SET next_nurture_at = NULL WHERE id = 'd5130000-0000-4000-8000-000000000001';
+  UPDATE public.deals SET next_nurture_at = NOW() - INTERVAL '1 day' WHERE id = 'd5130000-0000-4000-8000-000000000002';
+  SET LOCAL session_replication_role = origin;
+  r := public.crm_run_followup_starts(7);
+  PERFORM pg_temp.eq((r->>'finished')::BOOLEAN, FALSE, '3 N3 not finished while one is left');
+  PERFORM pg_temp.eq((r->>'written')::INTEGER, 2, '3 N3 the two that were left');
+  r := public.crm_run_followup_starts(7);
+  PERFORM pg_temp.eq((r->>'finished')::BOOLEAN, TRUE, '3 N3 then finished');
+  PERFORM pg_temp.eq((SELECT COUNT(*)::INTEGER FROM public.deals WHERE pipeline_id = pg_temp.p('Upsell') AND nurture_enabled
+                      AND (next_nurture_at IS NULL OR next_nurture_at < NOW() + INTERVAL '10 days')), 0, '3 N3 none before the first day');
+
+  -- without any new caller: 466's due read does the batches itself, so a pipeline never stays stopped
+  PERFORM public.set_crm_pipeline_mode('org_md_a', pg_temp.p('Upsell'), 'u_md', 'engage');
+  PERFORM public.set_crm_pipeline_mode('org_md_a', pg_temp.p('Upsell'), 'u_md', 'nurture');
+  PERFORM * FROM public.crm_due_nurture_workspaces(NOW());
+  PERFORM pg_temp.eq((SELECT COUNT(*)::INTEGER FROM public.crm_followup_starts WHERE finished_at IS NULL), 0, '3 the due read finished the start');
+  PERFORM pg_temp.eq((SELECT COUNT(*)::INTEGER FROM public.claim_crm_due_deals('org_md_a', NOW() + INTERVAL '9 days', 500)), 0, '3 and nothing is due early');
+  PERFORM pg_temp.eq((SELECT COUNT(*)::INTEGER FROM public.crm_due_nurture_workspaces(NOW() + INTERVAL '300 days') WHERE organization_id = 'org_md_a'), 1, '3 and it is due in time');
+  PERFORM public.set_crm_pipeline_mode('org_md_a', pg_temp.p('Upsell'), 'u_md', 'monitor');
   PERFORM pg_temp.refused('SELECT public.crm_run_followup_starts(0)', '22023', 'input_invalid');
   PERFORM pg_temp.refused('SELECT public.crm_run_followup_starts(2001)', '22023', 'input_invalid');
   DELETE FROM public.deals WHERE pipeline_id = pg_temp.p('Upsell');

@@ -86,6 +86,11 @@ BEGIN
   t := CLOCK_TIMESTAMP();
   IF EXISTS (SELECT 1 FROM public.claim_crm_due_deals('org_att_scale', NOW() + INTERVAL '300 days', 500)) THEN RAISE EXCEPTION 'due before the spread'; END IF;
   RAISE NOTICE '% ms: a claim before the spread', ROUND(EXTRACT(EPOCH FROM (CLOCK_TIMESTAMP() - t)) * 1000, 1);
+  t := CLOCK_TIMESTAMP();
+  PERFORM * FROM public.crm_due_nurture_workspaces(NOW());
+  ms := ROUND(EXTRACT(EPOCH FROM (CLOCK_TIMESTAMP() - t)) * 1000, 1);
+  RAISE NOTICE '% ms (budget 2000): a due read that does its batches', ms;
+  IF ms > 2000 THEN RAISE EXCEPTION 'the due read took % ms', ms; END IF;
   n := 0;
   v_worst := 0;
   LOOP
@@ -96,7 +101,7 @@ BEGIN
     EXIT WHEN (v_batch->>'finished')::BOOLEAN OR n > 150;
   END LOOP;
   RAISE NOTICE '% batches of 1000, the slowest % ms (budget 1000)', n, v_worst;
-  IF n > 101 OR v_worst > 1000 THEN RAISE EXCEPTION 'batches: %, slowest % ms', n, v_worst; END IF;
+  IF n > 102 OR v_worst > 1000 THEN RAISE EXCEPTION 'batches: %, slowest % ms', n, v_worst; END IF;
   SELECT MAX(c) INTO n FROM (SELECT COUNT(*) AS c FROM public.deals WHERE organization_id = 'org_att_scale' AND closed_at IS NULL GROUP BY next_nurture_at) x;
   IF n > 1667 OR (SELECT MAX(next_nurture_at) FROM public.deals WHERE organization_id = 'org_att_scale') > NOW() + INTERVAL '75 days'
      OR (SELECT MIN(next_nurture_at) FROM public.deals WHERE organization_id = 'org_att_scale' AND closed_at IS NULL) < NOW() + INTERVAL '14 days'

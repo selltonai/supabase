@@ -1,6 +1,38 @@
 -- Rollback of 513_crm-pipeline-modes-attention. followups_enabled keeps its value, so follow-ups go on as the mode left
--- them; the modes and the set-aside marks are lost.
+-- them; the modes and the set-aside marks are lost. A pipeline whose deals are not spread yet gets its days here, all at once
+-- (early_days from now, the quietest first, 20 a day), so nothing of it is due when the gate goes. updated_at stays.
 SET LOCAL lock_timeout = '10s';
+
+DO $$
+DECLARE
+  v_keep TEXT := current_setting('app.crm_keep_updated_at', TRUE);
+BEGIN
+  IF to_regclass('public.crm_followup_starts') IS NULL THEN
+    RETURN;
+  END IF;
+  -- nobody starts or spreads one meanwhile
+  LOCK TABLE public.crm_followup_starts IN SHARE ROW EXCLUSIVE MODE;
+  PERFORM set_config('app.crm_keep_updated_at', 'on', TRUE);
+  WITH todo AS (
+    SELECT d.id, d.pipeline_id,
+           ROW_NUMBER() OVER (PARTITION BY d.pipeline_id ORDER BY d.last_activity_at, d.id) - 1 AS n,
+           COUNT(*) OVER (PARTITION BY d.pipeline_id) AS total
+    FROM public.crm_followup_starts f
+    JOIN public.deals d ON d.pipeline_id = f.pipeline_id AND d.organization_id = f.organization_id
+    WHERE f.finished_at IS NULL AND d.closed_at IS NULL AND d.nurture_enabled
+  ), slots AS (
+    SELECT t.id,
+           NOW() + MAKE_INTERVAL(days => COALESCE(pr.early_days, 14) + (t.n / GREATEST(20, CEIL(t.total / 60.0)::BIGINT))::INTEGER) AS at
+    FROM todo t
+    LEFT JOIN public.pipeline_nurture_prefs pr ON pr.pipeline_id = t.pipeline_id
+  )
+  UPDATE public.deals d
+  SET next_nurture_at = s.at
+  FROM slots s
+  WHERE d.id = s.id AND (d.next_nurture_at IS NULL OR d.next_nurture_at < s.at);
+  PERFORM set_config('app.crm_keep_updated_at', COALESCE(v_keep, ''), TRUE);
+END;
+$$;
 
 -- 466's bodies again
 CREATE OR REPLACE FUNCTION public.crm_due_nurture_workspaces(

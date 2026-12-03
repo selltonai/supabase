@@ -25,9 +25,14 @@
 --              with its own switch on gets a time no earlier than early_days from then, the quietest first, at most 20 a
 --              day (more only when that would take over 60 days); a later time it already had stays. Deals with their
 --              own switch off stay off. The switch itself touches no deal: it leaves a row in crm_followup_starts,
---              crm_run_followup_starts(limit) does the deals in batches (called by Modal's dispatcher, every 2 minutes;
---              deals locked by id, never waited for), and until it is finished 466's two functions answer nothing for
---              the pipeline (466's bodies plus one condition, marked "513").
+--              crm_run_followup_starts(limit) does the deals in batches (deals locked by id, never waited for), and until
+--              it is finished 466's two functions answer nothing for the pipeline (466's bodies plus what is marked
+--              "513"). 466's due read, which Modal's dispatcher on stage already asks every two minutes, runs up to five
+--              batches itself, so the switch is safe whether or not the Modal part of this lane is deployed; that part
+--              (nurture_queue.run_followup_starts) only makes it quicker and runs on a weekend too.
+--              The days count from the batch that takes the first deal, not from the switch; a start that is not finished
+--              a day later begins again from that moment (a time that is later already stays). Before it is finished,
+--              every deal that still has no time, or one before the first day, gets one.
 --            C3. The needs-attention list, rules only, no model:
 --              health_at_risk     468's at_risk rules (same numbers)
 --              close_date_passed  expected_close_date before today
@@ -130,6 +135,7 @@ CREATE TABLE IF NOT EXISTS public.crm_followup_starts (
   pipeline_id UUID PRIMARY KEY REFERENCES public.pipelines(id) ON DELETE CASCADE,
   organization_id TEXT NOT NULL REFERENCES public.organization(id) ON DELETE CASCADE,
   started_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  anchor_at TIMESTAMPTZ,
   first_at TIMESTAMPTZ,
   per_day BIGINT,
   cursor_activity_at TIMESTAMPTZ,
@@ -187,6 +193,7 @@ DECLARE
   v_keep TEXT := current_setting('app.crm_keep_updated_at', TRUE);
   v_start public.crm_followup_starts;
   v_total BIGINT;
+  v_last BOOLEAN := FALSE;
   v_ids UUID[];
   v_ats TIMESTAMPTZ[];
   v_locked UUID[];
@@ -205,18 +212,24 @@ BEGIN
   -- the one that waited longest, so a page with a busy deal never holds up the other pipelines
   ORDER BY COALESCE(s.tried_at, s.started_at), s.pipeline_id
   LIMIT 1
-  FOR UPDATE SKIP LOCKED;
+  FOR NO KEY UPDATE SKIP LOCKED;
   IF NOT FOUND THEN
     RETURN JSONB_BUILD_OBJECT('pipeline_id', NULL, 'looked_at', 0, 'written', 0, 'skipped_locked', 0, 'finished', FALSE, 'waiting', 0);
   END IF;
 
-  IF v_start.first_at IS NULL THEN
+  -- The days count from the batch that takes the first deal. A start that is still not finished a day later (nobody ran it,
+  -- or a deal stayed locked) begins again from now, else its first days would be past when it is finished and due at once.
+  IF v_start.anchor_at IS NULL OR v_start.anchor_at < p_now - INTERVAL '1 day' THEN
+    v_start.anchor_at := GREATEST(v_start.started_at, p_now);
+    v_start.done := 0;
+    v_start.cursor_activity_at := NULL;
+    v_start.cursor_deal_id := NULL;
     SELECT COUNT(*) INTO v_total
     FROM public.deals d
     WHERE d.organization_id = v_start.organization_id AND d.pipeline_id = v_start.pipeline_id
       AND d.closed_at IS NULL AND d.nurture_enabled;
     v_start.per_day := GREATEST(20, CEIL(v_total / 60.0)::BIGINT);
-    v_start.first_at := v_start.started_at + MAKE_INTERVAL(days => COALESCE(
+    v_start.first_at := v_start.anchor_at + MAKE_INTERVAL(days => COALESCE(
       (SELECT pr.early_days FROM public.pipeline_nurture_prefs pr WHERE pr.pipeline_id = v_start.pipeline_id), 14));
   END IF;
 
@@ -235,12 +248,31 @@ BEGIN
     ORDER BY d.last_activity_at, d.id
     LIMIT p_limit
   ) q;
+
+  -- The order is through: what the cursor went past (switched on, or active again, since) and has no time, or one before the
+  -- first day, comes last. Only when there is none the start is finished.
+  IF CARDINALITY(v_ids) = 0 THEN
+    v_last := TRUE;
+    SELECT COALESCE(ARRAY_AGG(q.id ORDER BY q.last_activity_at, q.id), '{}') INTO v_ids
+    FROM (
+      SELECT d.id, d.last_activity_at
+      FROM public.deals d
+      WHERE d.organization_id = v_start.organization_id
+        AND d.pipeline_id = v_start.pipeline_id
+        AND d.closed_at IS NULL
+        AND d.nurture_enabled
+        AND (d.next_nurture_at IS NULL OR d.next_nurture_at < v_start.first_at)
+      ORDER BY d.last_activity_at, d.id
+      LIMIT p_limit
+    ) q;
+  END IF;
   v_looked := CARDINALITY(v_ids);
 
   IF v_looked > 0 THEN
+    -- A row that only points at a deal (a foreign key's lock) is no reason to skip it.
     SELECT COALESCE(ARRAY_AGG(l.id), '{}') INTO v_locked
     FROM (
-      SELECT d.id FROM public.deals d WHERE d.id = ANY (v_ids) ORDER BY d.id FOR UPDATE SKIP LOCKED
+      SELECT d.id FROM public.deals d WHERE d.id = ANY (v_ids) ORDER BY d.id FOR NO KEY UPDATE SKIP LOCKED
     ) l;
     v_skipped := v_looked - CARDINALITY(v_locked);
 
@@ -263,15 +295,16 @@ BEGIN
 
   IF v_skipped = 0 THEN
     v_start.done := v_start.done + v_looked;
-    v_finished := v_looked < p_limit;
-    IF v_looked > 0 THEN
+    v_finished := v_last AND v_looked = 0;
+    IF v_looked > 0 AND NOT v_last THEN
       v_start.cursor_activity_at := v_ats[v_looked];
       v_start.cursor_deal_id := v_ids[v_looked];
     END IF;
   END IF;
 
   UPDATE public.crm_followup_starts s
-  SET first_at = v_start.first_at,
+  SET anchor_at = v_start.anchor_at,
+      first_at = v_start.first_at,
       per_day = v_start.per_day,
       done = v_start.done,
       cursor_activity_at = v_start.cursor_activity_at,
@@ -290,21 +323,34 @@ $$;
 COMMENT ON FUNCTION public.crm_run_followup_starts(INTEGER, TIMESTAMPTZ) IS
   '513 (F2): one batch of the first follow-up days of a pipeline whose follow-ups went on; spans workspaces (the dispatcher only).';
 
--- 466's two functions: the same bodies plus one condition, marked "513".
+-- 466's two functions: the same bodies plus what is marked "513" (the condition; the due read also runs up to five batches,
+-- so it is VOLATILE now; a batch that fails is logged and never stops the read).
 CREATE OR REPLACE FUNCTION public.crm_due_nurture_workspaces(
   p_now TIMESTAMPTZ DEFAULT NOW(),
   p_limit INTEGER DEFAULT 500
 )
 RETURNS TABLE (organization_id TEXT, due_count BIGINT, oldest_due_at TIMESTAMPTZ)
 LANGUAGE plpgsql
-STABLE
+VOLATILE
 SECURITY DEFINER
 SET search_path = public, pg_temp
 AS $$
+DECLARE
+  v_start JSONB;   -- 513
 BEGIN
   IF p_now IS NULL OR p_limit IS NULL OR p_limit < 1 OR p_limit > 5000 THEN
     RAISE EXCEPTION 'p_now and a limit of 1 to 5000 are required' USING ERRCODE = '22023', DETAIL = 'input_invalid';
   END IF;
+
+  -- 513: the starts' batches, one at a time for the pipeline that waited longest
+  BEGIN
+    FOR i IN 1..5 LOOP
+      v_start := public.crm_run_followup_starts(1000);
+      EXIT WHEN v_start->>'pipeline_id' IS NULL OR (v_start->>'waiting')::INTEGER = 0;
+    END LOOP;
+  EXCEPTION WHEN OTHERS THEN
+    RAISE WARNING 'crm_due_nurture_workspaces: follow-up starts: % %', SQLSTATE, SQLERRM;
+  END;
 
   RETURN QUERY
   SELECT d.organization_id, COUNT(*), MIN(d.next_nurture_at)
