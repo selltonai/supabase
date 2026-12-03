@@ -20,7 +20,7 @@
 --            made until an admin turns pull_activity_tasks on. Applied before that code, 511 starts nothing.
 -- Contract:  Two tables, two columns, one enum value, nine functions and two trigger functions, one trigger on crm_sync_records
 --            and one on crm_external_ids. Replaced: 502 crm_reconcile_finish (its answer is the same), 508
---            crm_connection_admin_keys (one key more). docs/CONTRACT_CRM.md 9.13.
+--            crm_connection_admin_keys (one key more). docs/CONTRACT_CRM.md 9.14.
 -- Depends:   480, 481, 482, 501, 502, 503, 505, 508. It comes after 506 to 510; the one column of theirs it reads
 --            (crm_external_ids.remote_read_at, 506) is added here too when it is not there.
 -- Rollback:  rollback/511_crm-schedule-timeline-fields.rollback.sql

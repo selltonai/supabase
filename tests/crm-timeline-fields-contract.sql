@@ -1,5 +1,5 @@
 -- Disposable database only, after 511 and tests/fixtures/crm-timeline-bootstrap.sql. Rolled back.
--- docs/CONTRACT_CRM.md 9.13 (511): pulled notes and activities, their tasks, what Sellton has no place for.
+-- docs/CONTRACT_CRM.md 9.14 (511): pulled notes and activities, their tasks, what Sellton has no place for.
 BEGIN;
 SET LOCAL TIME ZONE 'UTC';
 INSERT INTO organization(id) VALUES ('tl-a'), ('tl-b') ON CONFLICT DO NOTHING;
