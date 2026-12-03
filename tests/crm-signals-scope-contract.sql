@@ -206,6 +206,7 @@ SELECT 'sig-r', id, 'Deal', 'LEAD', 'import', ensure_crm_default_pipeline('sig-r
 DO $$ BEGIN
   IF (SELECT count(*) FROM signal_scope_companies('sig-r')) <> 1 THEN RAISE EXCEPTION 'rollback: 441 is not back'; END IF;
   IF to_regprocedure('signal_crm_watch_companies(text, uuid, uuid, boolean)') IS NOT NULL
+     OR to_regprocedure('crm_connection_tick_ends()') IS NOT NULL
      OR to_regprocedure('crm_set_import_signals(text, uuid, boolean, text)') IS NOT NULL THEN RAISE EXCEPTION 'rollback: a function is left'; END IF;
 END $$;
 \ir ../migrations/next-release/509_signals-scope-imported-deals.sql

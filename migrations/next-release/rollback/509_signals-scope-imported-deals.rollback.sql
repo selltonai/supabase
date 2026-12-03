@@ -1,5 +1,5 @@
 -- Reverses 509: signal_scope_companies is 441's again (every company with any deal, imported and synced ones included, is
--- in the paid scope) and the two functions are dropped. Roll back the app PR first if it is live: its tick calls them.
+-- in the paid scope) and the two functions and the trigger are dropped. Roll back the app PR first if it is live: its tick calls them.
 -- crm_imports.options.signals and crm_connections.settings.watch_signals stay as they are; nothing reads them without 509.
 SET LOCAL lock_timeout = '10s';
 
@@ -97,5 +97,7 @@ COMMENT ON FUNCTION public.signal_scope_companies(text, boolean) IS
 REVOKE ALL ON FUNCTION public.signal_scope_companies(text, boolean) FROM PUBLIC, anon, authenticated;
 GRANT EXECUTE ON FUNCTION public.signal_scope_companies(text, boolean) TO service_role;
 
+DROP TRIGGER IF EXISTS trg_crm_connection_tick_ends ON public.crm_connections;
+DROP FUNCTION IF EXISTS public.crm_connection_tick_ends();
 DROP FUNCTION IF EXISTS public.signal_crm_watch_companies(text, uuid, uuid, boolean);
 DROP FUNCTION IF EXISTS public.crm_set_import_signals(text, uuid, boolean, text);

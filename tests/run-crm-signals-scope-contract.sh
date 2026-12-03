@@ -42,6 +42,9 @@ CORE=(
   migrations/next-release/503_crm-connector-pull.sql
   migrations/next-release/504_crm-sync-guard-fixes.sql
   migrations/next-release/505_crm-providers.sql
+  migrations/next-release/506_crm-webhooks.sql
+  migrations/next-release/507_crm-universal-layer.sql
+  migrations/next-release/508_crm-opt-out-addresses.sql
   migrations/next-release/441_brain-signals-finished-plays-scope.sql
   migrations/next-release/509_signals-scope-imported-deals.sql
   migrations/next-release/rollback/509_signals-scope-imported-deals.rollback.sql

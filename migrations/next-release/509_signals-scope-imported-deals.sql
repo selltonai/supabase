@@ -6,7 +6,8 @@
 --            1. signal_scope_companies(organization_id): 441's body, only the deal branch changes. A deal made by a CSV
 --               import (source_kind import) or by a CRM sync (crm_sync) no longer puts its company in the scope, unless
 --               its import is ticked (crm_imports.options.signals, the key 483 reserves; unset is off) or it is linked
---               to a CRM connection that is ticked (crm_connections.settings.watch_signals, 501) and not disconnected.
+--               to a CRM connection that is ticked (crm_connections.settings.watch_signals, 501) and not disconnected, by a
+--               link that is neither deleted in the CRM nor a tombstone.
 --               Active plays, finished plays, marked lists and every other deal count exactly as before; a deal with
 --               no source_kind counts as before. signal_finished_play_companies is not touched: it subtracts the scope.
 --            2. crm_set_import_signals(organization, import, on, actor): sets the tick of one import of deals and notes
@@ -15,12 +16,15 @@
 --               import or connection, each with whether the scope holds it now. The count and the price next to the
 --               tick come from it: not watched = what the tick adds; signals_history_read_at empty = what a read of
 --               past signals would touch.
+--            4. trg_crm_connection_tick_ends on crm_connections: a disconnect, and a connect after one, clears
+--               watch_signals, so the same account connected again needs a new tick.
 --            Nothing is deleted or refunded: signals stored for a company that leaves the scope stay, so do the usage
 --            rows and the read stamps (a company ticked later is not read a second time).
 -- Projects:  selltonai-database/supabase (owner); selltonai-modal (the poll) and selltonai (history estimate, facts,
 --            finished plays) call signal_scope_companies and need no change; selltonai calls the two new functions.
 -- Contract:  signal_scope_companies keeps the name, arguments and result columns of 421, 426 and 441. Two new functions,
---            service role only. No table, column, index, trigger or row changes.
+--            service role only. One trigger and its
+--            function. No table, column, index or row changes.
 -- Depends:   441, 460 (deals.source_kind), 481, 482 (crm_external_ids), 483 (crm_imports), 501 (watch_signals as an
 --            admin setting), 505 (crm_provider_is_crm). None of 506 to 508.
 -- Rollback:  rollback/509_signals-scope-imported-deals.rollback.sql
@@ -106,12 +110,13 @@ AS $$
       AND i.status <> 'undone'
       AND i.options ->> 'signals' = 'true'
     UNION
-    -- 509 (D18): with a deal linked to a CRM connection whose tick is on (settings.watch_signals), until it is
-    -- disconnected. A paused connection, or one that needs to be connected again, keeps its tick.
+    -- 509 (D18): with a deal linked to a CRM connection whose tick is on (settings.watch_signals), until the
+    -- deal is deleted there or the connection is disconnected. A paused connection, or one whose token ran out, keeps it.
     SELECT d.company_id
     FROM public.crm_connections c
     JOIN public.crm_external_ids e
       ON e.connection_id = c.id AND e.organization_id = c.organization_id AND e.object = 'deal'
+     AND e.remote_deleted_at IS NULL AND e.tombstoned_at IS NULL
     JOIN public.deals d ON d.id = e.sellton_id AND d.organization_id = e.organization_id
     WHERE c.organization_id = signal_scope_companies.organization_id
       AND c.status <> 'disconnected'
@@ -226,6 +231,7 @@ AS $$
     FROM public.crm_connections c
     JOIN public.crm_external_ids e
       ON e.connection_id = c.id AND e.organization_id = c.organization_id AND e.object = 'deal'
+     AND e.remote_deleted_at IS NULL AND e.tombstoned_at IS NULL
     JOIN public.deals d ON d.id = e.sellton_id AND d.organization_id = e.organization_id
     WHERE c.id = signal_crm_watch_companies.connection_id
       AND signal_crm_watch_companies.import_id IS NULL
@@ -252,6 +258,33 @@ REVOKE ALL ON FUNCTION public.crm_set_import_signals(text, uuid, boolean, text) 
 GRANT EXECUTE ON FUNCTION public.crm_set_import_signals(text, uuid, boolean, text) TO service_role;
 REVOKE ALL ON FUNCTION public.signal_crm_watch_companies(text, uuid, uuid, boolean) FROM PUBLIC, anon, authenticated;
 GRANT EXECUTE ON FUNCTION public.signal_crm_watch_companies(text, uuid, uuid, boolean) TO service_role;
+
+-- 4. A tick ends with its connection ----------------------------------------------------------------------------------
+-- crm_connect (505) brings a disconnected row of the same account back with its settings and links. Money never starts
+-- again by that: the tick is cleared when a connection is disconnected and, for a row disconnected before 509 or a tick
+-- written while disconnected, when it comes back. An admin ticks again and sees the count and the price.
+CREATE OR REPLACE FUNCTION public.crm_connection_tick_ends()
+RETURNS trigger
+LANGUAGE plpgsql
+SET search_path = public, pg_temp
+AS $$
+BEGIN
+  NEW.settings := NEW.settings - 'watch_signals';
+  RETURN NEW;
+END;
+$$;
+
+COMMENT ON FUNCTION public.crm_connection_tick_ends() IS
+  '509 (D18): a CRM connection that is disconnected, or comes back from it, loses settings.watch_signals.';
+
+REVOKE ALL ON FUNCTION public.crm_connection_tick_ends() FROM PUBLIC, anon, authenticated;
+
+DROP TRIGGER IF EXISTS trg_crm_connection_tick_ends ON public.crm_connections;
+CREATE TRIGGER trg_crm_connection_tick_ends
+  BEFORE UPDATE OF status ON public.crm_connections
+  FOR EACH ROW
+  WHEN (OLD.status IS DISTINCT FROM NEW.status AND 'disconnected' IN (OLD.status, NEW.status))
+  EXECUTE FUNCTION public.crm_connection_tick_ends();
 
 -- Verify:
 -- select count(*) from public.signal_scope_companies('<org>', true);
