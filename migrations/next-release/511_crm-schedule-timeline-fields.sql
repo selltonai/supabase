@@ -462,31 +462,52 @@ AS $$
 DECLARE
   v_count integer;
   v_crm text;
+  v_org text;
+  v_objects text[];
+  v_ids text[];
+  v_old_suppress text := current_setting('app.crm_suppress_notifications', true);
 BEGIN
   PERFORM public.crm_timeline_lock(p_connection_id);
-  SELECT p.display_name INTO v_crm FROM public.crm_connections c JOIN public.crm_providers p ON p.provider = c.provider
-   WHERE c.id = p_connection_id;
-  WITH hit AS MATERIALIZED (
-    SELECT i.object, i.remote_id FROM public.crm_timeline_items i
-     WHERE i.connection_id = p_connection_id AND p_remote_ids IS NOT NULL AND i.object = p_object AND i.remote_id = ANY (p_remote_ids)
-    UNION
-    SELECT n.object, n.remote_id FROM public.crm_timeline_names n
-     WHERE n.connection_id = p_connection_id AND p_remote_ids IS NULL AND n.named = ANY (p_named)
-    UNION
-    SELECT i.object, i.remote_id FROM public.crm_timeline_items i
-     WHERE i.connection_id = p_connection_id AND p_remote_ids IS NULL AND p_named IS NULL
-  ), items AS (
-    UPDATE public.crm_timeline_items i SET shown = false, ask = p_ask, tries = 0, updated_at = now()
-      FROM hit h WHERE i.connection_id = p_connection_id AND i.object = h.object AND i.remote_id = h.remote_id
-       AND (i.shown OR i.ask <> p_ask)
-    RETURNING i.organization_id, i.object, i.remote_id
-  ), ids AS MATERIALIZED (
-    SELECT t.organization_id, t.object, t.remote_id,
+  IF p_remote_ids IS NOT NULL THEN
+    WITH done AS (
+      UPDATE public.crm_timeline_items i SET shown = false, ask = p_ask, tries = 0, updated_at = now()
+       WHERE i.connection_id = p_connection_id AND i.object = p_object AND i.remote_id = ANY (p_remote_ids)
+         AND (i.shown OR i.ask <> p_ask OR (p_ask AND i.tries > 0))
+      RETURNING i.object, i.remote_id
+    )
+    SELECT array_agg(d.object), array_agg(d.remote_id) INTO v_objects, v_ids FROM done d;
+  ELSIF p_named IS NOT NULL THEN
+    WITH done AS (
+      UPDATE public.crm_timeline_items i SET shown = false, ask = p_ask, tries = 0, updated_at = now()
+        FROM (SELECT DISTINCT m.object, m.remote_id FROM public.crm_timeline_names m
+               WHERE m.connection_id = p_connection_id AND m.named = ANY (p_named)) n
+       WHERE i.connection_id = p_connection_id AND i.object = n.object AND i.remote_id = n.remote_id
+         AND (i.shown OR i.ask <> p_ask OR (p_ask AND i.tries > 0))
+      RETURNING i.object, i.remote_id
+    )
+    SELECT array_agg(d.object), array_agg(d.remote_id) INTO v_objects, v_ids FROM done d;
+  ELSE
+    WITH done AS (
+      UPDATE public.crm_timeline_items i SET shown = false, ask = p_ask, tries = 0, updated_at = now()
+       WHERE i.connection_id = p_connection_id
+         AND (i.shown OR i.ask <> p_ask OR (p_ask AND i.tries > 0))
+      RETURNING i.object, i.remote_id
+    )
+    SELECT array_agg(d.object), array_agg(d.remote_id) INTO v_objects, v_ids FROM done d;
+  END IF;
+  IF v_ids IS NULL THEN
+    RETURN 0;
+  END IF;
+  SELECT c.organization_id, p.display_name INTO v_org, v_crm
+    FROM public.crm_connections c LEFT JOIN public.crm_providers p ON p.provider = c.provider WHERE c.id = p_connection_id;
+  PERFORM set_config('app.crm_suppress_notifications', 'true', true);
+  WITH ids AS MATERIALIZED (
+    SELECT v_org AS organization_id, t.object, t.remote_id,
            public.crm_timeline_id(p_connection_id, t.object, t.remote_id, 'deal') AS deal,
            public.crm_timeline_id(p_connection_id, t.object, t.remote_id, 'person') AS person,
            public.crm_timeline_id(p_connection_id, t.object, t.remote_id, 'company') AS company,
            public.crm_timeline_id(p_connection_id, t.object, t.remote_id, 'task') AS task
-      FROM items t
+      FROM unnest(v_objects, v_ids) AS t(object, remote_id)
   ), x1 AS (DELETE FROM public.deal_activities a USING ids q WHERE a.id = q.deal AND a.organization_id = q.organization_id
   ), x2 AS (DELETE FROM public.contact_activities a USING ids q WHERE a.id = q.person AND a.organization_id = q.organization_id
   ), x3 AS (DELETE FROM public.company_activities a USING ids q WHERE a.id = q.company AND a.organization_id = q.organization_id
@@ -503,6 +524,7 @@ BEGIN
        AND x.last_pulled_at IS NOT NULL AND x.field_hash IS NOT NULL
   )
   SELECT count(*) INTO v_count FROM ids;
+  PERFORM set_config('app.crm_suppress_notifications', COALESCE(v_old_suppress, ''), true);
   RETURN v_count;
 END;
 $$;

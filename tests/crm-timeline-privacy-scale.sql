@@ -109,6 +109,9 @@ BEGIN
   INSERT INTO crm_sync_runs (organization_id, connection_id, mode, objects, started_at) VALUES ('tp-b', big, 'reconcile', '{person}', now() - interval '1 hour') RETURNING id INTO run;
   INSERT INTO crm_reconcile_seen (run_id, object, remote_id) SELECT run, 'person', 'p' || i FROM generate_series(1, 985000) i;
   ANALYZE crm_external_ids; ANALYZE crm_reconcile_seen; ANALYZE crm_timeline_items; ANALYZE crm_timeline_names;
+  b := clock_timestamp();
+  a := crm_reconcile_end('tp-b', big, run, 'person', 0.02, 1, 1);
+  RAISE NOTICE 'the comparison: % ms', round(extract(epoch FROM clock_timestamp() - b) * 1000);
   LOOP
     b := clock_timestamp();
     a := crm_reconcile_end('tp-b', big, run, 'person', 0.02, 1);
