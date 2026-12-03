@@ -248,7 +248,7 @@ CREATE TABLE IF NOT EXISTS public.crm_reconcile_seen (
   PRIMARY KEY (run_id, object, remote_id)
 );
 COMMENT ON TABLE public.crm_reconcile_seen IS
-  '511: the ids a reconcile run has read of the remote, until crm_reconcile_end has counted them.';
+  '511: the ids a reconcile run has read of the remote, until a day after that run ended (or a worker that died could compare with half a list).';
 ALTER TABLE public.crm_reconcile_seen ENABLE ROW LEVEL SECURITY;
 REVOKE ALL ON TABLE public.crm_reconcile_seen FROM PUBLIC, anon, authenticated;
 GRANT ALL ON TABLE public.crm_reconcile_seen TO service_role;
@@ -288,7 +288,8 @@ $$;
 -- The end of an id list: which linked records it does not hold. A link made or read since the run began counts as seen; one that is
 -- private there now is left out (the sign-in may not be shown it: its absence says nothing). Nothing is marked when more than
 -- p_max_ratio of them (at least p_floor) are missing, or when the list is empty: one open line says so, with the newest numbers. Of a
--- note or an activity nothing is marked here either: remote_ids names them, and the engine takes their rows away.
+-- note or an activity nothing is marked here either: remote_ids names them, and the engine takes their rows away. The list stays until
+-- its run has ended (purge_crm_remote_fields): a worker that dies after this call asks again with the last page only.
 CREATE OR REPLACE FUNCTION public.crm_reconcile_end(
   p_organization_id text,
   p_connection_id   uuid,
@@ -330,7 +331,6 @@ BEGIN
          AND x.remote_deleted_at IS NULL AND x.tombstoned_at IS NULL AND x.private_remote_at IS NULL
          AND x.created_at < v_run.started_at) q;
   v_missing := COALESCE(cardinality(v_links), 0);
-  DELETE FROM public.crm_reconcile_seen n WHERE n.run_id = p_run_id AND n.object = p_object;
   IF v_missing = 0 THEN
     RETURN jsonb_build_object('linked', v_linked, 'missing', 0, 'marked', 0, 'stopped', false, 'remote_ids', '[]'::jsonb);
   END IF;
