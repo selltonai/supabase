@@ -311,6 +311,14 @@ Shape agreed by the main session 2026-12-02 (lane M builds against it); replaces
 - **Not counters** (they read their own tables): lessons, 1 per pipeline per week = 469's `crm_lessons_due` (each pipeline has one weekday, and it is skipped when nothing closed since the last build); running imports, 3 = `crm_imports` rows of the workspace with status `waiting` or `running` (483, index `idx_crm_imports_org_running`), read before a new import starts.
 - Limits are code constants in Modal: 200 follow-up drafts a day, 500 record summaries a day, 5 exports an hour, 3 running imports, 1 lessons build per pipeline per week.
 
+### 5.9 Move one deal to another pipeline (512, lane C, F4 of the fold-in plan)
+- `move_crm_deal_to_pipeline(p_organization_id, p_deal_id, p_actor_user_id, p_from_pipeline_id, p_to_pipeline_id, p_to_stage_id default null, p_only_own default false, p_now default now()) returns jsonb` `{deal_id, from_pipeline_id, to_pipeline_id, from_stage_id, to_stage_id, from_stage, to_stage, next_nurture_at, drafts_marked, drafts_to_rewrite, pushes_queued}`. A person only: `p_actor_user_id` is a member, or `23514` `person_required`; `p_only_own` (a member who sees only their deals) hides another owner's deal as `P0002` `deal_not_found`.
+- Stage: the chosen one, else 459's stage for the deal's meaning. Everything else of the deal stays. One `pipeline_move` row (`reason` `moved_by_hand`, `from_stage`, `to_stage` besides 464's four keys), actor `user`, not a touch; a change of meaning also writes 349's `stage_change` row, as a board move does.
+- `next_nurture_at` = last activity + the target's `early_days`, at least a day ahead; NULL when the target's follow-ups or the deal's own switch are off. Health is read, never stored: it counts from the new stage time and the target's statistics.
+- Drafts waiting on the deal (`nurture_reminder`, `manual_outreach`, `linkedin_connect`, `review_reply` with `source` `deal_nurture`) get `metadata.stale_reason` `pipeline_moved`, `stale_at`, `stale_rewrite` (boolean), `moved_draft_text`, `moved_from_pipeline_id`. The app refuses to send `moved_draft_text`; Modal rewrites the rows with `stale_rewrite` true.
+- Refusals: `22023` `input_missing`; `P0002` `pipeline_not_found`, `deal_not_found`; `23514` `person_required`, `deal_closed`, `deal_moved_already` `{pipeline_id}`, `same_pipeline`, `pipeline_not_active` `{pipeline_id, state}`, `stage_other_pipeline`, `open_deal_in_pipeline` `{deal_id, pipeline_id}`, `target_not_linked` and `stage_not_linked` `{provider, display_name, ...}` (a linked deal moves only inside its connection), `create_on_its_way` `{display_name}`.
+- A linked deal gets one `crm_outbox_add` row (fields `pipeline_id`, `pipeline_stage_id`) in the same transaction, so the app adds none. Locks: target pipeline `FOR SHARE`, then the deal `FOR UPDATE`.
+
 ### 5.8 Quiet company link (472, supabase#120)
 `sync_crm_deal_from_company_contact` (350's trigger on `company_contacts`) returns without projecting while the transaction set `app.crm_link_quiet = on`. `crm_link_company_contacts` (482) sets it: an import link never opens a deal (C44).
 
@@ -676,6 +684,7 @@ Customer words (COPY.md), the model prompts (template files), secrets (server en
 | 502, 503 | P2 | 502 outbox, webhook events, audit, reconcile, record links, purge; 503 the pull writes of I-8 |
 | 504 | DB (D33 fixes) | the projection's owner name, `crm_aged_open_deals` (9.3) |
 | 505 to 519 | spare (DB) | lane DB's range from 2026-12-02 (main session); 480 to 499 stay lane I's |
+| 512 | lane C, C1 | `move_crm_deal_to_pipeline`, `crm_open_deal_links`, `crm_linked_to_connection` (5.9) |
 | 480 to 483 | I-4 | 480 crm_jobs; 481 crm_connections, crm_sync_runs, crm_sync_cursors; 482 crm_sync_records, crm_external_ids, crm_sync_issues and the stage, match and write functions; 483 crm_imports (supabase#119). They depend only on what stage has, so they merge whenever DB has reviewed them; their manifest lines go after DB's own (456 to 458) at merge |
 | 484 | I-10 | CRM mailbox |
 | 485 | I-12 | `crm_import_deals`, `crm_undo_import` (7.3) |
