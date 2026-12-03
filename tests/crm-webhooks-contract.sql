@@ -1,4 +1,4 @@
--- Disposable database only, after 474, 480 to 483 and 501 to 506. Rolled back.
+-- Disposable database only, after 474, 480 to 483 and 501 to 508. Rolled back.
 -- docs/CONTRACT_CRM.md 9.8 (506): raw deliveries (cap, headers, not read twice), attempts and retry, the job sweep, staging
 -- without a cursor, delete and merge on links, the read time, the sealed password, retention, rights; nothing a webhook
 -- writes is swept into the outbox and the D33 guard stays on.
@@ -346,10 +346,11 @@ BEGIN
   IF (SELECT result FROM crm_opt_out_notes ORDER BY id DESC LIMIT 1) <> 'disconnected' THEN RAISE EXCEPTION 'all disconnected'; END IF;
   UPDATE contacts SET do_not_contact = false WHERE id IN (v_contact) OR (organization_id = a AND name = 'Merge p2');
   c2 := crm_connect(a, 'wh_second', '900', 'api_token', '{}', 'wh-u');
+  PERFORM crm_look_for_opt_outs();   -- 508: the minute's look reopens them; what was taken off by hand meanwhile stays off (G4)
   PERFORM crm_carry_opt_out_note(id) FROM crm_opt_out_notes WHERE done_at IS NULL ORDER BY id;
-  IF NOT (SELECT do_not_contact FROM contacts WHERE id = v_contact) OR (SELECT do_not_contact FROM contacts WHERE organization_id = a AND name = 'Merge p2')
+  IF (SELECT do_not_contact FROM contacts WHERE id = v_contact) OR (SELECT do_not_contact FROM contacts WHERE organization_id = a AND name = 'Merge p2')
      OR EXISTS (SELECT 1 FROM crm_opt_out_notes WHERE missed IS NOT NULL OR done_at IS NULL) THEN RAISE EXCEPTION 'connected again'; END IF;
-  PERFORM crm_connect(a, 'wh_second', '900', 'api_token', '{}', 'wh-u');   -- again: nothing is opened a second time
+  PERFORM crm_connect(a, 'wh_second', '900', 'api_token', '{}', 'wh-u'); PERFORM crm_look_for_opt_outs();   -- again: nothing is opened a second time
   IF EXISTS (SELECT 1 FROM crm_opt_out_notes WHERE done_at IS NULL) THEN RAISE EXCEPTION 'opened twice'; END IF;
   DELETE FROM crm_external_ids WHERE connection_id = c2.id;
   DELETE FROM crm_external_ids WHERE connection_id = c.id AND remote_id IN ('p9', 'p10', 'p5');
@@ -377,7 +378,7 @@ BEGIN
   UPDATE contacts SET do_not_contact = true WHERE organization_id = a AND name = 'Merge p1';
   DELETE FROM contacts WHERE organization_id = a AND name = 'Merge p1';
   t := crm_carry_opt_out_note((SELECT id FROM crm_opt_out_notes WHERE done_at IS NULL));
-  IF t <> 'contact_gone' THEN RAISE EXCEPTION 'gone: %', t; END IF;
+  IF t <> 'carried' THEN RAISE EXCEPTION 'gone: %', t; END IF;   -- 508 (G3): what was set goes to the others all the same
   -- a note that cannot be written costs the write nothing; whose links are gone meanwhile shares nothing
   UPDATE contacts SET do_not_contact = false WHERE organization_id = a;
   DELETE FROM crm_opt_out_notes;
@@ -546,7 +547,7 @@ BEGIN
       'crm_stage_records(text, uuid, uuid, text, jsonb)', 'crm_set_links_deleted(text, uuid, uuid, text, text[], boolean)',
       'crm_move_link(text, uuid, uuid, text, text, text)', 'crm_set_webhook_secret(text, uuid, text)',
       'crm_clear_connection_secret(text, uuid)', 'purge_crm_sync(text, timestamptz, integer)',
-      'crm_opt_out_group(text, uuid, boolean)', 'crm_opt_out_note_failed(bigint, text)', 'crm_reopen_opt_out_notes()', 'crm_carry_opt_out_note(bigint, timestamptz, integer)', 'crm_carry_opt_outs(integer, numeric)', 'crm_set_webhook_url(text, uuid, text)', 'purge_crm_ended(text, timestamptz, integer)',
+      'crm_opt_out_group(text, uuid, boolean)', 'crm_opt_out_note_failed(bigint, text)', 'crm_look_for_opt_outs(timestamptz)', 'crm_carry_opt_out_note(bigint, timestamptz, integer)', 'crm_carry_opt_outs(integer, numeric)', 'crm_set_webhook_url(text, uuid, text)', 'purge_crm_ended(text, timestamptz, integer)',
       'purge_crm_ended_all(integer, numeric)', 'crm_note_opt_out()', 'crm_deal_is_synced(text, uuid)',
       'crm_aged_open_deals(text[], timestamptz, integer, uuid, boolean)'] LOOP
     IF has_function_privilege('anon', 'public.' || t, 'EXECUTE') OR has_function_privilege('authenticated', 'public.' || t, 'EXECUTE')
