@@ -808,6 +808,7 @@ Customer words (COPY.md), the model prompts (template files), secrets (server en
 | 509 to 519 | spare (DB) | lane DB's range from 2026-12-02 (main session); 480 to 499 stay lane I's |
 | 512 | lane C, C1 | `move_crm_deal_to_pipeline`, `crm_open_deal_links`, `crm_linked_to_connection` (5.9) |
 | 513 | lane C, C2 and C3 | `pipelines.mode`, the follow-up start, the needs-attention list (6.6) |
+| 516 | lane C, review 4 | `crm_sync_deals` (503's body): a row that names another pipeline is `not_stored` while a move of the deal waits to be sent or is being sent (5.9), asked under the deal's row lock |
 | 480 to 483 | I-4 | 480 crm_jobs; 481 crm_connections, crm_sync_runs, crm_sync_cursors; 482 crm_sync_records, crm_external_ids, crm_sync_issues and the stage, match and write functions; 483 crm_imports (supabase#119). They depend only on what stage has, so they merge whenever DB has reviewed them; their manifest lines go after DB's own (456 to 458) at merge |
 | 484 | I-10 | CRM mailbox |
 | 485 | I-12 | `crm_import_deals`, `crm_undo_import` (7.3) |

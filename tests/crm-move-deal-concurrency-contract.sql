@@ -91,7 +91,7 @@ BEGIN
   rows := JSONB_BUILD_ARRAY(JSONB_BUILD_OBJECT('key', 'r2', 'name', 'Renamed there', 'pipeline_id', public.mvc_id('def'),
                                                'pipeline_stage_id', public.mvc_id('def_lead')))::TEXT;
   v := public.mvc_both('move then pull', 'public.mvc_move(2, ''def'', ''p1'')', FORMAT(pull, rows));
-  IF v <> 'moved | written' THEN RAISE EXCEPTION 'move then pull: %', v; END IF;
+  IF v <> 'moved | not_stored' THEN RAISE EXCEPTION 'move then pull: %', v; END IF;
 
   -- a pull, then a move that waited: the move goes on what the pull left
   rows := JSONB_BUILD_ARRAY(JSONB_BUILD_OBJECT('key', 'r3', 'name', 'Pulled first'))::TEXT;
