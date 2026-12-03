@@ -156,6 +156,7 @@ BEGIN
   EXECUTE format('CREATE TRIGGER lk_bad BEFORE UPDATE ON crm_opt_out_notes FOR EACH ROW WHEN (NEW.contact_id = %L) EXECUTE FUNCTION lk_bad()', lk_id('A52'));
 END $$;
 SELECT crm_carry_opt_outs();
+DO $$ BEGIN IF NOT (SELECT do_not_contact FROM contacts WHERE id = lk_id('B54')) THEN RAISE EXCEPTION 'one that cannot be put back stopped the next one'; END IF; END $$;
 DROP TRIGGER lk_bad ON crm_opt_out_notes;
 SELECT crm_carry_opt_outs();
 DO $$
@@ -299,6 +300,15 @@ DELETE FROM crm_opt_out_notes;
 UPDATE contacts SET do_not_contact = true WHERE id = lk_id('G1');
 SELECT dblink_exec('holder', 'BEGIN');
 SELECT dblink_exec('holder', 'UPDATE contacts SET name = name WHERE id IN (SELECT id FROM lk WHERE name LIKE ''G%'' AND name <> ''G1'' ORDER BY id LIMIT 5)');
+DO $$   -- once a lock was not had the others of the note are not waited for: the rest follows in the same call
+DECLARE m integer;
+BEGIN
+  PERFORM crm_carry_opt_outs();
+  SELECT count(*) INTO m FROM contacts ct JOIN lk ON lk.id = ct.id WHERE lk.name LIKE 'G%' AND ct.do_not_contact;
+  IF m < 50 THEN RAISE EXCEPTION 'five locks were waited for: %', m; END IF;
+  UPDATE contacts SET do_not_contact = false WHERE id IN (SELECT id FROM lk WHERE name LIKE 'G%' AND name <> 'G1') AND do_not_contact;
+  UPDATE crm_opt_out_notes SET tries = 0, targets = NULL;
+END $$;
 DO $$
 DECLARE m integer; n integer;
 BEGIN
@@ -320,26 +330,31 @@ BEGIN
   IF (SELECT count(*) FROM contacts ct JOIN lk ON lk.id = ct.id WHERE lk.name LIKE 'G%' AND ct.do_not_contact) <> 400 THEN RAISE EXCEPTION 'the locked ones'; END IF;
 END $$;
 
--- the end of a merge is bounded the same way: 150 notes, at most a hundred of them in the merge; the next calls carry the rest
+-- the end of a merge is bounded the same way: at most a hundred notes, at most 0.4 seconds; the next calls carry the rest
 DO $$
 DECLARE c uuid := (SELECT id FROM crm_connections WHERE organization_id = 'lk-a'); k uuid; n integer; t0 timestamptz; ms numeric;
 BEGIN
-  DELETE FROM crm_opt_out_notes;
-  FOR i IN 1..152 LOOP
-    INSERT INTO contacts (organization_id, name, do_not_contact) VALUES ('lk-a', 'M' || i, i < 151) RETURNING id INTO k;
-    INSERT INTO lk VALUES ('M' || i, k);
-    INSERT INTO crm_external_ids (organization_id, connection_id, object, sellton_id, remote_id, merged_into_remote_id, remote_deleted_at)
-    VALUES ('lk-a', c, 'person', k, 'm' || i, CASE WHEN i BETWEEN 2 AND 150 THEN 'm1' WHEN i = 152 THEN 'm151' END, CASE WHEN i BETWEEN 2 AND 150 OR i = 152 THEN now() END);
+  FOR r IN 1..2 LOOP   -- 120 notes; then each takes 0.05 seconds
+    DELETE FROM crm_opt_out_notes;
+    FOR i IN 1..62 LOOP
+      INSERT INTO contacts (organization_id, name, do_not_contact, unsubscribed_at) VALUES ('lk-a', 'M', i < 61, CASE WHEN i < 61 THEN now() END) RETURNING id INTO k;
+      INSERT INTO lk VALUES ('M' || r || '-' || i, k);
+      INSERT INTO crm_external_ids (organization_id, connection_id, object, sellton_id, remote_id, merged_into_remote_id, remote_deleted_at)
+      VALUES ('lk-a', c, 'person', k, r || 'm' || i, CASE WHEN i BETWEEN 2 AND 60 THEN r || 'm1' WHEN i = 62 THEN r || 'm61' END, CASE WHEN i BETWEEN 2 AND 60 OR i = 62 THEN now() END);
+    END LOOP;
+    IF r = 2 THEN CREATE TRIGGER lk_slow BEFORE UPDATE ON crm_opt_out_notes FOR EACH ROW EXECUTE FUNCTION lk_slow(); END IF;
+    t0 := clock_timestamp();
+    IF crm_move_link('lk-a', c, NULL, 'person', r || 'm1', r || 'm61') <> 'joined' THEN RAISE EXCEPTION 'joined'; END IF;
+    ms := extract(epoch FROM clock_timestamp() - t0) * 1000;
+    SELECT count(*) INTO n FROM crm_opt_out_notes WHERE flag <> 'check' AND done_at IS NULL;
+    RAISE NOTICE 'a merge with 120 notes: % ms, % left', round(ms), n;
+    IF n < (CASE r WHEN 1 THEN 20 ELSE 100 END) OR ms > 1500 OR NOT (SELECT bool_and(ct.do_not_contact) FROM contacts ct WHERE ct.id IN (lk_id('M' || r || '-61'), lk_id('M' || r || '-62'))) THEN
+      RAISE EXCEPTION 'a merge: % left, % ms', n, ms; END IF;
+    IF r = 2 THEN DROP TRIGGER lk_slow ON crm_opt_out_notes; END IF;
   END LOOP;
-  t0 := clock_timestamp();
-  IF crm_move_link('lk-a', c, NULL, 'person', 'm1', 'm151') <> 'joined' THEN RAISE EXCEPTION 'joined'; END IF;
-  ms := extract(epoch FROM clock_timestamp() - t0) * 1000;
-  SELECT count(*) INTO n FROM crm_opt_out_notes WHERE flag = 'do_not_contact' AND done_at IS NULL;
-  RAISE NOTICE 'a merge with 150 notes: % ms, % left', round(ms), n;
-  IF n < 50 OR ms > 1500 OR NOT (SELECT bool_and(ct.do_not_contact) FROM contacts ct WHERE ct.id IN (lk_id('M151'), lk_id('M152'))) THEN RAISE EXCEPTION 'a merge: % left', n; END IF;
 END $$;
 CALL lk_drain();
-DO $$ BEGIN IF EXISTS (SELECT 1 FROM crm_opt_out_notes WHERE flag = 'do_not_contact' AND done_at IS NULL) THEN RAISE EXCEPTION 'left by the merge'; END IF; END $$;
+DO $$ BEGIN IF EXISTS (SELECT 1 FROM crm_opt_out_notes WHERE flag <> 'check' AND done_at IS NULL) THEN RAISE EXCEPTION 'left by the merge'; END IF; END $$;
 -- old notes go, those that wait for a connection after a year
 DELETE FROM crm_opt_out_notes;
 INSERT INTO crm_opt_out_notes (organization_id, contact_id, flag, done_at, missed) VALUES
