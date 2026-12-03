@@ -169,3 +169,4 @@ migrations/next-release/519_crm-import-undo-same-file.sql
 migrations/next-release/511_crm-schedule-timeline-fields.sql
 migrations/next-release/530_payment-lock-and-grants.sql
 migrations/next-release/520_companies-by-hand-queue-and-watch.sql
+migrations/next-release/516_crm-sync-deals-waiting-move.sql
