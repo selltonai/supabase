@@ -22,8 +22,8 @@
 --            timeline.py, resolver.py, push.py, store.py) calls the functions with the service role. The app shows the timeline
 --            rows as they are; the task type crm_task needs its own card there (read and complete only, D19): no task of it is
 --            made until an admin turns pull_activity_tasks on. Applied before that code, 511 starts nothing.
--- Contract:  Four tables, two columns, one enum value, fourteen functions and five trigger functions; triggers on crm_sync_records (one),
---            crm_external_ids (three) and crm_connections (two). Replaced: 508 crm_connection_admin_keys (one key more). docs/CONTRACT_CRM.md 9.15.
+-- Contract:  Four tables, two columns, one enum value, fourteen functions and four trigger functions; triggers on crm_sync_records (one),
+--            crm_external_ids (three) and crm_connections (one). Replaced: 508 crm_connection_admin_keys (one key more). docs/CONTRACT_CRM.md 9.15.
 -- Depends:   480, 481, 482, 501, 502, 503, 505, 508. It comes after 506 to 510; the one column of theirs it reads
 --            (crm_external_ids.remote_read_at, 506) is added here too when it is not there.
 -- Rollback:  rollback/511_crm-schedule-timeline-fields.rollback.sql
@@ -912,26 +912,7 @@ BEGIN
   RETURN NULL;
 END;
 $$;
--- The commit of that change does the work, and has the time for a large connection, whatever the role's own limit is.
-CREATE OR REPLACE FUNCTION public.crm_timeline_take_time()
-RETURNS trigger
-LANGUAGE plpgsql
-SET search_path = public, pg_temp
-AS $$
-BEGIN
-  PERFORM set_config('statement_timeout', '300s', true);
-  RETURN NULL;
-END;
-$$;
-DROP TRIGGER IF EXISTS trg_crm_timeline_take_time ON public.crm_connections;
-CREATE TRIGGER trg_crm_timeline_take_time
-  AFTER UPDATE OF settings, status ON public.crm_connections
-  FOR EACH ROW
-  WHEN ((NEW.settings->'pull_pipeline_remote_ids') IS DISTINCT FROM (OLD.settings->'pull_pipeline_remote_ids')
-        OR (NEW.settings->'pull_filter_remote_id') IS DISTINCT FROM (OLD.settings->'pull_filter_remote_id')
-        OR (NEW.settings->'pull_private_records') IS DISTINCT FROM (OLD.settings->'pull_private_records')
-        OR (NEW.status = 'disconnected') <> (OLD.status = 'disconnected'))
-  EXECUTE FUNCTION public.crm_timeline_take_time();
+-- A commit has no statement timeout: a large connection has the time it needs, whatever the role's own limit is.
 DROP TRIGGER IF EXISTS trg_crm_timeline_follow_connection ON public.crm_connections;
 CREATE CONSTRAINT TRIGGER trg_crm_timeline_follow_connection
   AFTER UPDATE OF settings, status ON public.crm_connections
@@ -1106,7 +1087,6 @@ BEGIN
     'public.crm_timeline_asked(text, uuid, text, integer)',
     'public.crm_timeline_follow_link()',
     'public.crm_timeline_follow_connection()',
-    'public.crm_timeline_take_time()',
     'public.crm_task_sweep(text, uuid, integer)',
     'public.crm_note_records(text, uuid, text, jsonb)',
     'public.crm_leave_out_links(text, uuid, text, text[])',

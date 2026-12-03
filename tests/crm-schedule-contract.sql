@@ -356,6 +356,9 @@ BEGIN
   UPDATE crm_sync_runs SET status = 'done', finished_at = now() WHERE id = run;
   PERFORM purge_crm_remote_fields(now() + interval '23 hours');
   IF NOT EXISTS (SELECT 1 FROM crm_reconcile_seen) THEN RAISE EXCEPTION 'too early'; END IF;
+  nth := (SELECT count(*) FROM crm_reconcile_seen);
+  PERFORM purge_crm_remote_fields(now() + interval '25 hours', 7);
+  PERFORM pg_temp.eq('in parts', (SELECT count(*)::int FROM crm_reconcile_seen), nth - 7);
   PERFORM purge_crm_remote_fields(now() + interval '25 hours');
   IF EXISTS (SELECT 1 FROM crm_reconcile_seen) THEN RAISE EXCEPTION 'the list stays'; END IF;
   -- another workspace, another run

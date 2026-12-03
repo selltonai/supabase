@@ -84,7 +84,7 @@ SELECT pg_temp.eq('off at the commit', pg_temp.words('note', 'n1') + pg_temp.wor
 -- the other way round: the writer has not committed yet; the commit that hides waits for it and takes it off
 UPDATE crm_external_ids SET private_remote_at = NULL WHERE connection_id = pg_temp.id('c');
 BEGIN;
-SELECT pg_temp.eq('written', pg_temp.put('note', 'n3', ARRAY['deal:1']), NULL);
+SELECT pg_temp.eq('written', pg_temp.put('note', 'n4', ARRAY['deal:1']), NULL);
 SELECT dblink_exec('other', 'BEGIN');
 SELECT dblink_exec('other', format('UPDATE crm_external_ids SET private_remote_at = now() WHERE connection_id = %L AND object = ''deal'' AND remote_id = ''1''', pg_temp.id('c')));
 SELECT dblink_send_query('other', 'COMMIT');
@@ -93,7 +93,7 @@ SELECT pg_temp.eq('it waits', dblink_is_busy('other'), 1);
 COMMIT;
 SELECT * FROM dblink_get_result('other') AS t(s text);
 SELECT * FROM dblink_get_result('other') AS t(s text);
-SELECT pg_temp.eq('off', pg_temp.words('note', 'n3'), 0);
+SELECT pg_temp.eq('off', pg_temp.words('note', 'n4'), 0);
 
 -- the role's own limit: the change is short, its commit has its own time
 SELECT dblink_exec('other', 'SET statement_timeout = ''400ms''');

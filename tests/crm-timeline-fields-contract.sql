@@ -246,7 +246,7 @@ DECLARE
   f record;
 BEGIN
   FOR f IN SELECT p.oid::regprocedure AS sig, p.proname FROM pg_proc p JOIN pg_namespace s ON s.oid = p.pronamespace AND s.nspname = 'public'
-            WHERE p.proname IN ('crm_poll_slot', 'crm_reconcile_slot', 'crm_schedule_due', 'crm_reconcile_page', 'crm_reconcile_end', 'crm_timeline_id', 'crm_timeline_lock', 'crm_timeline_choice', 'crm_timeline_take_off', 'crm_timeline_asked', 'crm_timeline_follow_link', 'crm_timeline_follow_connection', 'crm_timeline_take_time',
+            WHERE p.proname IN ('crm_poll_slot', 'crm_reconcile_slot', 'crm_schedule_due', 'crm_reconcile_page', 'crm_reconcile_end', 'crm_timeline_id', 'crm_timeline_lock', 'crm_timeline_choice', 'crm_timeline_take_off', 'crm_timeline_asked', 'crm_timeline_follow_link', 'crm_timeline_follow_connection',
                                 'crm_sync_timeline', 'crm_task_sweep', 'crm_note_records', 'crm_leave_out_links', 'purge_crm_remote_fields') LOOP
     IF has_function_privilege('anon', f.sig, 'EXECUTE') OR has_function_privilege('authenticated', f.sig, 'EXECUTE')
        OR NOT has_function_privilege('service_role', f.sig, 'EXECUTE') THEN RAISE EXCEPTION 'grants of %', f.sig; END IF;
