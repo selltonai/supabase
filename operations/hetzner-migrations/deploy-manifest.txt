@@ -164,5 +164,8 @@ migrations/next-release/512_crm-move-deal-pipeline.sql
 migrations/next-release/515_crm-file-import-recovery.sql
 migrations/next-release/513_crm-pipeline-modes-attention.sql
 migrations/next-release/517_crm-imported-companies-back.sql
+migrations/next-release/518_crm-import-undo-and-closed-deals.sql
+migrations/next-release/519_crm-import-undo-same-file.sql
 migrations/next-release/511_crm-schedule-timeline-fields.sql
+migrations/next-release/530_payment-lock-and-grants.sql
 migrations/next-release/514_crm-schedule-cron.sql

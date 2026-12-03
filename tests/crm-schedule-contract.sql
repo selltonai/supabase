@@ -1,6 +1,6 @@
 -- Disposable database only, after 480 to 482, 501 to 505 and 511. Rolled back. Never together with 514: its cron would queue what
 -- this suite counts.
--- docs/CONTRACT_CRM.md 9.16 (511): crm_schedule_due and the id list of a reconcile.
+-- docs/CONTRACT_CRM.md 9.18 (511): crm_schedule_due and the id list of a reconcile.
 BEGIN;
 SET LOCAL TIME ZONE 'UTC';
 INSERT INTO organization(id) VALUES ('sc-a'), ('sc-b') ON CONFLICT DO NOTHING;

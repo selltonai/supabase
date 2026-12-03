@@ -1,5 +1,5 @@
 -- Disposable database only, after 511 and tests/fixtures/crm-timeline-bootstrap.sql. Rolled back.
--- docs/CONTRACT_CRM.md 9.16 (511): the moment a record may not be seen any more, nothing of a note or an activity that names it is
+-- docs/CONTRACT_CRM.md 9.18 (511): the moment a record may not be seen any more, nothing of a note or an activity that names it is
 -- anywhere; seen again, it is asked for again.
 BEGIN;
 SET LOCAL TIME ZONE 'UTC';
