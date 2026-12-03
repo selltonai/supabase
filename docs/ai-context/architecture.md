@@ -164,7 +164,7 @@ selltonai-database/supabase/
 ### Core Schema Design Principles
 
 1. **Tenant Isolation**: All tables include `organization_id` column
-2. **RLS by Default**: All public tables have RLS enabled
+2. **RLS by Default**: Public tables have RLS enabled, except `organization`, `user_organizations` and `org_seats`, which still have it off with `anon` rights (open security gap)
 3. **JSONB for Flexibility**: Enrichment data stored in JSONB columns
 4. **Timestamps**: All tables have `created_at` and `updated_at`
 5. **Soft Deletes**: Consider `deleted_at` for important tables
@@ -696,7 +696,7 @@ enabled = true
 ## Security Considerations
 
 ### Data Isolation
-- **RLS**: Enforced for all frontend access
+- **RLS**: Enforced for frontend access, except `organization`, `user_organizations` and `org_seats` (open security gap)
 - **Service role**: Only for trusted backend services
 - **Organization filtering**: Required in all queries
 
@@ -707,7 +707,7 @@ enabled = true
 
 ### Sensitive Data
 - **Service role key**: Never exposed to frontend
-- **Anon key**: Safe to expose (RLS enforced)
+- **Anon key**: Safe to expose only where RLS is enforced. Not safe for `organization`, `user_organizations` and `org_seats` today (open security gap)
 - **JWT tokens**: Short-lived, rotated regularly
 
 ### Audit Logging

@@ -157,6 +157,8 @@ and must contain a sanitized, non-secret failure summary.
 | **billing_invoice_sequences** | selltonai-modal | selltonai-modal | Year-scoped reservation state for explicit Stripe invoice numbers like `SLTN-2026/100001` |
 | **usage** | selltonai-modal | selltonai, backoffice | Billable usage rows linked to generated invoices |
 | **billing_settings** | backoffice | backoffice; selltonai-modal and selltonai from their billing releases | One row per price or rule (`usd`, `days`, `count`): activation tiers, 4-week infrastructure and seat prices, the web and phone trials (length and credit, set apart), referral credit and cap |
+| **package_codes** | backoffice (create, deactivate); `redeem_package_code` (redeem) | backoffice; selltonai through the function | 530: activation codes of three kinds (`package`, `grant`, `card_only`), one use, bound to a domain or an exact email |
+| **discount_codes**, **activation_fees**, **discount_code_redemptions** | selltonai (service role), backoffice | selltonai, backoffice | Server only since 530: no rights for `anon` or `authenticated` |
 | **billing_credits** | backoffice (manual, trial); selltonai-modal draws it down from its billing release | backoffice, selltonai-modal | Credits ledger: `trial`, `referral`, `manual`, with remaining amount and expiry |
 | **billing_web_trial_operations** | Web trial RPCs invoked by backoffice | backoffice/service_role | Private mutation receipts; atomic retries with one start and end per org |
 | **billing_referrals** | selltonai and the mobile service (their releases) | backoffice | Who referred whom, the status, and the credit it earned |
@@ -427,6 +429,19 @@ is never taken again. 437 also adds `campaigns.play_own_targeting text[]` (NULL 
 it; Modal reads it, and reads the old `campaigns.metadata.play_own_targeting` key only while the column is NULL. The
 migration copies the existing metadata values into the column once; the app no longer writes the key.
 
+### Locked workspaces and the Grant (530)
+
+Contract: `docs/contracts/PAYMENT_LOCK_V1.md` (columns, triggers, every function with arguments and answers).
+
+| Who | What it does with the lock |
+|-----|----------------------------|
+| **supabase** | Owns `organization.payment_lock` (`not_paid`, `grant_ended`, `card_required` or NULL), `package_codes.kind`, the trigger that locks a new sign-up (behind `billing_settings` `lock_new_workspaces`), the guard trigger and the functions |
+| **backoffice** | Gives, extends and ends a Grant, locks unpaid workspaces, creates codes, writes the switch. Calls the functions with the service role |
+| **selltonai** (app) | Redeems codes (`redeem_package_code`), buys a package (`activate_package_checkout`), free activation (`activate_with_discount_code`), and refuses work and payment routes while the lock holds |
+| **selltonai-modal** (engine) | Calls `payment_lock_card_added` after a card is stored and `payment_lock_card_removed` when it is removed. Refuses spending work while the lock holds |
+| **mobile service** | Reads nothing here. The lock closes the web, not the phone app |
+
+Order of reading: a running work-access override (`force_allow`, not ended) beats the lock. Without the column, or with NULL, a workspace is open. Which lock reasons the app and the engine show and how they gate each route lives in their own repositories.
 ---
 
 ## Schema Contracts
@@ -667,6 +682,10 @@ CREATE POLICY "Users can delete data for their organization"
 ```
 
 **Important**: Service role key bypasses RLS. Anon key enforces RLS.
+
+### Open security gap
+
+`organization`, `user_organizations` and `org_seats` still have row level security off with `anon` rights. The pattern above is not what runs on these three tables, and the table at the top ("RLS? Enforced" for the anon key) does not hold for them. No migration in this repository enables RLS or creates a policy on them. Migration 530 adds only a trigger that refuses `anon` and `authenticated` changes to the access columns of `organization` (`docs/contracts/PAYMENT_LOCK_V1.md`). The rest of these three tables is open to the anon key until this is fixed.
 
 ---
 
