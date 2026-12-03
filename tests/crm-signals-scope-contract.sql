@@ -35,7 +35,7 @@ END $$;
 DO $$
 DECLARE
   csv uuid; run1 uuid; run2 uuid; imp1 uuid; imp2 uuid; imp_co uuid; c crm_connections; c2 crm_connections;
-  play uuid; done uuid; lst uuid := gen_random_uuid(); x uuid; y uuid; ct uuid; d uuid; n int; v jsonb; before text;
+  play uuid; done uuid; lst uuid := gen_random_uuid(); x uuid; y uuid; ct uuid; d uuid; n int; v jsonb; before text; link bigint;
 BEGIN
   SELECT id INTO csv FROM crm_ensure_csv_connection('sig-a');
   INSERT INTO crm_sync_runs (organization_id, connection_id, mode) VALUES ('sig-a', csv, 'first_import') RETURNING id INTO run1;
@@ -142,8 +142,44 @@ BEGIN
   PERFORM crm_set_connection_settings('sig-a', c.id, '{"watch_signals": null}');
   PERFORM pg_temp.expect('connection unticked', pg_temp.scope(), before);
   PERFORM crm_set_connection_settings('sig-a', c.id, '{"watch_signals": true}');
+  -- a deal deleted in the CRM, or one whose link is a tombstone, keeps no company in the paid scope and is in no count;
+  -- a deal that is there again counts again; a company with another live synced deal stays
+  SELECT e.id INTO link FROM crm_external_ids e JOIN deals d2 ON d2.id = e.sellton_id JOIN companies co ON co.id = d2.company_id
+   WHERE e.connection_id = c.id AND co.name = 's_one';
+  UPDATE crm_external_ids SET remote_deleted_at = now() WHERE id = link;
+  PERFORM pg_temp.expect('deleted in the CRM', pg_temp.scope(), before);
+  PERFORM pg_temp.expect('deleted, counts', (SELECT count(*)::text FROM signal_crm_watch_companies('sig-a', connection_id => c.id)), '2');
+  UPDATE crm_external_ids SET remote_deleted_at = NULL, tombstoned_at = now() WHERE id = link;
+  PERFORM pg_temp.expect('tombstone', pg_temp.scope(), before);
+  PERFORM pg_temp.expect('tombstone, counts', (SELECT count(*)::text FROM signal_crm_watch_companies('sig-a', connection_id => c.id)), '2');
+  UPDATE crm_external_ids SET tombstoned_at = NULL WHERE id = link;
+  PERFORM pg_temp.expect('there again', pg_temp.scope(), before || ',s_one');
+  SELECT co.id INTO x FROM companies co WHERE co.name = 's_one' AND co.organization_id = 'sig-a';
+  UPDATE deals SET stage = 'WON', closed_at = now() WHERE company_id = x;
+  d := pg_temp.deal(x, 'crm_sync'); PERFORM pg_temp.linked(d, c.id, NULL);
+  UPDATE crm_external_ids SET remote_deleted_at = now() WHERE id = link;
+  PERFORM pg_temp.expect('another live deal', pg_temp.scope(), before || ',s_one');
+  UPDATE crm_external_ids SET remote_deleted_at = NULL WHERE id = link;
+
   PERFORM crm_disconnect('sig-a', c.id, 'sig-u1');
   PERFORM pg_temp.expect('disconnected', pg_temp.scope(), before);
+  -- the same account connected again is the same row with its links, and not its tick; the other settings stay
+  c2 := crm_connect('sig-a', 'acme_crm', '1', 'api_token', '{"pull_filter_remote_id": "7"}', 'sig-u1');
+  IF c2.id <> c.id OR c2.settings ? 'watch_signals' OR c2.settings->>'pull_filter_remote_id' <> '7' THEN RAISE EXCEPTION 'reconnected: %', c2.settings; END IF;
+  PERFORM pg_temp.expect('reconnected', pg_temp.scope(), before);
+  PERFORM crm_set_connection_settings('sig-a', c.id, '{"watch_signals": true}');
+  PERFORM pg_temp.expect('ticked again', pg_temp.scope(), before || ',s_one');
+  -- connecting an open row again, or a token that ran out, is no disconnect
+  c2 := crm_connect('sig-a', 'acme_crm', '1', 'api_token', '{}', 'sig-u1');
+  UPDATE crm_connections SET status = 'needs_reconnect' WHERE id = c.id;
+  UPDATE crm_connections SET status = 'active' WHERE id = c.id;
+  PERFORM pg_temp.expect('still ticked', pg_temp.scope(), before || ',s_one');
+  -- a tick written while disconnected does not come alive either
+  PERFORM crm_disconnect('sig-a', c.id, 'sig-u1');
+  UPDATE crm_connections SET settings = settings || '{"watch_signals": true}' WHERE id = c.id;
+  c2 := crm_connect('sig-a', 'acme_crm', '1', 'api_token', '{}', 'sig-u1');
+  PERFORM pg_temp.expect('written while disconnected', pg_temp.scope(), before);
+  PERFORM crm_disconnect('sig-a', c.id, 'sig-u1');
   UPDATE crm_connections SET settings = '{"watch_signals": true}' WHERE id = csv;
   PERFORM pg_temp.expect('the csv row ticks nothing', pg_temp.scope(), before);
   x := pg_temp.co('b_import', 'sig-b'); PERFORM pg_temp.deal(x, 'import', 'sig-b');
