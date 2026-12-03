@@ -159,3 +159,4 @@ migrations/next-release/506_crm-webhooks.sql
 migrations/next-release/507_crm-universal-layer.sql
 migrations/next-release/508_crm-opt-out-addresses.sql
 migrations/next-release/511_crm-schedule-timeline-fields.sql
+migrations/next-release/514_crm-schedule-cron.sql
