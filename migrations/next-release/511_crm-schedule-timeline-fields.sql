@@ -6,8 +6,8 @@
 --              1. crm_sync_schedule and crm_schedule_due (called every minute by the pg_cron job of 514): the hourly poll of every connection, spread
 --                 over the hour, and the weekly reconcile at a quiet hour, as sync_run jobs; back-off and last_error after a
 --                 poll that failed.
---              2. crm_reconcile_seen with crm_reconcile_page; crm_reconcile_finish (502) counts what is in it too: an id list
---                 of the remote is kept apart from the staging, where a row says "this record was read".
+--              2. crm_reconcile_seen with crm_reconcile_page and crm_reconcile_end: an id list of the remote is kept apart from
+--                 the staging, where a row says "this record was read". 502's crm_reconcile_finish stays as it is.
 --              3. Pulled notes and activities: crm_sync_timeline writes the timeline rows and the tasks of the type crm_task
 --                 (one deterministic id each, so a repeat writes the same rows); crm_task_sweep queues what was done in Sellton.
 --              4. crm_external_ids.remote_fields (the remote's fields Sellton has no place for, at most 8 KB a record) and
@@ -19,8 +19,7 @@
 --            rows as they are; the task type crm_task needs its own card there (read and complete only, D19): no task of it is
 --            made until an admin turns pull_activity_tasks on. Applied before that code, 511 starts nothing.
 -- Contract:  Two tables, two columns, one enum value, nine functions and two trigger functions, one trigger on crm_sync_records
---            and one on crm_external_ids. Replaced: 502 crm_reconcile_finish (its answer is the same), 508
---            crm_connection_admin_keys (one key more). docs/CONTRACT_CRM.md 9.14.
+--            and one on crm_external_ids. Replaced: 508 crm_connection_admin_keys (one key more). docs/CONTRACT_CRM.md 9.14.
 -- Depends:   480, 481, 482, 501, 502, 503, 505, 508. It comes after 506 to 510; the one column of theirs it reads
 --            (crm_external_ids.remote_read_at, 506) is added here too when it is not there.
 -- Rollback:  rollback/511_crm-schedule-timeline-fields.rollback.sql
@@ -249,7 +248,7 @@ CREATE TABLE IF NOT EXISTS public.crm_reconcile_seen (
   PRIMARY KEY (run_id, object, remote_id)
 );
 COMMENT ON TABLE public.crm_reconcile_seen IS
-  '511: the ids a reconcile run has read of the remote, until crm_reconcile_finish has counted them.';
+  '511: the ids a reconcile run has read of the remote, until crm_reconcile_end has counted them.';
 ALTER TABLE public.crm_reconcile_seen ENABLE ROW LEVEL SECURITY;
 REVOKE ALL ON TABLE public.crm_reconcile_seen FROM PUBLIC, anon, authenticated;
 GRANT ALL ON TABLE public.crm_reconcile_seen TO service_role;
@@ -286,14 +285,17 @@ BEGIN
 END;
 $$;
 
--- 502's function: what the run's id list holds counts as seen too, and so does a record that was read since the run began (by a
--- poll or a webhook); the list is cleared.
-CREATE OR REPLACE FUNCTION public.crm_reconcile_finish(
+-- The end of an id list: which linked records it does not hold. A link made or read since the run began counts as seen; one that is
+-- private there now is left out (the sign-in may not be shown it: its absence says nothing). Nothing is marked when more than
+-- p_max_ratio of them (at least p_floor) are missing, or when the list is empty: one open line says so, with the newest numbers. Of a
+-- note or an activity nothing is marked here either: remote_ids names them, and the engine takes their rows away.
+CREATE OR REPLACE FUNCTION public.crm_reconcile_end(
   p_organization_id text,
   p_connection_id   uuid,
   p_run_id          uuid,
   p_object          text,
-  p_max_ratio       numeric DEFAULT 0.02
+  p_max_ratio       numeric DEFAULT 0.02,
+  p_floor           integer DEFAULT 1
 ) RETURNS jsonb
 LANGUAGE plpgsql
 SECURITY DEFINER
@@ -302,57 +304,58 @@ AS $$
 DECLARE
   v_run public.crm_sync_runs;
   v_linked integer;
+  v_seen integer;
+  v_links bigint[];
+  v_ids text[];
   v_missing integer;
   v_marked integer := 0;
+  v_timeline boolean := p_object IN ('note', 'activity');
 BEGIN
   PERFORM public.crm_connection_of(p_organization_id, p_connection_id);
   SELECT * INTO v_run FROM public.crm_sync_runs s
-   WHERE s.id = p_run_id AND s.connection_id = p_connection_id AND s.organization_id = p_organization_id;
-  IF v_run.id IS NULL OR v_run.mode <> 'reconcile' THEN
-    RAISE EXCEPTION 'crm_reconcile_finish: not a reconcile run of this connection'
+   WHERE s.id = p_run_id AND s.connection_id = p_connection_id AND s.organization_id = p_organization_id AND s.mode = 'reconcile';
+  IF v_run.id IS NULL THEN
+    RAISE EXCEPTION 'crm_reconcile_end: not a reconcile run of this connection'
       USING ERRCODE = 'P0002', DETAIL = 'run_not_found';
   END IF;
-
-  CREATE TEMP TABLE IF NOT EXISTS pg_temp.crm_reconcile_missing (link_id bigint, sellton_id uuid, remote_id text)
-    ON COMMIT DROP;
-  TRUNCATE pg_temp.crm_reconcile_missing;
-
-  SELECT count(*) INTO v_linked FROM public.crm_external_ids x
-   WHERE x.connection_id = p_connection_id AND x.organization_id = p_organization_id AND x.object = p_object
-     AND x.remote_deleted_at IS NULL AND x.tombstoned_at IS NULL AND x.created_at < v_run.started_at
-     AND x.private_remote_at IS NULL;
-
-  INSERT INTO pg_temp.crm_reconcile_missing
-  SELECT x.id, x.sellton_id, x.remote_id FROM public.crm_external_ids x
-   WHERE x.connection_id = p_connection_id AND x.organization_id = p_organization_id AND x.object = p_object
-     AND x.remote_deleted_at IS NULL AND x.tombstoned_at IS NULL AND x.created_at < v_run.started_at
-     AND x.private_remote_at IS NULL   -- the sign-in may not be shown it any more: its absence says nothing
-     AND (x.remote_read_at IS NULL OR x.remote_read_at < v_run.started_at)
-     AND NOT EXISTS (SELECT 1 FROM public.crm_sync_records s
-                      WHERE s.connection_id = p_connection_id AND s.object = p_object
-                        AND s.remote_id = x.remote_id AND s.run_id = p_run_id)
-     AND NOT EXISTS (SELECT 1 FROM public.crm_reconcile_seen n
-                      WHERE n.run_id = p_run_id AND n.object = p_object AND n.remote_id = x.remote_id);
-  GET DIAGNOSTICS v_missing = ROW_COUNT;
+  SELECT count(*) INTO v_seen FROM public.crm_reconcile_seen n WHERE n.run_id = p_run_id AND n.object = p_object;
+  SELECT count(*), array_agg(q.id) FILTER (WHERE q.missing), array_agg(q.remote_id) FILTER (WHERE q.missing)
+    INTO v_linked, v_links, v_ids
+    FROM (
+      SELECT x.id, x.remote_id, COALESCE(x.remote_read_at < v_run.started_at, true) AND NOT EXISTS (
+               SELECT 1 FROM public.crm_reconcile_seen n
+                WHERE n.run_id = p_run_id AND n.object = p_object AND n.remote_id = x.remote_id) AS missing
+        FROM public.crm_external_ids x
+       WHERE x.connection_id = p_connection_id AND x.organization_id = p_organization_id AND x.object = p_object
+         AND x.remote_deleted_at IS NULL AND x.tombstoned_at IS NULL AND x.private_remote_at IS NULL
+         AND x.created_at < v_run.started_at) q;
+  v_missing := COALESCE(cardinality(v_links), 0);
   DELETE FROM public.crm_reconcile_seen n WHERE n.run_id = p_run_id AND n.object = p_object;
-
   IF v_missing = 0 THEN
-    RETURN jsonb_build_object('linked', v_linked, 'missing', 0, 'marked', 0, 'stopped', false);
+    RETURN jsonb_build_object('linked', v_linked, 'missing', 0, 'marked', 0, 'stopped', false, 'remote_ids', '[]'::jsonb);
   END IF;
-  IF v_missing > v_linked * COALESCE(p_max_ratio, 0.02) THEN
-    INSERT INTO public.crm_sync_issues (organization_id, connection_id, run_id, object, kind, reason)
-    VALUES (p_organization_id, p_connection_id, p_run_id, p_object, 'reconcile_stopped',
-            format('missing=%s linked=%s', v_missing, v_linked));
-    RETURN jsonb_build_object('linked', v_linked, 'missing', v_missing, 'marked', 0, 'stopped', true);
+  IF v_seen = 0 OR v_missing > GREATEST(v_linked * COALESCE(p_max_ratio, 0.02), COALESCE(p_floor, 1)) THEN
+    UPDATE public.crm_sync_issues i SET run_id = p_run_id, reason = format('missing=%s linked=%s', v_missing, v_linked)
+     WHERE i.connection_id = p_connection_id AND i.object = p_object AND i.kind = 'reconcile_stopped' AND i.resolved_at IS NULL;
+    IF NOT FOUND THEN
+      INSERT INTO public.crm_sync_issues (organization_id, connection_id, run_id, object, kind, reason)
+      VALUES (p_organization_id, p_connection_id, p_run_id, p_object, 'reconcile_stopped', format('missing=%s linked=%s', v_missing, v_linked));
+    END IF;
+    RETURN jsonb_build_object('linked', v_linked, 'missing', v_missing, 'marked', 0, 'stopped', true, 'remote_ids', '[]'::jsonb);
   END IF;
-
-  UPDATE public.crm_external_ids x SET remote_deleted_at = now(), updated_at = now()
-    FROM pg_temp.crm_reconcile_missing m WHERE x.id = m.link_id;
-  GET DIAGNOSTICS v_marked = ROW_COUNT;
+  UPDATE public.crm_sync_issues i SET resolved_at = now()
+   WHERE i.connection_id = p_connection_id AND i.object = p_object AND i.kind = 'reconcile_stopped' AND i.resolved_at IS NULL;
+  IF v_timeline THEN
+    RETURN jsonb_build_object('linked', v_linked, 'missing', v_missing, 'marked', 0, 'stopped', false, 'remote_ids', to_jsonb(v_ids));
+  END IF;
+  WITH u AS (
+    UPDATE public.crm_external_ids x SET remote_deleted_at = now(), updated_at = now() WHERE x.id = ANY (v_links)
+    RETURNING x.remote_id, x.sellton_id
+  )
   INSERT INTO public.crm_sync_issues (organization_id, connection_id, run_id, object, remote_id, kind, sellton_id)
-  SELECT p_organization_id, p_connection_id, p_run_id, p_object, m.remote_id, 'remote_deleted', m.sellton_id
-    FROM pg_temp.crm_reconcile_missing m;
-  RETURN jsonb_build_object('linked', v_linked, 'missing', v_missing, 'marked', v_marked, 'stopped', false);
+  SELECT p_organization_id, p_connection_id, p_run_id, p_object, u.remote_id, 'remote_deleted', u.sellton_id FROM u;
+  GET DIAGNOSTICS v_marked = ROW_COUNT;
+  RETURN jsonb_build_object('linked', v_linked, 'missing', v_missing, 'marked', v_marked, 'stopped', false, 'remote_ids', '[]'::jsonb);
 END;
 $$;
 
@@ -374,7 +377,8 @@ $$;
 -- meta, remove, task}]: one row per place, written again at every call and taken away where the place is not named any more;
 -- `remove` takes all of them away and cancels an open task. `task` {title, description, due_at, assigned_to_user_id, contact_id,
 -- company_id, deal_id, done, done_at}: a task of the type crm_task is made when it is open, changed while it is open, completed
--- when it is done there, never opened again; null leaves a task there is as it is.
+-- when it is done there, never opened again; null leaves a task there is as it is. One the sync cancelled (nobody kept it, the
+-- setting was off, it was gone there) is opened again when it is to be there again; one a person cancelled is not.
 --
 -- On purpose: a deal's row never moves its last activity and names no person (457 counts a note's person to the deal), a
 -- person's row is in contact_activities and not in contact_notes, and a task names its deal in its metadata only: the follow-up
@@ -491,7 +495,7 @@ BEGIN
         v_done := COALESCE((t->>'done')::boolean, false);
         v_keeper := public.crm_member_or_null(p_organization_id, t->>'assigned_to_user_id');
         IF v_removed THEN
-          UPDATE public.tasks k SET status = 'cancelled', updated_at = now()
+          UPDATE public.tasks k SET status = 'cancelled', metadata = k.metadata || jsonb_build_object('closed_by_sync', true), updated_at = now()
            WHERE k.id = v_task AND k.organization_id = p_organization_id
              AND k.status IN ('pending', 'in_progress', 'scheduled', 'in_review');
         ELSIF t IS NOT NULL AND NOT v_done AND v_keeper IS NOT NULL THEN
@@ -507,14 +511,16 @@ BEGIN
                   now())
           ON CONFLICT (id) DO UPDATE SET title = EXCLUDED.title, description = EXCLUDED.description, due_date = EXCLUDED.due_date,
                  contact_id = EXCLUDED.contact_id, company_id = EXCLUDED.company_id,
-                 assigned_to_user_id = EXCLUDED.assigned_to_user_id, metadata = EXCLUDED.metadata, updated_at = now()
-           WHERE k.organization_id = p_organization_id AND k.status IN ('pending', 'in_progress', 'scheduled', 'in_review');
+                 assigned_to_user_id = EXCLUDED.assigned_to_user_id, metadata = EXCLUDED.metadata, updated_at = now(),
+                 status = CASE WHEN k.status = 'cancelled' THEN 'pending'::public.task_status ELSE k.status END
+           WHERE k.organization_id = p_organization_id AND (k.status IN ('pending', 'in_progress', 'scheduled', 'in_review')
+                 OR (k.status = 'cancelled' AND k.metadata->>'closed_by_sync' = 'true'));
         ELSIF t IS NOT NULL THEN
           -- done there, or nobody here keeps it any more
           UPDATE public.tasks k
              SET status = CASE WHEN v_done THEN 'completed'::public.task_status ELSE 'cancelled'::public.task_status END,
                  completed_at = CASE WHEN v_done THEN LEAST(COALESCE(NULLIF(t->>'done_at', '')::timestamptz, now()), now()) END,
-                 updated_at = now()
+                 metadata = k.metadata || jsonb_build_object('closed_by_sync', true), updated_at = now()
            WHERE k.id = v_task AND k.organization_id = p_organization_id
              AND k.status IN ('pending', 'in_progress', 'scheduled', 'in_review');
         END IF;
@@ -596,7 +602,7 @@ ALTER TABLE public.crm_external_ids VALIDATE CONSTRAINT crm_external_ids_remote_
 COMMENT ON COLUMN public.crm_external_ids.remote_fields IS
   '511 (F5, H2): the remote''s fields Sellton has no place for, key and value as the remote says them, at most 8 KB. May hold personal data: read by no screen, prompt, push or export; gone with the record.';
 COMMENT ON COLUMN public.crm_external_ids.private_remote_at IS
-  '511 (D39): since when this record is private in the remote; Sellton keeps it as it is and takes nothing new of it.';
+  '511 (D39, D3): since when Sellton may take nothing new of this record: it is private in the remote, or in a pipeline nobody chose. What there is stays as it is.';
 CREATE INDEX IF NOT EXISTS idx_crm_external_ids_remote_fields
   ON public.crm_external_ids (connection_id) WHERE remote_fields IS NOT NULL;
 
@@ -641,7 +647,7 @@ BEGIN
 END;
 $$;
 
--- Linked records that were read and are private there: marked, and nothing of theirs is kept.
+-- Linked records that were read and are private there, or in a pipeline nobody chose: marked, and nothing of theirs is kept.
 CREATE OR REPLACE FUNCTION public.crm_leave_out_links(
   p_organization_id text,
   p_connection_id   uuid,
@@ -685,7 +691,8 @@ CREATE TRIGGER trg_crm_drop_remote_fields
                                            OR NEW.sellton_id IS DISTINCT FROM OLD.sellton_id))
   EXECUTE FUNCTION public.crm_drop_remote_fields();
 
--- the staged copy of a record keeps them only until it is resolved or put away
+-- The staged copy of a record keeps them only until it is resolved or put away; that of a note or an activity keeps no word of it:
+-- what may be shown stands on a timeline by then, what may not is kept nowhere.
 CREATE OR REPLACE FUNCTION public.crm_cut_staged_fields()
 RETURNS trigger
 LANGUAGE plpgsql
@@ -693,6 +700,9 @@ SET search_path = public, pg_temp
 AS $$
 BEGIN
   NEW.payload := NEW.payload - 'other_fields';
+  IF NEW.object IN ('note', 'activity') THEN
+    NEW.payload := NEW.payload - ARRAY['body_text', 'body_html', 'subject', 'url', 'extra'];
+  END IF;
   RETURN NEW;
 END;
 $$;
@@ -700,7 +710,7 @@ DROP TRIGGER IF EXISTS trg_crm_cut_staged_fields ON public.crm_sync_records;
 CREATE TRIGGER trg_crm_cut_staged_fields
   BEFORE UPDATE ON public.crm_sync_records
   FOR EACH ROW
-  WHEN (NEW.resolved_at IS NOT NULL AND NEW.payload ? 'other_fields')
+  WHEN (NEW.resolved_at IS NOT NULL AND (NEW.payload ? 'other_fields' OR NEW.object IN ('note', 'activity')))
   EXECUTE FUNCTION public.crm_cut_staged_fields();
 
 -- Nothing of them 30 days after the connection was ended (a sign-in in between keeps them): from the 29th day, a batch every ten
@@ -751,7 +761,7 @@ BEGIN
     'public.crm_reconcile_slot(uuid, timestamptz)',
     'public.crm_schedule_due(timestamptz, integer, integer)',
     'public.crm_reconcile_page(text, uuid, uuid, text, text[])',
-    'public.crm_reconcile_finish(text, uuid, uuid, text, numeric)',
+    'public.crm_reconcile_end(text, uuid, uuid, text, numeric, integer)',
     'public.crm_timeline_id(uuid, text, text, text)',
     'public.crm_sync_timeline(text, uuid, text, jsonb)',
     'public.crm_task_sweep(text, uuid, integer)',
