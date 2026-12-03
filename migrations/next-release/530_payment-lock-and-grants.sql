@@ -363,6 +363,7 @@ DECLARE
   v_row public.workspace_allowances%ROWTYPE;
   v_usd numeric := coalesce(p_add_usd, 0);
   v_days integer := coalesce(p_add_days, 0);
+  v_share numeric;
   v_until timestamptz;
 BEGIN
   IF v_usd < 0 OR v_days < 0 OR (v_usd = 0 AND v_days = 0) OR v_usd > 1000000 OR v_days > 3650 THEN
@@ -375,12 +376,14 @@ BEGIN
     RETURN jsonb_build_object('status', 'not_running');
   END IF;
   v_until := v_row.expires_at + make_interval(days => v_days);
+  v_share := greatest(
+    v_row.spent_usd / (v_row.amount_usd + round(v_usd, 2)),
+    extract(epoch FROM v_now - v_row.starts_at) / greatest(extract(epoch FROM v_until - v_row.starts_at), 1));
   UPDATE public.workspace_allowances
      SET amount_usd = amount_usd + round(v_usd, 2), expires_at = v_until,
-         last_alert_percent = CASE
-           WHEN spent_usd >= 0.8 * (amount_usd + round(v_usd, 2)) THEN least(last_alert_percent, 80)
-           WHEN spent_usd >= 0.5 * (amount_usd + round(v_usd, 2)) THEN least(last_alert_percent, 50)
-           ELSE 0 END
+         -- The alerts start again where the grant now stands: the larger of money and time, as the job reads it.
+         last_alert_percent = least(last_alert_percent, CASE
+           WHEN v_share >= 0.8 THEN 80 WHEN v_share >= 0.5 THEN 50 ELSE 0 END)
    WHERE id = p_allowance_id
   RETURNING * INTO v_row;
   UPDATE public.organization

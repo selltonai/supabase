@@ -189,6 +189,10 @@ BEGIN
   UPDATE public.workspace_allowances SET spent_usd = 130, last_alert_percent = 80 WHERE id = v;
   PERFORM public.extend_workspace_grant(v, 150, 0, 'b');
   PERFORM contract_fixture.check((SELECT last_alert_percent = 0 FROM public.workspace_allowances WHERE id = v), 'D5 alerts start again below 50%');
+  -- Most of the time is gone: dollars alone do not repeat an alert.
+  UPDATE public.workspace_allowances SET starts_at = now() - interval '200 days', last_alert_percent = 80 WHERE id = v;
+  PERFORM public.extend_workspace_grant(v, 10, 0, 'b');
+  PERFORM contract_fixture.check((SELECT last_alert_percent = 80 FROM public.workspace_allowances WHERE id = v), 'D5 time counts too');
   PERFORM contract_fixture.check((public.extend_workspace_grant(v, 0, 0, 'b'))->>'status' = 'invalid_request'
     AND (public.extend_workspace_grant(gen_random_uuid(), 5, 0, 'b'))->>'status' = 'not_running', 'D5 refusals');
 
