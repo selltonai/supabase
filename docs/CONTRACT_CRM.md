@@ -670,6 +670,16 @@ F-c, F-d, F-e (approved by Borce 2026-12-02). Vendor neutral; service role only;
 - **Private records (D39, not decided)**: a company, person or deal (with its lines) the remote marks private is not pulled unless `settings.pull_private_records` is true and its owner is paired; listed `skipped`, `private_not_pulled: ...` (one per object with the number, one per linked record that became private, which stays as it is). An issue may stand for many records: `<key>: <count> ...`.
 - **Jobs**: `crm_enqueue_job` tries again when the open job of its key ends in between; `mailbox_send` neither waits behind nor counts to a workspace's limit.
 
+### 9.11 Remembered opt-outs (508, 2026-12-03)
+- **`crm_opt_out_addresses`** (pk organization_id, address_hash; service role only): `source` (`crm` when a connector ever said it, else `sellton`), `at`, `cleared_at`. `address_hash` is `crm_opt_out_hash(org, email)`, the sha256 of the workspace id and the address in lower case without its tag (`name+tag@`); no plain address is kept. The tag counts nowhere else: matching and identity stay exact.
+- **One rule**: a contact that is made with a remembered address, or gets one, is set to Do Not Contact, and nothing else of it. Checked by `crm_opt_out_address()`, a BEFORE trigger on `contacts` (inserts with an email; updates whose email, Do Not Contact or unsubscribe changes), so whoever writes contacts need not know of it; every fault is caught and a lock waited for at most 100 ms, the write stands. Measured with 100,000 rows (`tests/crm-opt-out-addresses-scale.sql`).
+- **Fed by** the same trigger (a Do Not Contact or an unsubscribe of a contact in Sellton; a contact opted out that gets an address; who was opted out when 508 was applied) and by **`crm_take_opt_outs(org, people [{contact_id, emails, read_at, changed_at}]) returns {set, refused [{id, reason}], shared [{person, address}]}`**, the only way the engine writes an opt-out: every one it reads, linked or not, private, filtered, deleted or tombstoned. It sets the linked contact and whoever has one of the addresses. `shared`: an address newly remembered that names a role or that several people or contacts have; the engine lists it once (`opt_out_shared_address <mark>`).
+- **Taken off in Sellton**: the trigger marks the row `cleared_at` and writes `contacts.opt_out_cleared_at`. What was read before that sets nothing; nor does a record the connector had said it of before and that did not change there since. A record that changed there since, and still says it, is a new opt-out; so is one the connector says for the first time.
+- **Once a minute** `crm_carry_opt_outs` calls `crm_look_for_opt_outs()`: contacts made while their address was being remembered (the last ten minutes), and notes whose `missed` contacts are in reach again (instead of a trigger on `crm_connections`). `crm_carry_opt_out_note`: a contact deleted within the minute is carried from its note (`left_at`), a contact the flag was taken off since the note is left alone, a person of more than 500 contacts is listed (`opt_out_group_too_large`).
+- **Retention**: with the workspace; a cleared row one year. Deleting a contact keeps the row. An erasure of a person removes the contact, `crm_external_ids`, `crm_sync_records` and `crm_opt_out_notes` of it as before; its row here is the proof that nobody writes to them again and stays, unless that is asked for (`DELETE ... WHERE organization_id = org AND address_hash = crm_opt_out_hash(org, email)`). Not decided by Borce.
+- **`crm_outbox_sweep`**: a deal whose push ended `create_not_certain` is queued again when its person or its company was linked after that.
+- **First import**: ends `visibility_unknown` (nothing read) or `mostly_private` (more than 80 percent of an object private; `settings.mostly_private_ok` goes on). Both are the job's `error_code`, a failed run and an open issue (`skipped`).
+
 ## 10. Hooks between lanes (plan 10.1)
 | Hook | From | To | Shape |
 |---|---|---|---|
@@ -723,7 +733,8 @@ Customer words (COPY.md), the model prompts (template files), secrets (server en
 | 505 | P2 | `crm_providers` (9.7) |
 | 506 | P1 | the generic webhook path, `remote_read_at` (9.8) |
 | 507 | P1 | pending associations, OAuth token lease, budget shares, the fair claim (9.9, 8, 9.4) |
-| 508 to 519 | spare (DB) | lane DB's range from 2026-12-02 (main session); 480 to 499 stay lane I's |
+| 508 | P1 | remembered opt-outs, the minute's look, the sweep after create_not_certain (9.11) |
+| 509 to 519 | spare (DB) | lane DB's range from 2026-12-02 (main session); 480 to 499 stay lane I's |
 | 480 to 483 | I-4 | 480 crm_jobs; 481 crm_connections, crm_sync_runs, crm_sync_cursors; 482 crm_sync_records, crm_external_ids, crm_sync_issues and the stage, match and write functions; 483 crm_imports (supabase#119). They depend only on what stage has, so they merge whenever DB has reviewed them; their manifest lines go after DB's own (456 to 458) at merge |
 | 484 | I-10 | CRM mailbox |
 | 485 | I-12 | `crm_import_deals`, `crm_undo_import` (7.3) |
