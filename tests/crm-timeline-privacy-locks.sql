@@ -134,6 +134,24 @@ SELECT dblink_exec('other', 'SET deadlock_timeout = ''100ms'''), dblink_exec('th
 SELECT pg_temp.deletes('contacts', 'person', 3);
 SELECT pg_temp.deletes('deals', 'deal', 4);
 SELECT pg_temp.deletes('companies', 'company', 5);
+CREATE FUNCTION pg_temp.beside(p_what text, p_sql text, p_row text) RETURNS text LANGUAGE plpgsql AS $$
+DECLARE v text;
+BEGIN
+  PERFORM dblink_exec('other', 'BEGIN');
+  PERFORM * FROM dblink('other', p_sql) AS t(s text);
+  PERFORM dblink_send_query('third', p_row);
+  PERFORM pg_sleep(0.4);
+  PERFORM dblink_exec('other', 'COMMIT');
+  SELECT string_agg(COALESCE(t.s, '-'), ' ') INTO v FROM dblink_get_result('third', false) AS t(s text);
+  PERFORM * FROM dblink_get_result('third', false) AS t(s text);
+  RETURN COALESCE(v, dblink_error_message('third'));
+END $$;
+-- a company without a deal
+INSERT INTO companies (id, organization_id, name) VALUES ('00000000-0000-4000-8000-0000000000c6', 'tp-a', 'Alone');
+INSERT INTO crm_external_ids (organization_id, connection_id, object, sellton_id, remote_id) VALUES ('tp-a', pg_temp.id('c'), 'company', '00000000-0000-4000-8000-0000000000c6', '6');
+SELECT pg_temp.eq('a company alone', pg_temp.beside('company', 'DELETE FROM companies WHERE id = ''00000000-0000-4000-8000-0000000000c6'' RETURNING name', format(
+  'SELECT (crm_sync_timeline(''tp-a'', %L, ''note'', %L, ''{}'')).skip_reason', pg_temp.id('c'), jsonb_build_array(
+    jsonb_build_object('key', 'd6', 'names', '["company:6"]'::jsonb, 'content', 'words-note-d6.', 'company_id', '00000000-0000-4000-8000-0000000000c6')))), 'parent_not_pulled');
 SELECT pg_temp.eq('none of them', pg_temp.words('note', 'd3') + pg_temp.words('note', 'd4') + pg_temp.words('note', 'd5'), 0);
 
 -- the writer first: the delete waits for the end of it and takes it off
@@ -158,20 +176,11 @@ SELECT pg_temp.eq('left', (SELECT string_agg(named, ',') FROM crm_timeline_due),
 SELECT purge_crm_remote_fields();
 SELECT pg_temp.eq('off', pg_temp.words('note', 'f1')::bigint + (SELECT count(*) FROM crm_timeline_due), 0::bigint);
 
--- the connection is closed, or its maps are saved, while a row is written
-CREATE FUNCTION pg_temp.beside(p_what text, p_sql text, p_row text) RETURNS text LANGUAGE plpgsql AS $$
-DECLARE v text;
-BEGIN
-  PERFORM dblink_exec('other', 'BEGIN');
-  PERFORM * FROM dblink('other', p_sql) AS t(s text);
-  PERFORM dblink_send_query('third', p_row);
-  PERFORM pg_sleep(0.4);
-  PERFORM dblink_exec('other', 'COMMIT');
-  SELECT string_agg(COALESCE(t.s, '-'), ' ') INTO v FROM dblink_get_result('third', false) AS t(s text);
-  PERFORM * FROM dblink_get_result('third', false) AS t(s text);
-  RETURN COALESCE(v, dblink_error_message('third'));
-END $$;
+-- the connection is closed, its choice changed or its maps saved, while a row is written
 UPDATE crm_external_ids SET tombstoned_at = NULL WHERE connection_id = pg_temp.id('c') AND object IN ('deal', 'person', 'company') AND remote_id IN ('1', '2');
+SELECT pg_temp.eq('the choice', pg_temp.beside('choice', format('WITH l AS (SELECT id FROM crm_connections WHERE id = %L FOR UPDATE) UPDATE crm_connections c SET settings = c.settings || ''{"pull_filter_remote_id": "9"}'' FROM l WHERE c.id = l.id RETURNING c.status', pg_temp.id('c')), format(
+  'SELECT (crm_sync_timeline(''tp-a'', %L, ''note'', %L, ''{}'')).skip_reason', pg_temp.id('c'), jsonb_build_array(jsonb_build_object('key', 'h0', 'names', '["deal:1"]'::jsonb, 'content', 'words-note-h0.', 'deal_id', pg_temp.of('deal', 1))))), 'parent_not_pulled');
+UPDATE crm_connections SET settings = '{}' WHERE id = pg_temp.id('c');
 SELECT pg_temp.eq('maps', pg_temp.beside('maps', format('SELECT id::text FROM crm_connections WHERE id = %L FOR UPDATE', pg_temp.id('c')), format(
   'SELECT (crm_sync_timeline(''tp-a'', %L, ''note'', %L, ''{}'')).skip_reason', pg_temp.id('c'), jsonb_build_array(jsonb_build_object('key', 'h1', 'names', '["deal:1"]'::jsonb, 'content', 'words-note-h1.', 'deal_id', pg_temp.of('deal', 1))))), '-');
 SELECT pg_temp.eq('written', pg_temp.words('note', 'h1'), 1);
