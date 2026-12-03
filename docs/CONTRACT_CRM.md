@@ -717,6 +717,9 @@ Findings G1 and G3 of reads/CRM_STACK_ON_STAGE_2026_12_03.md. Service role only.
 - `crm_import_deals`: a deal's link is written with the deal; a row whose deal is there is answered with it (`created` true), never made twice.
 - `crm_undo_import`: also for a `failed` import. A record that is gone is not counted as kept. A record made before a restart (its link is older) is kept when something touched it after the part that made it had ended, also the resumed part itself (a won deal marks its company).
 
+### 9.15 Imported companies outside plays (517, 2026-12-03)
+A company an import or a connection makes is stored `imported` and stays so while it is in no play; the scheduled-company cron (selltonai-modal) takes `imported` companies only through their play links. `crm_restore_imported_companies(p_after bigint, p_limit int) returns (next_after, restored)` (service role only, one batch, `next_after` NULL = the end) sets back the ones the cron had marked `failed` / `orphaned_no_campaign_link`: created by a run, in no play, nothing else touched. The migration runs it; run it again when the old cron ran after it. The mark raised `updated_at`, so `crm_undo_import` keeps those companies.
+
 ## 10. Hooks between lanes (plan 10.1)
 | Hook | From | To | Shape |
 |---|---|---|---|
@@ -773,6 +776,7 @@ Customer words (COPY.md), the model prompts (template files), secrets (server en
 | 508 | P1 | remembered opt-outs, the minute's look, the sweep after create_not_certain (9.11) |
 | 510 | app fixes | sign-in states, the limit of unread deliveries, closing a connection, maps and pairs saved whole (9.13) |
 | 515 | CSV fixes | a failed import, its restart and undo, file links of deleted records (9.14) |
+| 517 | imported companies | `crm_restore_imported_companies` (9.15) |
 | 509 to 519 | spare (DB) | lane DB's range from 2026-12-02 (main session); 480 to 499 stay lane I's |
 | 512 | lane C, C1 | `move_crm_deal_to_pipeline`, `crm_open_deal_links`, `crm_linked_to_connection` (5.9) |
 | 513 | lane C, C2 and C3 | `pipelines.mode`, the follow-up start, the needs-attention list (6.6) |
