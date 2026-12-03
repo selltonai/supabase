@@ -49,6 +49,7 @@ CORE=(
   migrations/next-release/506_crm-webhooks.sql
   migrations/next-release/507_crm-universal-layer.sql
   migrations/next-release/508_crm-opt-out-addresses.sql
+  migrations/next-release/510_crm-app-fixes.sql
   migrations/next-release/512_crm-move-deal-pipeline.sql
   tests/fixtures/crm-modes-before-bootstrap.sql
   migrations/next-release/513_crm-pipeline-modes-attention.sql
