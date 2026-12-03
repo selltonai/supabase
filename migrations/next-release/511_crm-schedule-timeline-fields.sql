@@ -11,9 +11,9 @@
 --              3. Pulled notes and activities: crm_timeline_items and crm_timeline_names keep which records each one names (ids only).
 --                 The moment one of those may not be seen any more (a link marked private, deleted or tombstoned; another choice of
 --                 what is pulled; the end of the connection), what was shown of it is taken off in the same step, by triggers, so
---                 every way that leads there has it; seen again, it is asked for again. crm_sync_timeline writes the timeline rows and the tasks of the type crm_task
---                 (one deterministic id each, so a repeat writes the same rows), and only while every named record may be seen;
---                 crm_task_sweep queues what was done in Sellton.
+--                 every way that leads there has it; seen again, it is asked for again (crm_timeline_asked). crm_sync_timeline writes
+--                 the timeline rows and the tasks of the type crm_task (one deterministic id each, so a repeat writes the same
+--                 rows), and only while every named record may be seen; crm_task_sweep queues what was done in Sellton.
 --              4. crm_external_ids.remote_fields (the remote's fields Sellton has no place for, at most 8 KB a record) and
 --                 private_remote_at (a linked record that is private there now), with crm_note_records and crm_leave_out_links;
 --                 gone with the record, and within 30 days of the connection's end (purge_crm_remote_fields, pg_cron, every ten minutes).
