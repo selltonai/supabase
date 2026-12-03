@@ -1,206 +1,156 @@
--- Disposable database only, after 480 to 483 and 501 to 508. Rolled back. docs/CONTRACT_CRM.md 9.11 (508): the remembered
--- addresses, what feeds and clears them, what a read may set again, G1 to G4, the sweep after create_not_certain, rights.
+-- Disposable database only, after 480 to 483 and 501 to 508. Rolled back. docs/CONTRACT_CRM.md 9.11 (508): what is read as opted out
+-- outside is remembered and taken once, what is checked, the erasure, G1 to G4, the sweep after create_not_certain, the settings,
+-- rights; nothing on contacts.
 BEGIN;
 SET LOCAL TIME ZONE 'UTC';
 INSERT INTO organization(id) VALUES ('oo-a'), ('oo-b') ON CONFLICT DO NOTHING;
 INSERT INTO "user"(id, email) VALUES ('oo-u1', 'oo@example.com') ON CONFLICT DO NOTHING;
 INSERT INTO user_organizations(user_id, organization_id, role) VALUES ('oo-u1', 'oo-a', 'org:admin');
+INSERT INTO crm_providers (provider, display_name, is_crm) VALUES ('oo_first', 'First', true), ('oo_second', 'Second', true);
+SELECT count(crm_connect('oo-a', 'oo_first', '1', 'api_token', '{}', 'oo-u1')), count(crm_connect('oo-a', 'oo_second', '2', 'api_token', '{}', 'oo-u1'));
 
+CREATE FUNCTION pg_temp.conn(p text DEFAULT 'oo_first') RETURNS uuid LANGUAGE sql AS $$
+  SELECT id FROM crm_connections WHERE provider = p AND organization_id = 'oo-a' $$;
 CREATE FUNCTION pg_temp.made(p_email text, p_org text DEFAULT 'oo-a') RETURNS uuid LANGUAGE sql AS $$
   INSERT INTO contacts (organization_id, name, email) VALUES (p_org, 'Made ' || COALESCE(p_email, ''), p_email) RETURNING id;
 $$;
 CREATE FUNCTION pg_temp.off(p_id uuid) RETURNS boolean LANGUAGE sql AS $$ SELECT do_not_contact FROM contacts WHERE id = p_id $$;
-CREATE FUNCTION pg_temp.row_of(p_email text) RETURNS crm_opt_out_addresses LANGUAGE sql AS $$
-  SELECT * FROM crm_opt_out_addresses WHERE organization_id = 'oo-a' AND address_hash = crm_opt_out_hash('oo-a', p_email) $$;
+CREATE FUNCTION pg_temp.clear(VARIADIC p_ids uuid[]) RETURNS void LANGUAGE sql AS $$ UPDATE contacts SET do_not_contact = false WHERE id = ANY (p_ids) $$;
 CREATE FUNCTION pg_temp.is(p_ok boolean, p_what text) RETURNS void LANGUAGE plpgsql AS $$
 BEGIN IF p_ok IS DISTINCT FROM true THEN RAISE EXCEPTION '%', p_what; END IF; END $$;
-CREATE FUNCTION pg_temp.say(p_contact uuid, p_emails text[], p_read timestamptz, p_changed timestamptz DEFAULT NULL) RETURNS jsonb LANGUAGE sql AS $$
-  SELECT crm_take_opt_outs('oo-a', jsonb_build_array(jsonb_build_object('contact_id', p_contact, 'emails', to_jsonb(p_emails),
-                                                                         'read_at', p_read, 'changed_at', p_changed))) $$;
+CREATE FUNCTION pg_temp.say(p_record text, p_contact uuid, VARIADIC p_emails text[]) RETURNS jsonb LANGUAGE sql AS $$
+  SELECT crm_take_opt_outs('oo-a', pg_temp.conn(), jsonb_build_array(jsonb_build_object(
+    'record', p_record, 'contact_id', p_contact, 'emails', to_jsonb(array_remove(p_emails, NULL))))) $$;
+CREATE FUNCTION pg_temp.listed(VARIADIC p_emails text[]) RETURNS jsonb LANGUAGE sql AS $$
+  SELECT crm_take_opt_outs('oo-a', pg_temp.conn(), '[]', '{}', p_emails)->'listed' $$;
 
--- 1. One address: case, spaces and the tag; another workspace's is another one
+-- 1. One address: case, spaces and the tag
 DO $$
 BEGIN
-  PERFORM pg_temp.is(crm_opt_out_hash('oo-a', ' Jane+News+x@Acme.example ') = crm_opt_out_hash('oo-a', 'jane@acme.example'), 'tag');
-  PERFORM pg_temp.is(crm_opt_out_hash('oo-a', 'jane@acme.example') <> crm_opt_out_hash('oo-b', 'jane@acme.example'), 'salt');
-  PERFORM pg_temp.is(crm_opt_out_hash('oo-a', '+x@acme.example') <> crm_opt_out_hash('oo-a', '+y@acme.example'), 'a name that is a tag');
-  PERFORM pg_temp.is(crm_opt_out_hash('oo-a', 'nobody') IS NULL AND crm_opt_out_hash('oo-a', '') IS NULL AND crm_opt_out_hash('oo-a', NULL) IS NULL
-                     AND crm_opt_out_hash('oo-a', '@x.example') IS NULL, 'no address');
+  PERFORM pg_temp.is(crm_opt_out_address(' Jane+News+x@Acme.example ') = 'jane@acme.example' AND crm_opt_out_address('jane@acme.example') = 'jane@acme.example'
+                     AND crm_opt_out_address('+x@acme.example') = '+x@acme.example' AND crm_opt_out_address('nobody') IS NULL
+                     AND crm_opt_out_address('') IS NULL AND crm_opt_out_address('@x.example') IS NULL AND crm_opt_out_address(NULL) IS NULL, 'address');
 END $$;
 
--- 2. Sellton's own: a Do Not Contact or an unsubscribe is remembered, outlives the contact, and a contact that is made or gets
--- the address is set; nothing else of it
+-- 2. Remembered, for whoever a connector makes later; nobody else's write of a contact is looked at
 DO $$
-DECLARE k uuid; k2 uuid; before jsonb; t text;
+DECLARE k uuid; v jsonb;
 BEGIN
-  k := pg_temp.made('own@acme.example');
-  PERFORM pg_temp.is(NOT pg_temp.off(k) AND pg_temp.row_of('own@acme.example') IS NULL, 'nobody yet');
-  UPDATE contacts SET do_not_contact = true WHERE id = k;
-  PERFORM pg_temp.is((pg_temp.row_of('own@acme.example')).source = 'sellton', 'remembered');
-  DELETE FROM contacts WHERE id = k;
-  PERFORM pg_temp.is((pg_temp.row_of('own@acme.example')).cleared_at IS NULL, 'outlives the contact');
-  PERFORM pg_temp.is(pg_temp.off(pg_temp.made('Own+tag@ACME.example')), 'made again with a tag');
-  PERFORM pg_temp.is(NOT pg_temp.off(pg_temp.made('own@acme.example', 'oo-b')), 'another workspace');
-  INSERT INTO contacts (organization_id, name, email, do_not_contact) VALUES ('oo-a', 'Says no', 'own3@acme.example', true);
-  PERFORM pg_temp.is((pg_temp.row_of('own3@acme.example')).source = 'sellton', 'made opted out');
-  k := pg_temp.made('left@acme.example');
-  UPDATE contacts SET unsubscribed_at = now() WHERE id = k;
-  k2 := pg_temp.made(NULL);
-  SELECT to_jsonb(ct) - 'do_not_contact' - 'email' INTO before FROM contacts ct WHERE id = k2;
-  UPDATE contacts SET email = 'left+1@acme.example' WHERE id = k2;
-  PERFORM pg_temp.is(pg_temp.off(k2) AND before = (SELECT to_jsonb(ct) - 'do_not_contact' - 'email' FROM contacts ct WHERE id = k2), 'gets the address');
-  k2 := pg_temp.made(NULL);
-  PERFORM crm_update_contacts('oo-a', jsonb_build_array(jsonb_build_object('id', k2, 'email', 'left+2@acme.example')));
-  PERFORM pg_temp.is(pg_temp.off(k2), 'crm_update_contacts');
-  PERFORM crm_insert_contacts('oo-a', '[{"key":"x","name":"X","email":"left+3@acme.example"}]');
-  PERFORM pg_temp.is((SELECT do_not_contact FROM contacts WHERE email = 'left+3@acme.example'), 'crm_insert_contacts');
-  -- an opted-out contact that gets an address: that one too
-  k2 := pg_temp.made(NULL);
-  UPDATE contacts SET do_not_contact = true WHERE id = k2;
-  UPDATE contacts SET email = 'late@acme.example' WHERE id = k2;
-  PERFORM pg_temp.is((pg_temp.row_of('late@acme.example')).source = 'sellton', 'a late address');
-  -- nothing in the table but the hash
-  SELECT string_agg(column_name, ',' ORDER BY column_name) INTO t FROM information_schema.columns WHERE table_name = 'crm_opt_out_addresses';
-  PERFORM pg_temp.is(t = 'address_hash,at,cleared_at,organization_id,source', 'columns: ' || t);
+  v := pg_temp.say('r1', NULL, 'Jane+x@acme.example', 'other@acme.example');
+  PERFORM pg_temp.is(v->'set' = '[]' AND (SELECT count(*) FROM crm_opt_out_addresses WHERE organization_id = 'oo-a') = 2, 'remembered: ' || v::text);
+  PERFORM pg_temp.is(pg_temp.listed('JANE+news@acme.example', 'x@acme.example', 'no address') = '["JANE+news@acme.example"]', 'listed');
+  PERFORM pg_temp.is((SELECT source FROM crm_opt_out_addresses WHERE organization_id = 'oo-a' LIMIT 1) = 'oo_first', 'source');
+  k := pg_temp.made('jane@acme.example');
+  UPDATE contacts SET email = 'other@acme.example' WHERE id = k;
+  PERFORM pg_temp.is(NOT pg_temp.off(k), 'a contact somebody makes by hand');
+  UPDATE contacts SET do_not_contact = true, unsubscribed_at = now(), email = 'own@acme.example' WHERE id = k;
+  PERFORM pg_temp.is(pg_temp.listed('own@acme.example') = '[]', 'Sellton''s own flag feeds nothing');
+  PERFORM pg_temp.is(NOT EXISTS (SELECT 1 FROM pg_trigger WHERE tgrelid = 'public.contacts'::regclass AND tgname LIKE '%opt_out_address%')
+                     AND NOT EXISTS (SELECT 1 FROM pg_indexes WHERE tablename = 'contacts' AND indexdef LIKE '%crm_opt_out%')
+                     AND NOT EXISTS (SELECT 1 FROM information_schema.columns WHERE table_name = 'contacts' AND column_name LIKE 'opt_out%'), 'nothing on contacts');
 END $$;
 
--- 3. Taken off in Sellton
+-- 3. Taken once: a person who takes it off here is overruled by a new opt-out only
 DO $$
-DECLARE k uuid; k2 uuid; v jsonb; t0 timestamptz;
+DECLARE k uuid; tagged uuid; here uuid; late uuid; v jsonb;
 BEGIN
-  PERFORM pg_temp.say(NULL, ARRAY['Crm+x@acme.example'], now());
-  PERFORM pg_temp.is((pg_temp.row_of('crm@acme.example')).source = 'crm', 'read from a connector, nobody has it');
-  k := pg_temp.made('crm@acme.example');
-  PERFORM pg_temp.is(pg_temp.off(k), 'made later');
-  t0 := clock_timestamp();
-  PERFORM pg_sleep(0.002);
-  UPDATE contacts SET do_not_contact = false WHERE id = k;
-  PERFORM pg_temp.is((pg_temp.row_of('crm@acme.example')).cleared_at > t0 AND (SELECT opt_out_cleared_at > t0 FROM contacts WHERE id = k), 'cleared');
-  PERFORM pg_temp.is(NOT pg_temp.off(pg_temp.made('crm+2@acme.example')), 'cleared for everybody');
-  -- a late, older read; the same record read again in full, unchanged since: nothing
-  v := pg_temp.say(NULL, ARRAY['crm@acme.example'], t0, t0 - interval '1 day');
-  v := v || pg_temp.say(k, ARRAY['crm@acme.example'], t0, t0 - interval '1 day');
-  PERFORM pg_temp.is(NOT pg_temp.off(k) AND (pg_temp.row_of('crm@acme.example')).cleared_at IS NOT NULL, 'an older read');
-  PERFORM pg_temp.say(NULL, ARRAY['crm@acme.example'], clock_timestamp(), t0 - interval '1 day');
-  PERFORM pg_temp.is(NOT pg_temp.off(k) AND (pg_temp.row_of('crm@acme.example')).cleared_at IS NOT NULL, 'unchanged there');
-  -- it changed there since, and still says it: a new opt-out, also when the read was stamped early
-  v := pg_temp.say(NULL, ARRAY['crm@acme.example'], t0, clock_timestamp());
-  PERFORM pg_temp.is(pg_temp.off(k) AND (pg_temp.row_of('crm@acme.example')).cleared_at IS NULL AND jsonb_array_length(v->'set') = 2, 'a new opt-out: ' || v::text);
-  -- Sellton's own was taken off, and the remote says it for the first time: taken, however old the record
-  k2 := pg_temp.made('first@acme.example');
-  UPDATE contacts SET do_not_contact = true WHERE id = k2;
-  UPDATE contacts SET do_not_contact = false WHERE id = k2;
-  PERFORM pg_temp.say(NULL, ARRAY['first@acme.example'], clock_timestamp(), '2026-01-01');
-  PERFORM pg_temp.is(pg_temp.off(k2), 'said for the first time');
-  -- one of two flags: still opted out, the address stays
-  k2 := pg_temp.made('both@acme.example');
-  UPDATE contacts SET do_not_contact = true, unsubscribed_at = now() WHERE id = k2;
-  UPDATE contacts SET do_not_contact = false WHERE id = k2;
-  PERFORM pg_temp.is((pg_temp.row_of('both@acme.example')).cleared_at IS NULL AND (SELECT opt_out_cleared_at IS NOT NULL FROM contacts WHERE id = k2), 'one of two');
-  -- taken off and given another address in one write: the old one is off, the new one counts
-  k2 := pg_temp.made('old@acme.example');
-  UPDATE contacts SET do_not_contact = true WHERE id = k2;
-  UPDATE contacts SET do_not_contact = false, email = 'left+9@acme.example' WHERE id = k2;
-  PERFORM pg_temp.is(pg_temp.off(k2) AND (pg_temp.row_of('old@acme.example')).cleared_at IS NOT NULL
-                     AND (pg_temp.row_of('left@acme.example')).cleared_at IS NULL, 'another address');
-  -- a linked contact whose address here is another one: what the connector said before, of an unchanged record, sets nothing
-  k2 := pg_temp.made('here@acme.example');
-  PERFORM pg_temp.say(k2, ARRAY['there@acme.example'], now(), '2026-01-01');
-  PERFORM pg_temp.is(pg_temp.off(k2), 'linked, another address');
-  UPDATE contacts SET do_not_contact = false WHERE id = k2;
-  PERFORM pg_temp.say(k2, ARRAY['there@acme.example'], clock_timestamp(), '2026-01-01');
-  PERFORM pg_temp.is(NOT pg_temp.off(k2), 'linked, another address, unchanged there');
-  PERFORM pg_temp.say(k2, ARRAY['there@acme.example'], '2026-01-01', clock_timestamp());
-  PERFORM pg_temp.is(pg_temp.off(k2), 'linked, another address, changed there');
-  -- a linked contact with no address
-  k2 := pg_temp.made(NULL);
-  t0 := clock_timestamp();
-  PERFORM pg_temp.say(k2, '{}', t0);
-  PERFORM pg_temp.is(pg_temp.off(k2), 'no address');
-  UPDATE contacts SET do_not_contact = false WHERE id = k2;
-  PERFORM pg_temp.say(k2, '{}', t0);
-  PERFORM pg_temp.is(NOT pg_temp.off(k2), 'no address, an older read');
-  PERFORM pg_temp.say(k2, '{}', clock_timestamp());
-  PERFORM pg_temp.is(pg_temp.off(k2), 'no address, a newer read');
+  k := pg_temp.made('crm@two.example'); tagged := pg_temp.made('crm+t@two.example'); here := pg_temp.made('here@two.example');
+  v := pg_temp.say('r2', here, 'CRM@two.example');
+  PERFORM pg_temp.is(pg_temp.off(k) AND pg_temp.off(tagged) AND pg_temp.off(here) AND jsonb_array_length(v->'set') = 3, 'linked, address and tag: ' || v::text);
+  PERFORM pg_temp.clear(k, tagged, here);
+  v := pg_temp.say('r2', here, 'crm@two.example');
+  PERFORM pg_temp.is(v->'set' = '[]' AND NOT pg_temp.off(k) AND NOT pg_temp.off(here), 'the same opt-out again');
+  v := pg_temp.say('r2', here, 'crm@two.example', 'new@two.example');    -- it got another address: only whoever has that one
+  late := pg_temp.made('new2@two.example');
+  v := pg_temp.say('r2', here, 'crm@two.example', 'new2@two.example');
+  PERFORM pg_temp.is(pg_temp.off(late) AND NOT pg_temp.off(k) AND NOT pg_temp.off(here), 'another address of the same record');
+  late := pg_temp.made('crm+late@two.example');
+  PERFORM pg_temp.say('r2', late, 'crm@two.example');
+  PERFORM pg_temp.is(NOT pg_temp.off(late), 'made since by hand');
+  PERFORM crm_take_opt_outs('oo-a', pg_temp.conn(), jsonb_build_array(jsonb_build_object('record', 'r2', 'contact_id', late, 'first_met', true)));
+  PERFORM pg_temp.is(pg_temp.off(late) AND NOT pg_temp.off(k), 'the record meets it for the first time');
+  PERFORM crm_take_opt_outs('oo-a', pg_temp.conn('oo_second'), '[]', ARRAY['r2']);   -- another connection's record of that name
+  PERFORM pg_temp.is((pg_temp.say('r2', here, 'crm@two.example')->'set') = '[]', 'another connection');
+  PERFORM crm_take_opt_outs('oo-a', pg_temp.conn(), '[]', ARRAY['r2', 'unknown']);   -- read without it
+  PERFORM pg_temp.is(pg_temp.listed('crm@two.example') <> '[]', 'the address stays');
+  v := pg_temp.say('r2', here, 'crm@two.example');
+  PERFORM pg_temp.is(pg_temp.off(k) AND pg_temp.off(tagged) AND pg_temp.off(here), 'a new opt-out');
+  PERFORM pg_temp.clear(k, tagged, here);
+  PERFORM pg_temp.say('r3', NULL, 'crm@two.example');
+  PERFORM pg_temp.is(pg_temp.off(k) AND NOT pg_temp.off(here), 'a new record');
 END $$;
 
--- 4. What a connector read: everybody who has one of the addresses; another workspace's contact never; shared addresses; a contact
--- that cannot be written is named and costs the others nothing
+-- 4. Two addresses, another workspace, shared addresses, a contact that cannot be written (it counts as new the next time)
 DO $$
 DECLARE k uuid; k2 uuid; k3 uuid; v jsonb;
 BEGIN
-  k := pg_temp.made('a1@two.example'); k2 := pg_temp.made('a2@two.example'); k3 := pg_temp.made('a3@two.example', 'oo-b');
-  v := pg_temp.say(NULL, ARRAY['A1@two.example', 'a2+x@two.example', 'a3@two.example'], now());
-  PERFORM pg_temp.is(pg_temp.off(k) AND pg_temp.off(k2) AND NOT pg_temp.off(k3) AND jsonb_array_length(v->'set') = 2 AND v->'shared' = '[]', 'two addresses: ' || v::text);
-  v := pg_temp.say(k3, ARRAY['a1@two.example'], now());
-  PERFORM pg_temp.is(NOT pg_temp.off(k3), 'a link to another workspace');
-  v := pg_temp.say(NULL, ARRAY['info@two.example'], now());
-  PERFORM pg_temp.is(jsonb_array_length(v->'shared') = 1 AND NOT v::text LIKE '%two.example%', 'a role: ' || v::text);
-  v := pg_temp.say(NULL, ARRAY['info@two.example'], clock_timestamp());
-  PERFORM pg_temp.is(v->'shared' = '[]', 'once');
-  v := crm_take_opt_outs('oo-a', '[{"emails":["b@two.example"]},{"emails":["B+1@two.example"]}]');
-  PERFORM pg_temp.is(v->'shared'->0->>'person' = '0', 'two people: ' || v::text);
-  k := pg_temp.made('n1@two.example'); k2 := pg_temp.made('n2@two.example');
-  ALTER TABLE contacts ADD CONSTRAINT oo_never CHECK (email <> 'n1@two.example' OR NOT do_not_contact) NOT VALID;
-  v := pg_temp.say(NULL, ARRAY['n1@two.example', 'n2@two.example'], now());
+  k3 := pg_temp.made('a3@three.example', 'oo-b');
+  v := pg_temp.say('r5', k3, 'a3@three.example');
+  PERFORM pg_temp.is(NOT pg_temp.off(k3) AND v->'set' = '[]', 'another workspace''s contact');
+  v := pg_temp.say('r6', NULL, 'info@three.example');
+  PERFORM pg_temp.is(jsonb_array_length(v->'shared') = 1 AND NOT v::text LIKE '%three.example%', 'a role: ' || v::text);
+  PERFORM pg_temp.is(pg_temp.say('r7', NULL, 'info@three.example')->'shared' = '[]', 'once');
+  v := crm_take_opt_outs('oo-a', pg_temp.conn(), '[{"record":"x"},{"record":"r8","emails":["b@three.example"]},{"record":"r9","emails":["B+1@three.example", null, ""]}]');
+  PERFORM pg_temp.is(v->'shared'->0->>'person' = '1' AND jsonb_array_length(v->'shared') = 1, 'two people: ' || v::text);
+  k := pg_temp.made('n1@three.example'); k2 := pg_temp.made('n2@three.example');
+  ALTER TABLE contacts ADD CONSTRAINT oo_never CHECK (email <> 'n1@three.example' OR NOT do_not_contact) NOT VALID;
+  v := pg_temp.say('r10', NULL, 'n1@three.example', 'n2@three.example');
   PERFORM pg_temp.is(v->'refused'->0->>'id' = k::text AND v->'refused'->0->>'reason' = 'refused:23514' AND pg_temp.off(k2), 'refused: ' || v::text);
   ALTER TABLE contacts DROP CONSTRAINT oo_never;
-  PERFORM pg_temp.is(crm_take_opt_outs('oo-a', '[{"emails":null,"contact_id":null,"read_at":null},{}]')->'set' = '[]', 'nothing said');
+  PERFORM pg_temp.say('r10', NULL, 'n1@three.example', 'n2@three.example');
+  PERFORM pg_temp.is(pg_temp.off(k), 'taken the next time');
+  BEGIN
+    PERFORM crm_take_opt_outs('oo-b', pg_temp.conn(), '[]');
+    RAISE EXCEPTION 'another workspace''s connection';
+  EXCEPTION WHEN no_data_found THEN NULL;
+  END;
 END $$;
 
--- 5. Never failing a write: the table refuses, the contact's write stands
+-- 5. The secret and the erasure
 DO $$
-DECLARE k uuid;
+DECLARE s bytea; n integer;
 BEGIN
-  ALTER TABLE crm_opt_out_addresses ADD CONSTRAINT oo_none CHECK (source <> 'sellton') NOT VALID;
-  k := pg_temp.made('fails@acme.example');
-  UPDATE contacts SET do_not_contact = true WHERE id = k;
-  PERFORM pg_temp.is(pg_temp.off(k) AND pg_temp.row_of('fails@acme.example') IS NULL, 'the write stands');
-  ALTER TABLE crm_opt_out_addresses DROP CONSTRAINT oo_none;
-END $$;
-
--- 6. The minute's look: a contact that was made while its address was being remembered; not one that was taken off since, not
--- Sellton's own (a write of one contact is that contact's)
-DO $$
-DECLARE k uuid; k2 uuid; k3 uuid;
-BEGIN
-  ALTER TABLE contacts DISABLE TRIGGER trg_crm_opt_out_address_made;
-  PERFORM pg_temp.say(NULL, ARRAY['race@acme.example'], now());
-  k := pg_temp.made('race@acme.example'); k2 := pg_temp.made('race+2@acme.example');
-  UPDATE contacts SET opt_out_cleared_at = clock_timestamp() WHERE id = k2;
-  k3 := pg_temp.made('raceown@acme.example');
-  INSERT INTO crm_opt_out_addresses (organization_id, address_hash, source) VALUES ('oo-a', crm_opt_out_hash('oo-a', 'raceown@acme.example'), 'sellton');
-  ALTER TABLE contacts ENABLE TRIGGER trg_crm_opt_out_address_made;
-  PERFORM crm_look_for_opt_outs();
-  PERFORM pg_temp.is(pg_temp.off(k) AND NOT pg_temp.off(k2) AND NOT pg_temp.off(k3), 'the look');
+  SELECT secret INTO s FROM crm_opt_out_secrets WHERE organization_id = 'oo-a';
+  PERFORM pg_temp.is(octet_length(s) = 32 AND s = crm_opt_out_secret('oo-a') AND s <> crm_opt_out_secret('oo-b'), 'a secret each');
+  PERFORM pg_temp.is(NOT EXISTS (SELECT 1 FROM crm_opt_out_addresses WHERE address_hash IN (
+    sha256(convert_to('jane@acme.example', 'UTF8')), sha256(convert_to('oo-a:jane@acme.example', 'UTF8')))), 'not without the secret');
+  PERFORM pg_temp.is(crm_opt_out_erase_address('oo-a', 'Jane+q@acme.example') AND pg_temp.listed('jane@acme.example') = '[]'
+                     AND pg_temp.listed('other@acme.example') <> '[]' AND NOT crm_opt_out_erase_address('oo-a', 'jane@acme.example'), 'one address');
+  SELECT count(*) INTO n FROM crm_opt_out_addresses WHERE organization_id = 'oo-a';
+  PERFORM pg_temp.is(crm_opt_out_erase_workspace('oo-a') = n AND n > 5, 'a workspace''s count');
+  PERFORM pg_temp.is(NOT EXISTS (SELECT 1 FROM crm_opt_out_addresses WHERE organization_id = 'oo-a')
+                     AND NOT EXISTS (SELECT 1 FROM crm_opt_out_records WHERE organization_id = 'oo-a')
+                     AND NOT EXISTS (SELECT 1 FROM crm_opt_out_secrets WHERE organization_id = 'oo-a'), 'a workspace');
+  PERFORM pg_temp.is(crm_opt_out_secret('oo-a') <> s, 'a new secret');
 END $$;
 
 -- 7. G1 to G4
 DO $$
 DECLARE c crm_connections; c2 crm_connections; p uuid[]; n integer; t text; k uuid;
 BEGIN
-  INSERT INTO crm_providers (provider, display_name, is_crm) VALUES ('oo_first', 'First', true), ('oo_second', 'Second', true);
-  c := crm_connect('oo-a', 'oo_first', '1', 'api_token', '{}', 'oo-u1');
-  c2 := crm_connect('oo-a', 'oo_second', '2', 'api_token', '{}', 'oo-u1');
-  FOR i IN 1..4 LOOP p := p || pg_temp.made(NULL); END LOOP;
-  -- 1 and 2 are one through the first, 2, 3 and 4 through the second
+  SELECT * INTO c FROM crm_connections WHERE id = pg_temp.conn();
+  SELECT * INTO c2 FROM crm_connections WHERE id = pg_temp.conn('oo_second');
+  FOR i IN 1..5 LOOP p := p || pg_temp.made(NULL); END LOOP;
+  -- 1 and 2 are one through the first, 2 to 5 through the second; 5 is opted out already
   INSERT INTO crm_external_ids (organization_id, connection_id, object, sellton_id, remote_id, merged_into_remote_id, remote_deleted_at) VALUES
     ('oo-a', c.id, 'person', p[1], '1', '2', now()), ('oo-a', c.id, 'person', p[2], '2', NULL, NULL),
-    ('oo-a', c2.id, 'person', p[2], 's2', 's3', now()), ('oo-a', c2.id, 'person', p[4], 's4', 's3', now()), ('oo-a', c2.id, 'person', p[3], 's3', NULL, NULL);
+    ('oo-a', c2.id, 'person', p[2], 's2', 's3', now()), ('oo-a', c2.id, 'person', p[4], 's4', 's3', now()), ('oo-a', c2.id, 'person', p[5], 's5', 's3', now()), ('oo-a', c2.id, 'person', p[3], 's3', NULL, NULL);
   -- G1: the connection comes back while the note is open; the note then says it left them out, and the next look takes them
   UPDATE crm_connections SET status = 'disconnected' WHERE id = c2.id;
+  UPDATE contacts SET do_not_contact = true WHERE id = p[5];
+  DELETE FROM crm_opt_out_notes;
   UPDATE contacts SET do_not_contact = true WHERE id = p[1];
   PERFORM crm_carry_opt_out_note(id) FROM crm_opt_out_notes WHERE done_at IS NULL;
   PERFORM pg_temp.is(pg_temp.off(p[2]) AND NOT pg_temp.off(p[3]) AND (SELECT cardinality(missed) = 2 FROM crm_opt_out_notes), 'left out');
   PERFORM crm_look_for_opt_outs();
   PERFORM pg_temp.is((SELECT done_at IS NOT NULL AND cardinality(missed) = 2 FROM crm_opt_out_notes), 'still disconnected');
   UPDATE contacts SET do_not_contact = true WHERE id = p[4];    -- G4: cleared by hand while it is away
-  UPDATE contacts SET do_not_contact = false WHERE id = p[4];
+  UPDATE contacts SET do_not_contact = false WHERE id IN (p[4], p[5]);
   UPDATE crm_connections SET status = 'active' WHERE id = c2.id;   -- G2: no work in this write
   PERFORM pg_temp.is((SELECT count(*) FROM crm_opt_out_notes WHERE done_at IS NULL AND contact_id = p[1]) = 0, 'the connect does nothing');
   PERFORM crm_look_for_opt_outs();
   PERFORM crm_carry_opt_out_note(id) FROM crm_opt_out_notes WHERE done_at IS NULL ORDER BY id;
-  PERFORM pg_temp.is(pg_temp.off(p[3]) AND NOT pg_temp.off(p[4]) AND NOT EXISTS (SELECT 1 FROM crm_opt_out_notes WHERE missed IS NOT NULL OR done_at IS NULL), 'carried after');
+  PERFORM pg_temp.is(pg_temp.off(p[3]) AND NOT pg_temp.off(p[4]) AND NOT pg_temp.off(p[5]) AND NOT EXISTS (SELECT 1 FROM crm_opt_out_notes WHERE missed IS NOT NULL OR done_at IS NULL), 'carried after');
   -- one that cannot be reached although its connection is there is looked at every ten minutes
   UPDATE crm_opt_out_notes SET missed = ARRAY[p[1]] WHERE contact_id = p[1];
   DELETE FROM crm_external_ids WHERE connection_id = c.id AND remote_id = '2';
@@ -216,7 +166,7 @@ BEGIN
   DELETE FROM contacts WHERE id = p[1];
   t := crm_carry_opt_out_note((SELECT id FROM crm_opt_out_notes WHERE done_at IS NULL));
   SELECT count(*) INTO n FROM contacts WHERE id = ANY (p) AND unsubscribed_at = '2026-11-05T00:00:00Z' AND NOT do_not_contact;
-  PERFORM pg_temp.is(t = 'carried' AND n = 3, format('gone: %s %s', t, n));
+  PERFORM pg_temp.is(t = 'carried' AND n = 4, format('gone: %s %s', t, n));
   -- G4: a ring of 700: those that are reached are set, and it is listed once
   FOR i IN 1..700 LOOP
     k := pg_temp.made(NULL);
@@ -261,18 +211,35 @@ BEGIN
   PERFORM pg_temp.is(NOT EXISTS (SELECT 1 FROM crm_sync_outbox WHERE sellton_id = d AND status = 'waiting'), 'once');
 END $$;
 
--- 9. Rights
+-- 9. Settings and rights
 DO $$
-DECLARE t text;
+DECLARE t text; c uuid := pg_temp.conn();
 BEGIN
-  FOREACH t IN ARRAY ARRAY['crm_opt_out_address()', 'crm_take_opt_outs(text, jsonb)', 'crm_look_for_opt_outs()'] LOOP
+  PERFORM pg_temp.is(crm_set_connection_settings('oo-a', c, '{"mostly_private_ok": true, "pull_private_records": true}') @> '{"mostly_private_ok": true, "pull_private_records": true}', 'settings');
+  PERFORM pg_temp.is(NOT (crm_set_connection_settings('oo-a', c, '{"mostly_private_ok": null}') ? 'mostly_private_ok'), 'taken off');
+  BEGIN
+    PERFORM crm_set_connection_settings('oo-a', c, '{"day_budget_override": 1}');
+    RAISE EXCEPTION 'any key';
+  EXCEPTION WHEN invalid_parameter_value THEN NULL;
+  END;
+  FOREACH t IN ARRAY ARRAY['crm_take_opt_outs(text, uuid, jsonb, text[], text[])', 'crm_look_for_opt_outs()', 'crm_opt_out_erase_address(text, text)',
+                           'crm_opt_out_erase_workspace(text)', 'crm_connection_admin_keys()'] LOOP
     PERFORM pg_temp.is(NOT has_function_privilege('anon', 'public.' || t, 'EXECUTE') AND NOT has_function_privilege('authenticated', 'public.' || t, 'EXECUTE')
                        AND has_function_privilege('service_role', 'public.' || t, 'EXECUTE'), 'rights of ' || t);
   END LOOP;
-  PERFORM pg_temp.is(NOT has_table_privilege('anon', 'crm_opt_out_addresses', 'SELECT') AND NOT has_table_privilege('authenticated', 'crm_opt_out_addresses', 'SELECT')
-                     AND has_table_privilege('service_role', 'crm_opt_out_addresses', 'DELETE')
-                     AND (SELECT relrowsecurity FROM pg_class WHERE oid = 'public.crm_opt_out_addresses'::regclass), 'rights of the table');
+  FOREACH t IN ARRAY ARRAY['crm_opt_out_secret(text)', 'crm_opt_out_hash(bytea, text, text)', 'crm_opt_out_address(text)'] LOOP
+    PERFORM pg_temp.is(NOT has_function_privilege('anon', 'public.' || t, 'EXECUTE') AND NOT has_function_privilege('authenticated', 'public.' || t, 'EXECUTE')
+                       AND NOT has_function_privilege('service_role', 'public.' || t, 'EXECUTE'), 'nobody''s: ' || t);
+  END LOOP;
+  FOREACH t IN ARRAY ARRAY['crm_opt_out_secrets', 'crm_opt_out_addresses', 'crm_opt_out_records'] LOOP
+    PERFORM pg_temp.is(NOT has_table_privilege('anon', t, 'SELECT') AND NOT has_table_privilege('authenticated', t, 'SELECT') AND NOT has_table_privilege('service_role', t, 'DELETE')
+                       AND has_table_privilege('service_role', t, 'SELECT') = (t <> 'crm_opt_out_secrets')
+                       AND (SELECT relrowsecurity FROM pg_class WHERE oid = ('public.' || t)::regclass), 'rights of ' || t);
+  END LOOP;
+  PERFORM pg_temp.is(to_regprocedure('public.crm_reopen_opt_out_notes()') IS NULL, 'the old function');
+  PERFORM crm_take_opt_outs('oo-a', c, '[{"record":"z","emails":["z@z.example"]}]');
+  PERFORM crm_opt_out_secret('oo-b');
   DELETE FROM organization WHERE id = 'oo-b';
-  PERFORM pg_temp.is(NOT EXISTS (SELECT 1 FROM crm_opt_out_addresses WHERE organization_id = 'oo-b'), 'goes with its workspace');
+  PERFORM pg_temp.is(NOT EXISTS (SELECT 1 FROM crm_opt_out_secrets WHERE organization_id = 'oo-b'), 'goes with its workspace');
 END $$;
 ROLLBACK;

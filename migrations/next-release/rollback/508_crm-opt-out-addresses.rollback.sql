@@ -1,10 +1,7 @@
--- Reverses 508: the check on contacts goes (trigger, index, column, functions) and 506's and 507's bodies come back. The table
--- crm_opt_out_addresses stays: it is what people said, a drop could not be undone, and nothing reads it any more. 508 applied
--- again takes it up as it is, with who is opted out then. The times at which somebody took an opt-out off go with their column.
+-- Reverses 508: the functions go and 501's, 506's and 507's bodies come back. What was remembered (crm_opt_out_addresses,
+-- crm_opt_out_records and the secrets that make it readable to 508) stays: it is what people said, and a drop could not be undone;
+-- nothing reads it any more and 508 applied again takes it up. To forget it, drop the three tables by hand.
 SET LOCAL lock_timeout = '10s';
-
-DROP TRIGGER IF EXISTS trg_crm_opt_out_address ON public.contacts;
-DROP TRIGGER IF EXISTS trg_crm_opt_out_address_made ON public.contacts;
 
 CREATE OR REPLACE FUNCTION public.crm_note_opt_out()
 RETURNS trigger
@@ -270,6 +267,12 @@ BEGIN
 END;
 $$;
 
+CREATE OR REPLACE FUNCTION public.crm_connection_admin_keys()
+RETURNS text[]
+LANGUAGE sql
+IMMUTABLE
+AS $$ SELECT ARRAY['pull_filter_remote_id', 'pull_pipeline_remote_ids', 'push_pipeline_id', 'watch_signals']::text[] $$;
+
 DROP TRIGGER IF EXISTS trg_crm_reopen_opt_out_notes ON public.crm_connections;
 CREATE TRIGGER trg_crm_reopen_opt_out_notes
   AFTER UPDATE OF status ON public.crm_connections
@@ -277,19 +280,16 @@ CREATE TRIGGER trg_crm_reopen_opt_out_notes
   WHEN (OLD.status = 'disconnected' AND NEW.status <> 'disconnected')
   EXECUTE FUNCTION public.crm_reopen_opt_out_notes();
 
-DO $$
-BEGIN
-  EXECUTE 'REVOKE ALL ON FUNCTION public.crm_reopen_opt_out_notes() FROM PUBLIC, anon, authenticated';
-  EXECUTE 'GRANT EXECUTE ON FUNCTION public.crm_reopen_opt_out_notes() TO service_role';
-END;
-$$;
+REVOKE ALL ON FUNCTION public.crm_reopen_opt_out_notes() FROM PUBLIC, anon, authenticated;
+GRANT EXECUTE ON FUNCTION public.crm_reopen_opt_out_notes() TO service_role;
 
 DROP FUNCTION IF EXISTS public.crm_look_for_opt_outs();
-DROP FUNCTION IF EXISTS public.crm_take_opt_outs(text, jsonb);
-DROP FUNCTION IF EXISTS public.crm_opt_out_address();
-DROP INDEX IF EXISTS public.idx_contacts_opt_out_hash;
-DROP FUNCTION IF EXISTS public.crm_opt_out_hash(text, text);
-ALTER TABLE public.contacts DROP COLUMN IF EXISTS opt_out_cleared_at;
-ALTER TABLE public.crm_opt_out_notes DROP COLUMN IF EXISTS left_at;
+DROP FUNCTION IF EXISTS public.crm_take_opt_outs(text, uuid, jsonb, text[], text[]);
+DROP FUNCTION IF EXISTS public.crm_opt_out_erase_address(text, text);
+DROP FUNCTION IF EXISTS public.crm_opt_out_erase_workspace(text);
+DROP FUNCTION IF EXISTS public.crm_opt_out_hash(bytea, text, text);
+DROP FUNCTION IF EXISTS public.crm_opt_out_address(text);
+DROP FUNCTION IF EXISTS public.crm_opt_out_secret(text);
+ALTER TABLE public.crm_opt_out_notes DROP COLUMN IF EXISTS left_at, DROP COLUMN IF EXISTS reached;
 
 NOTIFY pgrst, 'reload schema';
