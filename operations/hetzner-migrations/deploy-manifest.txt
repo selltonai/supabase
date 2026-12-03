@@ -166,4 +166,5 @@ migrations/next-release/513_crm-pipeline-modes-attention.sql
 migrations/next-release/517_crm-imported-companies-back.sql
 migrations/next-release/518_crm-import-undo-and-closed-deals.sql
 migrations/next-release/519_crm-import-undo-same-file.sql
+migrations/next-release/511_crm-schedule-timeline-fields.sql
 migrations/next-release/520_companies-by-hand-queue-and-watch.sql
