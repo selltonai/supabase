@@ -79,7 +79,10 @@ BEGIN
   PERFORM pg_temp.eq(v.followups_enabled, TRUE, '2 nurture has');
   -- the old switch
   PERFORM public.update_crm_pipeline('org_md_a', pg_temp.p('Pulled'), 'u_md', '{"followups_enabled": false}');
-  PERFORM pg_temp.eq(pg_temp.mode_of('Pulled'), 'engage false', '2 the switch off = engage');
+  PERFORM pg_temp.eq(pg_temp.mode_of('Pulled'), 'monitor false', '2 the switch off on a pulled pipeline = back to monitor');
+  PERFORM public.update_crm_pipeline('org_md_a', pg_temp.p('Upsell'), 'u_md', '{"followups_enabled": false}');
+  PERFORM pg_temp.eq(pg_temp.mode_of('Upsell'), 'engage false', '2 the switch off on an own pipeline = engage');
+  PERFORM public.update_crm_pipeline('org_md_a', pg_temp.p('Upsell'), 'u_md', '{"followups_enabled": true}');
   PERFORM public.update_crm_pipeline('org_md_a', pg_temp.p('Pulled'), 'u_md', '{"followups_enabled": true}');
   PERFORM pg_temp.eq(pg_temp.mode_of('Pulled'), 'nurture true', '2 the switch on = nurture');
   PERFORM public.set_crm_pipeline_mode('org_md_a', pg_temp.p('Pulled'), 'u_md', 'monitor');
@@ -87,6 +90,20 @@ BEGIN
   PERFORM pg_temp.eq(pg_temp.mode_of('Pulled'), 'monitor false', '2 off again changes nothing');
   PERFORM public.update_crm_pipeline('org_md_a', pg_temp.p('Pulled'), 'u_md', '{"sort_order": 3}');
   PERFORM pg_temp.eq(pg_temp.mode_of('Pulled'), 'monitor false', '2 another key changes nothing');
+
+  -- stored as told, or refused
+  INSERT INTO public.pipelines (organization_id, name, source, followups_enabled) VALUES
+    ('org_md_a', 'Told on', 'crm_sync', TRUE), ('org_md_a', 'Told off', 'import', FALSE), ('org_md_a', 'Own told off', 'sellton', FALSE);
+  INSERT INTO public.pipelines (organization_id, name, mode) VALUES ('org_md_a', 'Told mode', 'suggest');
+  PERFORM pg_temp.eq(pg_temp.mode_of('Told on'), 'nurture true', '2 told on is on');
+  PERFORM pg_temp.eq(pg_temp.mode_of('Told off'), 'monitor false', '2 told off, imported');
+  PERFORM pg_temp.eq(pg_temp.mode_of('Own told off'), 'engage false', '2 told off, own');
+  PERFORM pg_temp.eq(pg_temp.mode_of('Told mode'), 'suggest false', '2 told a mode');
+  PERFORM pg_temp.refused('INSERT INTO public.pipelines (organization_id, name, mode, followups_enabled) VALUES (''org_md_a'', ''X'', ''monitor'', TRUE)', '23514', 'mode_followups_conflict');
+  PERFORM pg_temp.refused('INSERT INTO public.pipelines (organization_id, name, mode, followups_enabled) VALUES (''org_md_a'', ''X'', ''nurture'', FALSE)', '23514', 'mode_followups_conflict');
+  PERFORM pg_temp.refused(FORMAT('UPDATE public.pipelines SET mode = ''suggest'', followups_enabled = TRUE WHERE id = %L', pg_temp.p('Own told off')), '23514', 'mode_followups_conflict');
+  UPDATE public.pipelines SET mode = 'nurture', followups_enabled = TRUE WHERE id = pg_temp.p('Own told off');
+  PERFORM pg_temp.eq(pg_temp.mode_of('Own told off'), 'nurture true', '2 both and agreeing');
 
   q := 'SELECT public.set_crm_pipeline_mode(%L, %L, %L, %L)';
   PERFORM pg_temp.refused(FORMAT(q, 'org_md_a', pg_temp.p('Sales'), 'u_md', 'loud'), '22023', 'mode_invalid');
@@ -111,14 +128,35 @@ DO $$
 DECLARE
   v_updated TIMESTAMPTZ;
   n INTEGER;
+  r JSONB;
 BEGIN
+  DELETE FROM public.crm_followup_starts;
   PERFORM public.set_crm_pipeline_mode('org_md_a', pg_temp.p('Upsell'), 'u_md', 'engage');
   SELECT COUNT(*) INTO n FROM public.claim_crm_due_deals('org_md_a', NOW(), 500);
   PERFORM pg_temp.eq(n, 0, '3 nothing is due while the mode is engage');
-  UPDATE public.deals SET updated_at = NOW() WHERE pipeline_id = pg_temp.p('Upsell');
+  SET LOCAL session_replication_role = replica;
+  UPDATE public.deals SET updated_at = NOW() - INTERVAL '5 days' WHERE pipeline_id = pg_temp.p('Upsell');
+  SET LOCAL session_replication_role = origin;
   SELECT MAX(updated_at) INTO v_updated FROM public.deals WHERE pipeline_id = pg_temp.p('Upsell');
   PERFORM public.set_crm_pipeline_nurture_prefs('org_md_a', pg_temp.p('Upsell'), 'u_md', '{"early_days": 10, "later_days": 20}');
   PERFORM public.set_crm_pipeline_mode('org_md_a', pg_temp.p('Upsell'), 'u_md', 'nurture');
+  -- the switch touches no deal, and until the deals are spread nothing of the pipeline is due, ever
+  PERFORM pg_temp.eq((SELECT COUNT(*)::INTEGER FROM public.deals WHERE pipeline_id = pg_temp.p('Upsell') AND next_nurture_at > NOW()), 1, '3 no deal touched');
+  PERFORM pg_temp.eq((SELECT COUNT(*)::INTEGER FROM public.claim_crm_due_deals('org_md_a', NOW() + INTERVAL '300 days', 500)), 0, '3 not due before the spread');
+  PERFORM pg_temp.eq((SELECT COUNT(*)::INTEGER FROM public.crm_due_nurture_workspaces(NOW() + INTERVAL '300 days') WHERE organization_id = 'org_md_a'), 0, '3 not asked for before the spread');
+  r := public.crm_run_followup_starts(7);
+  PERFORM pg_temp.eq((r->>'looked_at')::INTEGER, 7, '3 a batch');
+  PERFORM pg_temp.eq((r->>'finished')::BOOLEAN, FALSE, '3 not finished');
+  PERFORM pg_temp.eq((SELECT COUNT(*)::INTEGER FROM public.claim_crm_due_deals('org_md_a', NOW() + INTERVAL '300 days', 500)), 0, '3 not due in between');
+  n := 0;
+  WHILE NOT (r->>'finished')::BOOLEAN AND n < 20 LOOP
+    r := public.crm_run_followup_starts(7);
+    n := n + 1;
+  END LOOP;
+  PERFORM pg_temp.eq(n, 7, '3 forty-nine deals in seven batches and one that finds nothing');
+  PERFORM pg_temp.eq((r->>'waiting')::INTEGER, 0, '3 none waits');
+  PERFORM pg_temp.eq((public.crm_run_followup_starts())->>'pipeline_id', NULL::TEXT, '3 nothing left');
+  PERFORM pg_temp.eq((SELECT COUNT(*)::INTEGER FROM public.deals WHERE pipeline_id = pg_temp.p('Upsell') AND updated_at > v_updated), 0, '3 updated_at stays');
   SELECT COUNT(*) INTO n FROM public.claim_crm_due_deals('org_md_a', NOW() + INTERVAL '9 days', 500);
   PERFORM pg_temp.eq(n, 0, '3 no draft before the pipeline''s days are over');
   SELECT COUNT(*) INTO n FROM public.deals WHERE pipeline_id = pg_temp.p('Upsell') AND next_nurture_at = NOW() + INTERVAL '10 days';
@@ -132,12 +170,21 @@ BEGIN
   PERFORM pg_temp.eq((SELECT next_nurture_at FROM public.deals WHERE id = 'd5130000-0000-4000-8000-000000000050'), NOW() - INTERVAL '60 days', '3 a deal switched off is not touched');
   PERFORM pg_temp.eq((SELECT nurture_enabled FROM public.deals WHERE id = 'd5130000-0000-4000-8000-000000000050'), FALSE, '3 and stays off');
   PERFORM pg_temp.eq(COALESCE(current_setting('app.crm_keep_updated_at', TRUE), ''), '', '3 the switch is put back');
+  PERFORM pg_temp.eq((SELECT COUNT(*)::INTEGER FROM public.crm_due_nurture_workspaces(NOW() + INTERVAL '10 days') WHERE organization_id = 'org_md_a'), 1, '3 due once they are spread');
   -- the same mode again spreads nothing anew
   UPDATE public.deals SET next_nurture_at = NOW() WHERE id = 'd5130000-0000-4000-8000-000000000002';
   PERFORM public.set_crm_pipeline_mode('org_md_a', pg_temp.p('Upsell'), 'u_md', 'nurture');
   PERFORM pg_temp.eq((SELECT next_nurture_at FROM public.deals WHERE id = 'd5130000-0000-4000-8000-000000000002'), NOW(), '3 the same mode again');
+  PERFORM pg_temp.eq((SELECT COUNT(*)::INTEGER FROM public.crm_followup_starts WHERE finished_at IS NULL), 0, '3 no new start');
+  -- off while a start is open: the start goes; on again: a new one
+  PERFORM public.set_crm_pipeline_mode('org_md_a', pg_temp.p('Upsell'), 'u_md', 'suggest');
+  PERFORM public.set_crm_pipeline_mode('org_md_a', pg_temp.p('Upsell'), 'u_md', 'nurture');
+  PERFORM public.crm_run_followup_starts(7);
   PERFORM public.set_crm_pipeline_mode('org_md_a', pg_temp.p('Upsell'), 'u_md', 'monitor');
+  PERFORM pg_temp.eq((SELECT COUNT(*)::INTEGER FROM public.crm_followup_starts WHERE pipeline_id = pg_temp.p('Upsell')), 0, '3 off: the start goes');
   PERFORM pg_temp.eq((SELECT COUNT(*)::INTEGER FROM public.claim_crm_due_deals('org_md_a', NOW() + INTERVAL '300 days', 500)), 0, '3 monitor: nothing due, ever');
+  PERFORM pg_temp.refused('SELECT public.crm_run_followup_starts(0)', '22023', 'input_invalid');
+  PERFORM pg_temp.refused('SELECT public.crm_run_followup_starts(2001)', '22023', 'input_invalid');
   DELETE FROM public.deals WHERE pipeline_id = pg_temp.p('Upsell');
 END $$;
 
@@ -236,6 +283,10 @@ BEGIN
   PERFORM pg_temp.refused('SELECT public.dismiss_crm_attention(''org_md_a'', ''d5130000-0000-4000-8000-000000000004'', ''u_md_out'')', '23514', 'person_required');
   PERFORM pg_temp.refused('SELECT public.dismiss_crm_attention(''org_md_b'', ''d5130000-0000-4000-8000-000000000004'', ''u_md_out'')', 'P0002', 'deal_not_found');
   PERFORM pg_temp.refused('SELECT public.dismiss_crm_attention(''org_md_a'', ''d5130000-0000-4000-8000-000000000004'', ''u_md_2'', TRUE)', 'P0002', 'deal_not_found');
+  -- fail closed: without p_only_own, or with NULL, another owner's deal is hidden
+  PERFORM pg_temp.refused('SELECT public.dismiss_crm_attention(''org_md_a'', ''d5130000-0000-4000-8000-000000000004'', ''u_md_2'')', 'P0002', 'deal_not_found');
+  PERFORM pg_temp.refused('SELECT public.dismiss_crm_attention(''org_md_a'', ''d5130000-0000-4000-8000-000000000004'', ''u_md_2'', NULL)', 'P0002', 'deal_not_found');
+  PERFORM public.dismiss_crm_attention('org_md_a', 'd5130000-0000-4000-8000-000000000004', 'u_md_2', FALSE);
 
   -- the mode decides: suggest lists but never asks for a goal, monitor lists nothing
   PERFORM public.set_crm_pipeline_mode('org_md_a', pg_temp.p('Sales'), 'u_md', 'suggest');
@@ -257,14 +308,15 @@ DECLARE
 BEGIN
   FOREACH f IN ARRAY ARRAY['public.set_crm_pipeline_mode(text,uuid,text,text)',
     'public.crm_pipeline_attention(text,uuid,text,text,text,timestamptz,uuid,integer)',
-    'public.crm_attention_counts(text,text,text,uuid)', 'public.dismiss_crm_attention(text,uuid,text,boolean,boolean)'] LOOP
+    'public.crm_run_followup_starts(integer,timestamptz)', 'public.crm_attention_counts(text,text,text,uuid)', 'public.dismiss_crm_attention(text,uuid,text,boolean,boolean)'] LOOP
     IF HAS_FUNCTION_PRIVILEGE('anon', f, 'EXECUTE') OR HAS_FUNCTION_PRIVILEGE('authenticated', f, 'EXECUTE')
        OR NOT HAS_FUNCTION_PRIVILEGE('service_role', f, 'EXECUTE') THEN
       RAISE EXCEPTION 'rights of %', f;
     END IF;
   END LOOP;
   IF HAS_TABLE_PRIVILEGE('anon', 'public.crm_attention_deals', 'SELECT') OR HAS_TABLE_PRIVILEGE('authenticated', 'public.crm_attention_deals', 'SELECT')
-     OR HAS_TABLE_PRIVILEGE('authenticated', 'public.crm_attention_dismissals', 'SELECT') THEN
+     OR HAS_TABLE_PRIVILEGE('authenticated', 'public.crm_attention_dismissals', 'SELECT')
+     OR HAS_TABLE_PRIVILEGE('authenticated', 'public.crm_followup_starts', 'SELECT') THEN
     RAISE EXCEPTION 'rights of the view or the table';
   END IF;
 END $$;

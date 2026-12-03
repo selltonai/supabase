@@ -11,16 +11,23 @@
 --              signal router, 512) and from here on is exactly (mode = 'nurture'), kept by a trigger both ways:
 --                a mode written        followups_enabled = (mode = 'nurture')
 --                followups_enabled on  mode = 'nurture'
---                followups_enabled off mode = 'engage' when it was nurture (today's "off": a person may still ask)
---                a new pipeline        follow-ups on = nurture, off = engage; source import or crm_sync = monitor
+--                followups_enabled off mode = 'engage' (today's "off": a person may still ask); source import or crm_sync
+--                                      = back to 'monitor'
+--                a new pipeline        stored as told: on = nurture, off = engage (import, crm_sync: monitor); nothing said
+--                                      = nurture (import, crm_sync: monitor). followups_enabled loses its default, so
+--                                      "nothing said" can be told from "on".
+--                both at once and against each other: refused, 23514 mode_followups_conflict
 --              Existing rows: on = nurture; off = engage for Sellton's own (what off means today), monitor for source
 --              import and crm_sync (F2's default). No followups_enabled value changes.
 --              The deal's own switch (nurture_enabled) is not written by any mode change; every reader asks for both.
 --              set_crm_pipeline_mode(org, pipeline, actor, mode) returns pipelines, with who chose it and when.
 --              The first days after follow-ups go on (the mode or the old switch): no old draft in bulk. Each open deal
---              with its own switch on gets a time no earlier than early_days from now, the quietest first, at most 20 a
+--              with its own switch on gets a time no earlier than early_days from then, the quietest first, at most 20 a
 --              day (more only when that would take over 60 days); a later time it already had stays. Deals with their
---              own switch off stay off.
+--              own switch off stay off. The switch itself touches no deal: it leaves a row in crm_followup_starts,
+--              crm_run_followup_starts(limit) does the deals in batches (called by Modal's dispatcher, every 2 minutes;
+--              deals locked by id, never waited for), and until it is finished 466's two functions answer nothing for
+--              the pipeline (466's bodies plus one condition, marked "513").
 --            C3. The needs-attention list, rules only, no model:
 --              health_at_risk     468's at_risk rules (same numbers)
 --              close_date_passed  expected_close_date before today
@@ -37,7 +44,8 @@
 --              owner's deals (a member who sees only their own).
 -- Projects:  selltonai-database/supabase (owner); selltonai (Settings, Pipelines; the pipeline page; the dashboard
 --            card); selltonai-modal (a draft on request and account care read the mode).
--- Contract:  Additive. Three columns, one table, one view, two triggers on pipelines, one index, functions. One behaviour
+-- Contract:  Additive. Three columns, two tables, one view, two triggers on pipelines, one index, functions; 466's two
+--            functions gain one condition; pipelines.followups_enabled loses its default. One behaviour
 --            changes: turning follow-ups on for a pipeline spreads its deals (before: every quiet deal was due at once).
 -- Depends:   415 (deals.goal), 355 (deals.snoozed_until), 459, 460, 461, 464, 466, 468, 471. Applied after 512.
 -- Rollback:  rollback/513_crm-pipeline-modes-attention.rollback.sql
@@ -60,6 +68,8 @@ SET mode = CASE
 WHERE p.mode IS NULL;
 
 ALTER TABLE public.pipelines ALTER COLUMN mode SET NOT NULL;
+-- "Nothing said" reads as NULL in the trigger below, which always fills it.
+ALTER TABLE public.pipelines ALTER COLUMN followups_enabled DROP DEFAULT;
 ALTER TABLE public.pipelines DROP CONSTRAINT IF EXISTS pipelines_mode_check;
 ALTER TABLE public.pipelines
   ADD CONSTRAINT pipelines_mode_check CHECK (mode IN ('monitor', 'suggest', 'engage', 'nurture'));
@@ -76,18 +86,32 @@ LANGUAGE plpgsql
 SECURITY DEFINER
 SET search_path = public, pg_temp
 AS $$
+DECLARE
+  v_imported BOOLEAN := NEW.source IN ('import', 'crm_sync');
+  v_mode_told BOOLEAN;
+  v_switch_told BOOLEAN;
 BEGIN
   IF TG_OP = 'INSERT' THEN
-    IF NEW.mode IS NULL THEN
-      NEW.mode := CASE
-        WHEN NEW.source IN ('import', 'crm_sync') THEN 'monitor'
-        WHEN COALESCE(NEW.followups_enabled, TRUE) THEN 'nurture'
-        ELSE 'engage'
-      END;
-    END IF;
-  ELSIF NEW.mode IS NOT DISTINCT FROM OLD.mode AND NEW.followups_enabled IS DISTINCT FROM OLD.followups_enabled THEN
-    -- The old switch, written by update_crm_pipeline (464).
-    NEW.mode := CASE WHEN NEW.followups_enabled THEN 'nurture' ELSE 'engage' END;
+    v_mode_told := NEW.mode IS NOT NULL;
+    v_switch_told := NEW.followups_enabled IS NOT NULL;
+  ELSE
+    v_mode_told := NEW.mode IS DISTINCT FROM OLD.mode;
+    v_switch_told := NEW.followups_enabled IS DISTINCT FROM OLD.followups_enabled AND NEW.followups_enabled IS NOT NULL;
+  END IF;
+
+  IF v_mode_told AND v_switch_told AND NEW.followups_enabled <> (NEW.mode = 'nurture') THEN
+    RAISE EXCEPTION 'The mode and the follow-up switch contradict each other'
+      USING ERRCODE = '23514', DETAIL = 'mode_followups_conflict',
+            HINT = JSONB_BUILD_OBJECT('mode', NEW.mode, 'followups_enabled', NEW.followups_enabled)::TEXT;
+  END IF;
+
+  IF NOT v_mode_told AND (TG_OP = 'INSERT' OR v_switch_told) THEN
+    NEW.mode := CASE
+      WHEN v_switch_told AND NEW.followups_enabled THEN 'nurture'
+      WHEN v_imported THEN 'monitor'
+      WHEN v_switch_told THEN 'engage'
+      ELSE 'nurture'
+    END;
   END IF;
   NEW.followups_enabled := (NEW.mode = 'nurture');
   RETURN NEW;
@@ -100,41 +124,41 @@ CREATE TRIGGER trg_crm_pipeline_mode
   FOR EACH ROW
   EXECUTE FUNCTION public.crm_pipeline_mode_sync();
 
--- Follow-ups went on: the deals that are already overdue start spread out, never all on the first day.
+-- Follow-ups went on: the deals that are already overdue start spread out, never all on the first day. The switch leaves one
+-- row; the deals are done in batches; until they are, the pipeline is due for nothing.
+CREATE TABLE IF NOT EXISTS public.crm_followup_starts (
+  pipeline_id UUID PRIMARY KEY REFERENCES public.pipelines(id) ON DELETE CASCADE,
+  organization_id TEXT NOT NULL REFERENCES public.organization(id) ON DELETE CASCADE,
+  started_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  first_at TIMESTAMPTZ,
+  per_day BIGINT,
+  cursor_activity_at TIMESTAMPTZ,
+  cursor_deal_id UUID,
+  done BIGINT NOT NULL DEFAULT 0,
+  tried_at TIMESTAMPTZ,
+  finished_at TIMESTAMPTZ
+);
+CREATE INDEX IF NOT EXISTS idx_crm_followup_starts_open ON public.crm_followup_starts ((COALESCE(tried_at, started_at)), pipeline_id)
+  WHERE finished_at IS NULL;
+CREATE INDEX IF NOT EXISTS idx_crm_followup_starts_org ON public.crm_followup_starts (organization_id);
+ALTER TABLE public.crm_followup_starts ENABLE ROW LEVEL SECURITY;
+REVOKE ALL ON public.crm_followup_starts FROM anon, authenticated;
+GRANT ALL ON public.crm_followup_starts TO service_role;
+COMMENT ON TABLE public.crm_followup_starts IS
+  '513 (F2): a pipeline whose follow-ups went on; unfinished = its deals are being spread by crm_run_followup_starts and none is due.';
+
 CREATE OR REPLACE FUNCTION public.crm_pipeline_followups_start()
 RETURNS TRIGGER
 LANGUAGE plpgsql
 SECURITY DEFINER
 SET search_path = public, pg_temp
 AS $$
-DECLARE
-  v_keep TEXT := current_setting('app.crm_keep_updated_at', TRUE);
-  v_early INTEGER;
 BEGIN
-  SELECT pr.early_days INTO v_early FROM public.pipeline_nurture_prefs pr WHERE pr.pipeline_id = NEW.id;
-
-  PERFORM set_config('app.crm_keep_updated_at', 'on', TRUE);
-  WITH todo AS (
-    SELECT d.id,
-           ROW_NUMBER() OVER (ORDER BY d.last_activity_at, d.id) - 1 AS n,
-           COUNT(*) OVER () AS total
-    FROM public.deals d
-    WHERE d.organization_id = NEW.organization_id
-      AND d.pipeline_id = NEW.id
-      AND d.closed_at IS NULL
-      AND d.nurture_enabled
-  ), slots AS (
-    SELECT t.id,
-           NOW() + MAKE_INTERVAL(days => COALESCE(v_early, 14)
-                                 + (t.n / GREATEST(20, CEIL(t.total / 60.0)::BIGINT))::INTEGER) AS at
-    FROM todo t
-  )
-  UPDATE public.deals d
-  SET next_nurture_at = s.at
-  FROM slots s
-  WHERE d.id = s.id
-    AND (d.next_nurture_at IS NULL OR d.next_nurture_at < s.at);
-  PERFORM set_config('app.crm_keep_updated_at', COALESCE(v_keep, ''), TRUE);
+  DELETE FROM public.crm_followup_starts s WHERE s.pipeline_id = NEW.id;
+  IF NEW.followups_enabled THEN
+    INSERT INTO public.crm_followup_starts (pipeline_id, organization_id, started_at)
+    VALUES (NEW.id, NEW.organization_id, NOW());
+  END IF;
   RETURN NULL;
 END;
 $$;
@@ -143,8 +167,209 @@ DROP TRIGGER IF EXISTS trg_crm_pipeline_followups_start ON public.pipelines;
 CREATE TRIGGER trg_crm_pipeline_followups_start
   AFTER UPDATE ON public.pipelines
   FOR EACH ROW
-  WHEN (NEW.followups_enabled AND NOT OLD.followups_enabled)
+  WHEN (NEW.followups_enabled IS DISTINCT FROM OLD.followups_enabled)
   EXECUTE FUNCTION public.crm_pipeline_followups_start();
+
+-- One batch of the oldest unfinished start. The order is the quietest deal first; the deals are locked by id and a deal that
+-- is locked elsewhere is never waited for: what is free is written, the cursor stays, and the same page is done again (the
+-- same deal gets the same day, and a later time is never made earlier). Spans workspaces: the dispatcher only.
+CREATE OR REPLACE FUNCTION public.crm_run_followup_starts(
+  p_limit INTEGER DEFAULT 1000,
+  p_now TIMESTAMPTZ DEFAULT NOW()
+)
+RETURNS JSONB
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = public, pg_temp
+SET jit = off
+AS $$
+DECLARE
+  v_keep TEXT := current_setting('app.crm_keep_updated_at', TRUE);
+  v_start public.crm_followup_starts;
+  v_total BIGINT;
+  v_ids UUID[];
+  v_ats TIMESTAMPTZ[];
+  v_locked UUID[];
+  v_looked INTEGER;
+  v_written INTEGER := 0;
+  v_skipped INTEGER := 0;
+  v_finished BOOLEAN := FALSE;
+BEGIN
+  IF p_limit IS NULL OR p_limit < 1 OR p_limit > 2000 OR p_now IS NULL THEN
+    RAISE EXCEPTION 'A limit of 1 to 2000 and p_now are required' USING ERRCODE = '22023', DETAIL = 'input_invalid';
+  END IF;
+
+  SELECT * INTO v_start
+  FROM public.crm_followup_starts s
+  WHERE s.finished_at IS NULL
+  -- the one that waited longest, so a page with a busy deal never holds up the other pipelines
+  ORDER BY COALESCE(s.tried_at, s.started_at), s.pipeline_id
+  LIMIT 1
+  FOR UPDATE SKIP LOCKED;
+  IF NOT FOUND THEN
+    RETURN JSONB_BUILD_OBJECT('pipeline_id', NULL, 'looked_at', 0, 'written', 0, 'skipped_locked', 0, 'finished', FALSE, 'waiting', 0);
+  END IF;
+
+  IF v_start.first_at IS NULL THEN
+    SELECT COUNT(*) INTO v_total
+    FROM public.deals d
+    WHERE d.organization_id = v_start.organization_id AND d.pipeline_id = v_start.pipeline_id
+      AND d.closed_at IS NULL AND d.nurture_enabled;
+    v_start.per_day := GREATEST(20, CEIL(v_total / 60.0)::BIGINT);
+    v_start.first_at := v_start.started_at + MAKE_INTERVAL(days => COALESCE(
+      (SELECT pr.early_days FROM public.pipeline_nurture_prefs pr WHERE pr.pipeline_id = v_start.pipeline_id), 14));
+  END IF;
+
+  SELECT COALESCE(ARRAY_AGG(q.id ORDER BY q.last_activity_at, q.id), '{}'),
+         COALESCE(ARRAY_AGG(q.last_activity_at ORDER BY q.last_activity_at, q.id), '{}')
+  INTO v_ids, v_ats
+  FROM (
+    SELECT d.id, d.last_activity_at
+    FROM public.deals d
+    WHERE d.organization_id = v_start.organization_id
+      AND d.pipeline_id = v_start.pipeline_id
+      AND d.closed_at IS NULL
+      AND d.nurture_enabled
+      AND (v_start.cursor_deal_id IS NULL
+           OR (d.last_activity_at, d.id) > (v_start.cursor_activity_at, v_start.cursor_deal_id))
+    ORDER BY d.last_activity_at, d.id
+    LIMIT p_limit
+  ) q;
+  v_looked := CARDINALITY(v_ids);
+
+  IF v_looked > 0 THEN
+    SELECT COALESCE(ARRAY_AGG(l.id), '{}') INTO v_locked
+    FROM (
+      SELECT d.id FROM public.deals d WHERE d.id = ANY (v_ids) ORDER BY d.id FOR UPDATE SKIP LOCKED
+    ) l;
+    v_skipped := v_looked - CARDINALITY(v_locked);
+
+    PERFORM set_config('app.crm_keep_updated_at', 'on', TRUE);
+    UPDATE public.deals d
+    SET next_nurture_at = w.at
+    FROM (
+      SELECT x.id, v_start.first_at + MAKE_INTERVAL(days => ((v_start.done + x.n - 1) / v_start.per_day)::INTEGER) AS at
+      FROM UNNEST(v_ids) WITH ORDINALITY AS x(id, n)
+    ) w
+    WHERE d.id = w.id
+      AND d.id = ANY (v_locked)
+      AND d.pipeline_id = v_start.pipeline_id
+      AND d.closed_at IS NULL
+      AND d.nurture_enabled
+      AND (d.next_nurture_at IS NULL OR d.next_nurture_at < w.at);
+    GET DIAGNOSTICS v_written = ROW_COUNT;
+    PERFORM set_config('app.crm_keep_updated_at', COALESCE(v_keep, ''), TRUE);
+  END IF;
+
+  IF v_skipped = 0 THEN
+    v_start.done := v_start.done + v_looked;
+    v_finished := v_looked < p_limit;
+    IF v_looked > 0 THEN
+      v_start.cursor_activity_at := v_ats[v_looked];
+      v_start.cursor_deal_id := v_ids[v_looked];
+    END IF;
+  END IF;
+
+  UPDATE public.crm_followup_starts s
+  SET first_at = v_start.first_at,
+      per_day = v_start.per_day,
+      done = v_start.done,
+      cursor_activity_at = v_start.cursor_activity_at,
+      cursor_deal_id = v_start.cursor_deal_id,
+      finished_at = CASE WHEN v_finished THEN p_now END,
+      tried_at = CLOCK_TIMESTAMP()
+  WHERE s.pipeline_id = v_start.pipeline_id;
+
+  RETURN JSONB_BUILD_OBJECT(
+    'pipeline_id', v_start.pipeline_id, 'looked_at', v_looked, 'written', v_written, 'skipped_locked', v_skipped,
+    'finished', v_finished,
+    'waiting', (SELECT COUNT(*) FROM public.crm_followup_starts s WHERE s.finished_at IS NULL));
+END;
+$$;
+
+COMMENT ON FUNCTION public.crm_run_followup_starts(INTEGER, TIMESTAMPTZ) IS
+  '513 (F2): one batch of the first follow-up days of a pipeline whose follow-ups went on; spans workspaces (the dispatcher only).';
+
+-- 466's two functions: the same bodies plus one condition, marked "513".
+CREATE OR REPLACE FUNCTION public.crm_due_nurture_workspaces(
+  p_now TIMESTAMPTZ DEFAULT NOW(),
+  p_limit INTEGER DEFAULT 500
+)
+RETURNS TABLE (organization_id TEXT, due_count BIGINT, oldest_due_at TIMESTAMPTZ)
+LANGUAGE plpgsql
+STABLE
+SECURITY DEFINER
+SET search_path = public, pg_temp
+AS $$
+BEGIN
+  IF p_now IS NULL OR p_limit IS NULL OR p_limit < 1 OR p_limit > 5000 THEN
+    RAISE EXCEPTION 'p_now and a limit of 1 to 5000 are required' USING ERRCODE = '22023', DETAIL = 'input_invalid';
+  END IF;
+
+  RETURN QUERY
+  SELECT d.organization_id, COUNT(*), MIN(d.next_nurture_at)
+  FROM public.deals d
+  JOIN public.pipelines p ON p.id = d.pipeline_id
+  WHERE d.next_nurture_at <= p_now
+    AND d.closed_at IS NULL
+    AND d.nurture_enabled
+    AND (d.snoozed_until IS NULL OR d.snoozed_until <= p_now)
+    AND p.followups_enabled
+    -- 513: its deals are still being spread
+    AND NOT EXISTS (SELECT 1 FROM public.crm_followup_starts s WHERE s.pipeline_id = p.id AND s.finished_at IS NULL)
+  GROUP BY d.organization_id
+  ORDER BY MIN(d.next_nurture_at), d.organization_id
+  LIMIT p_limit;
+END;
+$$;
+
+CREATE OR REPLACE FUNCTION public.claim_crm_due_deals(
+  p_organization_id TEXT,
+  p_now TIMESTAMPTZ DEFAULT NOW(),
+  p_limit INTEGER DEFAULT 50
+)
+RETURNS SETOF UUID
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = public, pg_temp
+AS $$
+DECLARE
+  v_keep TEXT := current_setting('app.crm_keep_updated_at', TRUE);
+BEGIN
+  IF p_organization_id IS NULL OR p_now IS NULL OR p_limit IS NULL OR p_limit < 1 OR p_limit > 500 THEN
+    RAISE EXCEPTION 'Workspace, p_now and a limit of 1 to 500 are required'
+      USING ERRCODE = '22023', DETAIL = 'input_invalid';
+  END IF;
+
+  -- The claim is bookkeeping, not a change a person made: updated_at stays (461's switch).
+  PERFORM set_config('app.crm_keep_updated_at', 'on', TRUE);
+
+  RETURN QUERY
+  WITH due AS (
+    SELECT d.id
+    FROM public.deals d
+    JOIN public.pipelines p ON p.id = d.pipeline_id
+    WHERE d.organization_id = p_organization_id
+      AND d.next_nurture_at <= p_now
+      AND d.closed_at IS NULL
+      AND d.nurture_enabled
+      AND (d.snoozed_until IS NULL OR d.snoozed_until <= p_now)
+      AND p.followups_enabled
+      -- 513: its deals are still being spread
+      AND NOT EXISTS (SELECT 1 FROM public.crm_followup_starts s WHERE s.pipeline_id = p.id AND s.finished_at IS NULL)
+    ORDER BY d.next_nurture_at, d.id
+    LIMIT p_limit
+    FOR UPDATE OF d SKIP LOCKED
+  )
+  UPDATE public.deals d
+  SET next_nurture_at = p_now + INTERVAL '15 minutes'
+  FROM due
+  WHERE d.id = due.id
+  RETURNING d.id;
+
+  PERFORM set_config('app.crm_keep_updated_at', COALESCE(v_keep, ''), TRUE);
+END;
+$$;
 
 CREATE OR REPLACE FUNCTION public.set_crm_pipeline_mode(
   p_organization_id TEXT,
@@ -396,7 +621,7 @@ CREATE OR REPLACE FUNCTION public.dismiss_crm_attention(
   p_organization_id TEXT,
   p_deal_id UUID,
   p_user_id TEXT,
-  p_only_own BOOLEAN DEFAULT FALSE,
+  p_only_own BOOLEAN DEFAULT TRUE,
   p_undo BOOLEAN DEFAULT FALSE
 )
 RETURNS TIMESTAMPTZ
@@ -416,7 +641,7 @@ BEGIN
   IF NOT EXISTS (
     SELECT 1 FROM public.deals d
     WHERE d.id = p_deal_id AND d.organization_id = p_organization_id
-      AND (NOT COALESCE(p_only_own, FALSE) OR d.owner_user_id = p_user_id)
+      AND (NOT COALESCE(p_only_own, TRUE) OR d.owner_user_id = p_user_id)
   ) THEN
     RAISE EXCEPTION 'Deal not found' USING ERRCODE = 'P0002', DETAIL = 'deal_not_found';
   END IF;
@@ -446,6 +671,8 @@ COMMENT ON FUNCTION public.dismiss_crm_attention(TEXT, UUID, TEXT, BOOLEAN, BOOL
 
 REVOKE ALL ON FUNCTION public.crm_pipeline_mode_sync() FROM PUBLIC, anon, authenticated;
 REVOKE ALL ON FUNCTION public.crm_pipeline_followups_start() FROM PUBLIC, anon, authenticated;
+REVOKE ALL ON FUNCTION public.crm_run_followup_starts(INTEGER, TIMESTAMPTZ) FROM PUBLIC, anon, authenticated;
+GRANT EXECUTE ON FUNCTION public.crm_run_followup_starts(INTEGER, TIMESTAMPTZ) TO service_role;
 REVOKE ALL ON FUNCTION public.set_crm_pipeline_mode(TEXT, UUID, TEXT, TEXT) FROM PUBLIC, anon, authenticated;
 REVOKE ALL ON FUNCTION public.crm_pipeline_attention(TEXT, UUID, TEXT, TEXT, TEXT, TIMESTAMPTZ, UUID, INTEGER)
   FROM PUBLIC, anon, authenticated;

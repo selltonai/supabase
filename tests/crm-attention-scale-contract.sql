@@ -39,6 +39,8 @@ DECLARE
   r RECORD;
   v_line TEXT;
   v_plan TEXT := '';
+  v_batch JSONB;
+  v_worst NUMERIC;
 BEGIN
   FOR r IN SELECT * FROM (VALUES
     (1, 'page 1, 1 of 1,000 flagged', 2000, 'SELECT COUNT(*) FROM public.crm_pipeline_attention(''org_att_scale'', %L, ''u_att_1'')'),
@@ -74,13 +76,31 @@ BEGIN
   END LOOP;
   IF v_plan NOT LIKE '%idx_deals_open_quiet%' THEN RAISE EXCEPTION 'the page does not read its index: %', v_plan; END IF;
 
-  -- follow-ups on for 100,000 deals
+  -- follow-ups on for 100,000 deals: the call is quick, the deals follow in batches, each quick
   PERFORM public.set_crm_pipeline_mode('org_att_scale', p, 'u_att_1', 'engage');
   t := CLOCK_TIMESTAMP();
   PERFORM public.set_crm_pipeline_mode('org_att_scale', p, 'u_att_1', 'nurture');
-  RAISE NOTICE '% ms: follow-ups on, 100,000 deals spread', ROUND(EXTRACT(EPOCH FROM (CLOCK_TIMESTAMP() - t)) * 1000, 1);
+  ms := ROUND(EXTRACT(EPOCH FROM (CLOCK_TIMESTAMP() - t)) * 1000, 1);
+  RAISE NOTICE '% ms (budget 1000): follow-ups on', ms;
+  IF ms > 1000 THEN RAISE EXCEPTION 'the switch took % ms', ms; END IF;
+  t := CLOCK_TIMESTAMP();
+  IF EXISTS (SELECT 1 FROM public.claim_crm_due_deals('org_att_scale', NOW() + INTERVAL '300 days', 500)) THEN RAISE EXCEPTION 'due before the spread'; END IF;
+  RAISE NOTICE '% ms: a claim before the spread', ROUND(EXTRACT(EPOCH FROM (CLOCK_TIMESTAMP() - t)) * 1000, 1);
+  n := 0;
+  v_worst := 0;
+  LOOP
+    t := CLOCK_TIMESTAMP();
+    v_batch := public.crm_run_followup_starts(1000);
+    v_worst := GREATEST(v_worst, ROUND(EXTRACT(EPOCH FROM (CLOCK_TIMESTAMP() - t)) * 1000, 1));
+    n := n + 1;
+    EXIT WHEN (v_batch->>'finished')::BOOLEAN OR n > 150;
+  END LOOP;
+  RAISE NOTICE '% batches of 1000, the slowest % ms (budget 1000)', n, v_worst;
+  IF n > 101 OR v_worst > 1000 THEN RAISE EXCEPTION 'batches: %, slowest % ms', n, v_worst; END IF;
   SELECT MAX(c) INTO n FROM (SELECT COUNT(*) AS c FROM public.deals WHERE organization_id = 'org_att_scale' AND closed_at IS NULL GROUP BY next_nurture_at) x;
-  IF n > 1667 OR (SELECT MAX(next_nurture_at) FROM public.deals WHERE organization_id = 'org_att_scale') > NOW() + INTERVAL '75 days' THEN
+  IF n > 1667 OR (SELECT MAX(next_nurture_at) FROM public.deals WHERE organization_id = 'org_att_scale') > NOW() + INTERVAL '75 days'
+     OR (SELECT MIN(next_nurture_at) FROM public.deals WHERE organization_id = 'org_att_scale' AND closed_at IS NULL) < NOW() + INTERVAL '14 days'
+     OR EXISTS (SELECT 1 FROM public.deals WHERE organization_id = 'org_att_scale' AND closed_at IS NULL AND next_nurture_at IS NULL) THEN
     RAISE EXCEPTION 'spread: % on one day', n;
   END IF;
 END $$;
