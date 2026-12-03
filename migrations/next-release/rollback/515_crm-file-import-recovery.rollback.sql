@@ -5,6 +5,18 @@ DROP TRIGGER IF EXISTS trg_crm_end_failed_import ON public.crm_jobs;
 DROP FUNCTION IF EXISTS public.crm_end_failed_import();
 DROP FUNCTION IF EXISTS public.crm_restart_import(TEXT, UUID);
 
+-- 485's undo knows one end: a restarted import keeps its first, so that it deletes nothing a person changed in between
+DO $$
+BEGIN
+  IF EXISTS (SELECT 1 FROM information_schema.columns WHERE table_schema = 'public' AND table_name = 'crm_imports'
+              AND column_name = 'restarts') THEN
+    EXECUTE 'UPDATE public.crm_imports SET finished_at = (restarts -> 0 ->> ''ended_at'')::timestamptz
+              WHERE jsonb_array_length(restarts) > 0 AND finished_at IS NOT NULL';
+  END IF;
+END;
+$$;
+ALTER TABLE public.crm_imports DROP COLUMN IF EXISTS restarts;
+
 CREATE OR REPLACE FUNCTION public.crm_tombstone_links()
 RETURNS trigger
 LANGUAGE plpgsql

@@ -10,13 +10,15 @@
 --            2. crm_end_failed_import: a job of an import or export that ends failed, by whatever way (three faults, a lock that ran
 --               out three times, a kind nobody runs, its handler's answer), ends its crm_imports row failed with the job's
 --               code, its run too, and opens the undo for 7 days. The rows of jobs that failed before this are ended here.
---            3. crm_restart_import: a failed import is put on the queue again and goes on where its job was.
+--            3. crm_restart_import: a failed import is put on the queue again and goes on where its job was. Not while a job of it
+--               waits or runs; it counts to the three imports at once (C45). crm_imports.restarts keeps when each part ended.
 --            4. crm_import_deals (485): the deal's link is written with the deal, and a row whose deal is there is answered with it:
 --               a call whose answer was lost makes nothing twice.
---            5. crm_undo_import (485): a failed import can be undone too; a record that is gone is not counted as kept.
+--            5. crm_undo_import (485): a failed import can be undone too; a record that is gone is not counted as kept; a record
+--               made before a restart is kept when something touched it after the part that made it had ended.
 -- Projects:  selltonai-database/supabase (owner); selltonai-modal (the csv_import job reads a restarted import); selltonai
 --            may call crm_restart_import, and crm_undo_import for a failed import (no call changes its shape).
--- Contract:  Additive: one function and one trigger more; three functions replaced with the same signature. docs/CONTRACT_CRM.md 9.14.
+-- Contract:  Additive: one column, two functions and one trigger more; three functions replaced with the same signature. docs/CONTRACT_CRM.md 9.14.
 -- Depends:   480, 482, 483, 485, 501, 505.
 -- Rollback:  rollback/515_crm-file-import-recovery.rollback.sql
 -- ============================================================
@@ -29,6 +31,8 @@ RETURNS trigger
 LANGUAGE plpgsql
 SECURITY DEFINER
 SET search_path = public, pg_temp
+-- old_rows has one row or many thousands: a plan kept from a bulk delete makes every later single delete of the session slow
+SET plan_cache_mode = force_custom_plan
 AS $$
 BEGIN
   BEGIN
@@ -120,7 +124,13 @@ UPDATE public.crm_sync_runs r SET status = 'failed', finished_at = now()
 -- 3. A failed import goes on ---------------------------------------------------------------------------------------------------
 -- Returns the new job. It starts with what the failed one had read (its result); without that, the file is read from the
 -- start, and what the import made is found through its links.
--- Refusals: P0002 import_not_found; 22023 not_an_import, import_not_failed, no_file, undo_started (a part of it is taken back).
+-- Refusals: P0002 import_not_found; 22023 not_an_import, import_not_failed, no_file, undo_started (a part of it is taken back),
+-- job_open (a job of it waits or runs), import_limit (three imports of the workspace wait or run, as the app counts them: one
+-- whose file never came stops counting after 30 minutes).
+ALTER TABLE public.crm_imports ADD COLUMN IF NOT EXISTS restarts jsonb NOT NULL DEFAULT '[]'::jsonb;
+COMMENT ON COLUMN public.crm_imports.restarts IS
+  '515: one {ended_at, restarted_at} per restart, oldest first. The undo keeps a record made before restarted_at and touched after ended_at.';
+
 CREATE OR REPLACE FUNCTION public.crm_restart_import(
   p_organization_id TEXT,
   p_import_id UUID
@@ -154,6 +164,19 @@ BEGIN
     RAISE EXCEPTION 'The import is being undone' USING ERRCODE = '22023', DETAIL = 'undo_started';
   END IF;
 
+  IF EXISTS (SELECT 1 FROM public.crm_jobs j
+              WHERE j.organization_id = p_organization_id AND j.status IN ('waiting', 'running')
+                AND (j.id = v_import.job_id OR j.payload ->> 'import_id' = p_import_id::TEXT)) THEN
+    RAISE EXCEPTION 'A job of this import is not over' USING ERRCODE = '22023', DETAIL = 'job_open';
+  END IF;
+  -- one restart of a workspace at a time, so that two do not both see room for the third
+  PERFORM pg_advisory_xact_lock(hashtext('public.crm_imports:' || p_organization_id));
+  IF (SELECT count(*) FROM public.crm_imports i
+       WHERE i.organization_id = p_organization_id AND i.kind = 'import' AND i.status IN ('waiting', 'running')
+         AND (i.job_id IS NOT NULL OR i.created_at >= clock_timestamp() - interval '30 minutes')) >= 3 THEN
+    RAISE EXCEPTION 'Three imports of this workspace are running' USING ERRCODE = '22023', DETAIL = 'import_limit';
+  END IF;
+
   SELECT * INTO v_old FROM public.crm_jobs j WHERE j.id = v_import.job_id AND j.organization_id = p_organization_id;
   SELECT * INTO v_job FROM public.crm_enqueue_job(
     p_organization_id, COALESCE(v_old.kind, 'csv_import'),
@@ -165,7 +188,9 @@ BEGIN
     WHERE j.id = v_job.id RETURNING j.* INTO v_job;
   END IF;
   UPDATE public.crm_imports i
-  SET status = 'waiting', job_id = v_job.id, error_code = NULL, finished_at = NULL, undo_until = NULL, updated_at = NOW()
+  SET status = 'waiting', job_id = v_job.id, error_code = NULL, finished_at = NULL, undo_until = NULL, updated_at = NOW(),
+      restarts = i.restarts || JSONB_BUILD_ARRAY(JSONB_BUILD_OBJECT(
+        'ended_at', COALESCE(i.finished_at, i.updated_at), 'restarted_at', NOW()))
   WHERE i.id = p_import_id;
   RETURN NEXT v_job;
 END;
@@ -464,7 +489,7 @@ BEGIN
 
   -- deals, then people, then companies: a company is only free once its deals and people are gone
   FOR v_link IN
-    SELECT e.id AS link_id, e.object, e.sellton_id
+    SELECT e.id AS link_id, e.object, e.sellton_id, e.created_at AS made_at
     FROM public.crm_external_ids e
     WHERE e.organization_id = p_organization_id AND e.created_run_id = v_import.run_id
       AND e.object IN ('deal', 'person', 'company')
@@ -473,6 +498,10 @@ BEGIN
   LOOP
     v_seen := v_seen + 1;
     v_keep := FALSE;
+    -- 515: the end of the part that made it, not of the last one: what a person changed in between is theirs
+    SELECT COALESCE(MIN((s.value ->> 'ended_at')::TIMESTAMPTZ), v_import.finished_at) INTO v_since
+    FROM JSONB_ARRAY_ELEMENTS(v_import.restarts) AS s(value)
+    WHERE (s.value ->> 'restarted_at')::TIMESTAMPTZ >= v_link.made_at;
     -- 515: a record somebody deleted since (or that went with one above) is not kept, its link goes
     IF (v_link.object = 'deal' AND NOT EXISTS (SELECT 1 FROM public.deals d WHERE d.id = v_link.sellton_id))
        OR (v_link.object = 'person' AND NOT EXISTS (SELECT 1 FROM public.contacts c WHERE c.id = v_link.sellton_id))

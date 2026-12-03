@@ -197,6 +197,86 @@ BEGIN
 END;
 $$;
 
+-- 5. A restart and the undo: what a person changed between the two is theirs (review N1) ----------------------------------------
+DO $$
+DECLARE
+  a TEXT := 'org_rec_b';
+  conn UUID; run UUID; imp UUID; early UUID; edited UUID; late UUID; late_edited UUID; v JSONB; t0 TIMESTAMPTZ := now() - interval '5 hours';
+  hint TEXT; r public.crm_imports; n INTEGER; job public.crm_jobs;
+BEGIN
+  SELECT id INTO conn FROM public.crm_ensure_csv_connection(a);
+  INSERT INTO public.crm_sync_runs (organization_id, connection_id, mode, objects)
+  VALUES (a, conn, 'first_import', ARRAY['company']) RETURNING id INTO run;
+  INSERT INTO public.crm_imports (organization_id, kind, object, status, run_id, file_path, finished_at, undo_until)
+  VALUES (a, 'import', 'company', 'failed', run, 'f.csv', t0 + interval '1 hour', now() + interval '1 day') RETURNING id INTO imp;
+  -- before the restart: one untouched, one a person edited after the failed end
+  INSERT INTO public.companies (organization_id, name, updated_at) VALUES (a, 'Early', t0) RETURNING id INTO early;
+  INSERT INTO public.companies (organization_id, name, updated_at) VALUES (a, 'Edited', t0 + interval '2 hours') RETURNING id INTO edited;
+  -- after it: one untouched, one edited after the second end
+  INSERT INTO public.companies (organization_id, name, updated_at) VALUES (a, 'Late', t0 + interval '3 hours 10 minutes') RETURNING id INTO late;
+  INSERT INTO public.companies (organization_id, name, updated_at) VALUES (a, 'Late edited', t0 + interval '4 hours 30 minutes') RETURNING id INTO late_edited;
+  UPDATE public.companies SET updated_at = t0 WHERE id = early;
+  INSERT INTO public.crm_external_ids (organization_id, connection_id, object, sellton_id, remote_id, created_run_id, created_at)
+  VALUES (a, conn, 'company', early, 'n:early', run, t0), (a, conn, 'company', edited, 'n:edited', run, t0),
+         (a, conn, 'company', late, 'n:late', run, t0 + interval '3 hours 10 minutes'),
+         (a, conn, 'company', late_edited, 'n:late edited', run, t0 + interval '3 hours 10 minutes');
+
+  -- a job of it that is not over refuses the restart (N4)
+  SELECT * INTO job FROM public.crm_enqueue_job(a, 'csv_import', JSONB_BUILD_OBJECT('import_id', imp), 'csv_import:' || imp);
+  FOREACH hint IN ARRAY ARRAY['waiting', 'running'] LOOP
+    UPDATE public.crm_jobs SET status = hint WHERE id = job.id;
+    BEGIN
+      PERFORM public.crm_restart_import(a, imp);
+      RAISE EXCEPTION 'a restart beside a % job must be refused', hint;
+    EXCEPTION WHEN SQLSTATE '22023' THEN
+      GET STACKED DIAGNOSTICS hint = PG_EXCEPTION_DETAIL;
+      IF hint <> 'job_open' THEN RAISE EXCEPTION 'wrong refusal %', hint; END IF;
+    END;
+  END LOOP;
+  UPDATE public.crm_jobs SET status = 'failed' WHERE id = job.id;
+
+  -- three at once (N3): a file that never came stops counting after 30 minutes
+  INSERT INTO public.crm_imports (organization_id, kind, object, status, job_id, created_at)
+  VALUES (a, 'import', 'deal', 'waiting', NULL, now() - interval '31 minutes'), (a, 'import', 'deal', 'running', job.id, now()),
+         (a, 'import', 'deal', 'waiting', NULL, now()), (a, 'export', 'deal', 'running', job.id, now());
+  INSERT INTO public.crm_imports (organization_id, kind, object, status, file_name) VALUES (a, 'import', 'deal', 'running', 'third');
+  BEGIN
+    PERFORM public.crm_restart_import(a, imp);
+    RAISE EXCEPTION 'a fourth import must be refused';
+  EXCEPTION WHEN SQLSTATE '22023' THEN
+    GET STACKED DIAGNOSTICS hint = PG_EXCEPTION_DETAIL;
+    IF hint <> 'import_limit' THEN RAISE EXCEPTION 'wrong refusal %', hint; END IF;
+  END;
+  DELETE FROM public.crm_imports WHERE organization_id = a AND file_name = 'third';
+  SELECT count(*) INTO n FROM public.crm_restart_import(a, imp);
+  SELECT count(*) INTO n FROM pg_locks WHERE locktype = 'advisory' AND pid = pg_backend_pid()
+    AND objid = (hashtext('public.crm_imports:' || a)::bigint & 4294967295)::oid;
+  IF n <> 1 THEN RAISE EXCEPTION 'the count is taken under the workspace''s lock'; END IF;
+
+  SELECT * INTO r FROM public.crm_imports WHERE id = imp;
+  IF jsonb_array_length(r.restarts) <> 1 OR (r.restarts -> 0 ->> 'ended_at')::timestamptz <> t0 + interval '1 hour' THEN
+    RAISE EXCEPTION 'the first end must be kept: %', r.restarts;
+  END IF;
+  -- restarted at +3 h, ended at +4 h
+  UPDATE public.crm_imports SET status = 'done', finished_at = t0 + interval '4 hours', undo_until = now() + interval '1 day',
+         restarts = JSONB_SET(restarts, '{0,restarted_at}', TO_JSONB(t0 + interval '3 hours')) WHERE id = imp;
+  v := public.crm_undo_import(a, imp, 2000);
+  IF EXISTS (SELECT 1 FROM public.companies WHERE id IN (early, late)) OR NOT EXISTS (SELECT 1 FROM public.companies WHERE id = edited)
+     OR NOT EXISTS (SELECT 1 FROM public.companies WHERE id = late_edited) OR (v ->> 'companies')::int <> 2 OR (v ->> 'kept')::int <> 2 THEN
+    RAISE EXCEPTION 'the undo after a restart: % %', v, (SELECT array_agg(name) FROM public.companies WHERE organization_id = a);
+  END IF;
+END;
+$$;
+
+-- 6. No plan is kept for the links of a deleted record (N2)
+DO $$
+BEGIN
+  IF NOT 'plan_cache_mode=force_custom_plan' = ANY (SELECT unnest(proconfig) FROM pg_proc WHERE oid = 'public.crm_tombstone_links()'::regprocedure) THEN
+    RAISE EXCEPTION 'crm_tombstone_links must plan each call';
+  END IF;
+END;
+$$;
+
 DO $$
 BEGIN
   IF has_function_privilege('authenticated', 'public.crm_restart_import(text, uuid)', 'EXECUTE')
