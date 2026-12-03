@@ -35,71 +35,7 @@ LANGUAGE sql
 IMMUTABLE
 AS $$ SELECT ARRAY['mostly_private_ok', 'pull_filter_remote_id', 'pull_pipeline_remote_ids', 'pull_private_records', 'push_pipeline_id', 'watch_signals']::text[] $$;
 
--- 502's function
-CREATE OR REPLACE FUNCTION public.crm_reconcile_finish(
-  p_organization_id text,
-  p_connection_id   uuid,
-  p_run_id          uuid,
-  p_object          text,
-  p_max_ratio       numeric DEFAULT 0.02
-) RETURNS jsonb
-LANGUAGE plpgsql
-SECURITY DEFINER
-SET search_path = public, pg_temp
-AS $$
-DECLARE
-  v_run public.crm_sync_runs;
-  v_linked integer;
-  v_missing integer;
-  v_marked integer := 0;
-BEGIN
-  PERFORM public.crm_connection_of(p_organization_id, p_connection_id);
-  SELECT * INTO v_run FROM public.crm_sync_runs s
-   WHERE s.id = p_run_id AND s.connection_id = p_connection_id AND s.organization_id = p_organization_id;
-  IF v_run.id IS NULL OR v_run.mode <> 'reconcile' THEN
-    RAISE EXCEPTION 'crm_reconcile_finish: not a reconcile run of this connection'
-      USING ERRCODE = 'P0002', DETAIL = 'run_not_found';
-  END IF;
-
-  CREATE TEMP TABLE IF NOT EXISTS pg_temp.crm_reconcile_missing (link_id bigint, sellton_id uuid, remote_id text)
-    ON COMMIT DROP;
-  TRUNCATE pg_temp.crm_reconcile_missing;
-
-  SELECT count(*) INTO v_linked FROM public.crm_external_ids x
-   WHERE x.connection_id = p_connection_id AND x.organization_id = p_organization_id AND x.object = p_object
-     AND x.remote_deleted_at IS NULL AND x.tombstoned_at IS NULL AND x.created_at < v_run.started_at;
-
-  INSERT INTO pg_temp.crm_reconcile_missing
-  SELECT x.id, x.sellton_id, x.remote_id FROM public.crm_external_ids x
-   WHERE x.connection_id = p_connection_id AND x.organization_id = p_organization_id AND x.object = p_object
-     AND x.remote_deleted_at IS NULL AND x.tombstoned_at IS NULL AND x.created_at < v_run.started_at
-     AND NOT EXISTS (SELECT 1 FROM public.crm_sync_records s
-                      WHERE s.connection_id = p_connection_id AND s.object = p_object
-                        AND s.remote_id = x.remote_id AND s.run_id = p_run_id);
-  GET DIAGNOSTICS v_missing = ROW_COUNT;
-
-  IF v_missing = 0 THEN
-    RETURN jsonb_build_object('linked', v_linked, 'missing', 0, 'marked', 0, 'stopped', false);
-  END IF;
-  IF v_missing > v_linked * COALESCE(p_max_ratio, 0.02) THEN
-    INSERT INTO public.crm_sync_issues (organization_id, connection_id, run_id, object, kind, reason)
-    VALUES (p_organization_id, p_connection_id, p_run_id, p_object, 'reconcile_stopped',
-            format('missing=%s linked=%s', v_missing, v_linked));
-    RETURN jsonb_build_object('linked', v_linked, 'missing', v_missing, 'marked', 0, 'stopped', true);
-  END IF;
-
-  UPDATE public.crm_external_ids x SET remote_deleted_at = now(), updated_at = now()
-    FROM pg_temp.crm_reconcile_missing m WHERE x.id = m.link_id;
-  GET DIAGNOSTICS v_marked = ROW_COUNT;
-  INSERT INTO public.crm_sync_issues (organization_id, connection_id, run_id, object, remote_id, kind, sellton_id)
-  SELECT p_organization_id, p_connection_id, p_run_id, p_object, m.remote_id, 'remote_deleted', m.sellton_id
-    FROM pg_temp.crm_reconcile_missing m;
-  RETURN jsonb_build_object('linked', v_linked, 'missing', v_missing, 'marked', v_marked, 'stopped', false);
-END;
-$$;
-REVOKE ALL ON FUNCTION public.crm_reconcile_finish(text, uuid, uuid, text, numeric) FROM PUBLIC, anon, authenticated;
-GRANT EXECUTE ON FUNCTION public.crm_reconcile_finish(text, uuid, uuid, text, numeric) TO service_role;
-
+DROP FUNCTION IF EXISTS public.crm_reconcile_end(text, uuid, uuid, text, numeric, integer);
 DROP TABLE IF EXISTS public.crm_reconcile_seen;
 DROP TABLE IF EXISTS public.crm_sync_schedule;
 DROP INDEX IF EXISTS public.idx_crm_sync_runs_first_import_done;

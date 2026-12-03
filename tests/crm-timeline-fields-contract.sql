@@ -1,5 +1,5 @@
 -- Disposable database only, after 511 and tests/fixtures/crm-timeline-bootstrap.sql. Rolled back.
--- docs/CONTRACT_CRM.md 9.13 (511): pulled notes and activities, their tasks, what Sellton has no place for.
+-- docs/CONTRACT_CRM.md 9.14 (511): pulled notes and activities, their tasks, what Sellton has no place for.
 BEGIN;
 SET LOCAL TIME ZONE 'UTC';
 INSERT INTO organization(id) VALUES ('tl-a'), ('tl-b') ON CONFLICT DO NOTHING;
@@ -119,6 +119,18 @@ BEGIN
   -- gone there: its rows go, an open task is cancelled, a completed one stays
   PERFORM * FROM crm_sync_timeline(a, c, 'activity', '[{"key": "a8", "remove": true}, {"key": "a2", "remove": true}]');
   PERFORM pg_temp.eq('gone', (SELECT string_agg(status::text, ',' ORDER BY metadata->>'crm_remote_id') FROM tasks WHERE metadata->>'crm_remote_id' IN ('a2', 'a8')), 'completed,cancelled');
+  -- what the sync closed the sync opens again; what a person closed stays closed
+  PERFORM * FROM crm_sync_timeline(a, c, 'activity', jsonb_build_array(jsonb_build_object('key', 'a6', 'task', t)));
+  PERFORM * FROM crm_sync_timeline(a, c, 'activity', '[{"key": "a6", "content": "x", "task": {"done": false}}]');
+  PERFORM pg_temp.eq('off', (SELECT status::text FROM tasks WHERE metadata->>'crm_remote_id' = 'a6'), 'cancelled');
+  PERFORM * FROM crm_sync_timeline(a, c, 'activity', jsonb_build_array(jsonb_build_object('key', 'a6', 'task', t)));
+  PERFORM pg_temp.eq('on again', (SELECT status::text || (metadata ? 'closed_by_sync') FROM tasks WHERE metadata->>'crm_remote_id' = 'a6'), 'pendingfalse');
+  PERFORM * FROM crm_sync_timeline(a, c, 'activity', '[{"key": "a6", "remove": true}]');
+  PERFORM * FROM crm_sync_timeline(a, c, 'activity', jsonb_build_array(jsonb_build_object('key', 'a6', 'task', t)));
+  PERFORM pg_temp.eq('there again', (SELECT status::text FROM tasks WHERE metadata->>'crm_remote_id' = 'a6'), 'pending');
+  UPDATE tasks SET status = 'cancelled' WHERE metadata->>'crm_remote_id' = 'a6';
+  PERFORM * FROM crm_sync_timeline(a, c, 'activity', jsonb_build_array(jsonb_build_object('key', 'a6', 'task', t)));
+  PERFORM pg_temp.eq('a person''s', (SELECT status::text FROM tasks WHERE metadata->>'crm_remote_id' = 'a6'), 'cancelled');
   -- done here, but gone there: nothing is sent to what is not there
   PERFORM * FROM crm_sync_timeline(a, c, 'activity', jsonb_build_array(jsonb_build_object('key', 'a7', 'task', t)));
   INSERT INTO crm_external_ids (organization_id, connection_id, object, sellton_id, remote_id, remote_deleted_at)
@@ -176,6 +188,13 @@ BEGIN
   IF NOT (SELECT payload ? 'other_fields' FROM crm_sync_records WHERE id = rec) THEN RAISE EXCEPTION 'cut too early'; END IF;
   UPDATE crm_sync_records SET outcome = 'skipped', skip_reason = 'run_ended', resolved_at = now() WHERE id = rec;
   PERFORM pg_temp.eq('cut', (SELECT payload FROM crm_sync_records WHERE id = rec), '{"name": "Birch"}'::jsonb);
+  -- no word of a note or an activity stays in the staging, whatever became of it
+  PERFORM crm_stage_page(a, c, run, o2, jsonb_build_array(jsonb_build_object('remote_id', 'w1', 'raw_hash', 'h', 'payload',
+    jsonb_build_object('deal_remote_id', 'd9', 'body_text', 'private words', 'subject', 'private words', 'url', 'private words', 'body_html', 'private words', 'extra', jsonb_build_object('x', 'private words')))), NULL, NULL, true)
+    FROM unnest(ARRAY['note', 'activity']) o2;
+  UPDATE crm_sync_records SET outcome = 'skipped', skip_reason = 'not_stored', resolved_at = now() WHERE run_id = run AND remote_id = 'w1';
+  IF EXISTS (SELECT 1 FROM crm_sync_records WHERE run_id = run AND payload::text LIKE '%private words%')
+     OR (SELECT count(*) FROM crm_sync_records WHERE run_id = run AND payload->>'deal_remote_id' = 'd9') <> 2 THEN RAISE EXCEPTION 'words in the staging'; END IF;
   -- a connection that was ended: nothing is taken; 30 days later nothing is kept
   PERFORM crm_note_records(a, c, 'company', '[{"remote_id": "r1", "fields": {"k1": "red"}}]');
   UPDATE crm_connections SET status = 'disconnected', disconnected_at = now() - interval '28 days' WHERE id = c;
@@ -203,13 +222,22 @@ BEGIN
   IF has_function_privilege('authenticated', 'crm_connection_admin_keys()', 'EXECUTE') THEN RAISE EXCEPTION 'grants'; END IF;
 END $$;
 
+-- the engine names the columns of a link it reads (Modal store.LINK_COLUMNS): all but the kept fields. A column that is new here is
+-- new there.
+DO $$
+BEGIN
+  PERFORM pg_temp.eq('the columns of a link', (SELECT string_agg(column_name::text, ',' ORDER BY column_name::text) FROM information_schema.columns
+    WHERE table_schema = 'public' AND table_name = 'crm_external_ids' AND column_name <> 'remote_fields'),
+    'archived_remote_at,connection_id,created_at,created_run_id,field_hash,id,last_pulled_at,last_pushed_at,merged_into_remote_id,object,opt_out_pushed_at,organization_id,owner_frozen_at,pending_associations,private_remote_at,remote_deleted_at,remote_id,remote_owner_id,remote_read_at,sellton_id,tombstoned_at,updated_at');
+END $$;
+
 -- service role only
 DO $$
 DECLARE
   f record;
 BEGIN
   FOR f IN SELECT p.oid::regprocedure AS sig, p.proname FROM pg_proc p JOIN pg_namespace s ON s.oid = p.pronamespace AND s.nspname = 'public'
-            WHERE p.proname IN ('crm_poll_slot', 'crm_reconcile_slot', 'crm_schedule_due', 'crm_reconcile_page', 'crm_reconcile_finish', 'crm_timeline_id',
+            WHERE p.proname IN ('crm_poll_slot', 'crm_reconcile_slot', 'crm_schedule_due', 'crm_reconcile_page', 'crm_reconcile_end', 'crm_timeline_id',
                                 'crm_sync_timeline', 'crm_task_sweep', 'crm_note_records', 'crm_leave_out_links', 'purge_crm_remote_fields') LOOP
     IF has_function_privilege('anon', f.sig, 'EXECUTE') OR has_function_privilege('authenticated', f.sig, 'EXECUTE')
        OR NOT has_function_privilege('service_role', f.sig, 'EXECUTE') THEN RAISE EXCEPTION 'grants of %', f.sig; END IF;
