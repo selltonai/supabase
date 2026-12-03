@@ -119,6 +119,9 @@ BEGIN
   PERFORM pg_temp.refused(pg_temp.move(d1, 'u_mv', def, (SELECT id FROM ids WHERE k = 'b')), 'P0002', 'pipeline_not_found');
   PERFORM pg_temp.refused(pg_temp.move(d1, 'u_mv_out', def, (SELECT id FROM ids WHERE k = 'b'), NULL, FALSE, 'org_mv_b'), 'P0002', 'deal_not_found');
   -- a member moves only a deal they may edit
+  -- fail closed: without p_only_own, or with NULL, another owner's deal is hidden; only an explicit FALSE (an admin) opens it
+  PERFORM pg_temp.refused(FORMAT('SELECT public.move_crm_deal_to_pipeline(%L, %L, %L, %L, %L)', 'org_mv_a', d1, 'u_mv_2', def, up), 'P0002', 'deal_not_found');
+  PERFORM pg_temp.refused(pg_temp.move(d1, 'u_mv_2', def, up, NULL, NULL), 'P0002', 'deal_not_found');
   PERFORM pg_temp.refused(pg_temp.move(d1, 'u_mv_2', def, up, NULL, TRUE), 'P0002', 'deal_not_found');
   PERFORM pg_temp.refused(pg_temp.move(d1, 'u_mv', def, def), '23514', 'same_pipeline');
   h := pg_temp.refused(pg_temp.move(d1, 'u_mv', up, (SELECT id FROM ids WHERE k = 'ren')), '23514', 'deal_moved_already');
