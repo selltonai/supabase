@@ -50,6 +50,7 @@ CORE=(
   migrations/next-release/508_crm-opt-out-addresses.sql
   migrations/next-release/510_crm-app-fixes.sql
   migrations/next-release/512_crm-move-deal-pipeline.sql
+  migrations/next-release/516_crm-sync-deals-waiting-move.sql
 )
 SUITES=(
   tests/crm-move-deal-contract.sql
