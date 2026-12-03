@@ -717,7 +717,10 @@ Findings G1 and G3 of reads/CRM_STACK_ON_STAGE_2026_12_03.md. Service role only.
 - `crm_import_deals`: a deal's link is written with the deal; a row whose deal is there is answered with it (`created` true), never made twice.
 - `crm_undo_import`: also for a `failed` import. A record that is gone is not counted as kept. A record made before a restart (its link is older) is kept when something touched it after the part that made it had ended, also the resumed part itself (a won deal marks its company).
 
-### 9.15 The schedule, pulled notes and activities, kept fields (511, lane B of PLAN_CRM_CLOSE_GAPS_2026_12_03)
+### 9.15 Imported companies outside plays (517, 2026-12-03)
+A company an import or a connection makes is stored `imported` and stays so while it is in no play; the scheduled-company cron (selltonai-modal) takes `imported` companies only through their play links. `crm_restore_imported_companies(p_after bigint, p_limit int) returns (next_after, restored)` (service role only, one batch, `next_after` NULL = the end) sets back the ones the cron had marked `failed` / `orphaned_no_campaign_link`: created by a run, in no play, nothing else touched. The migration runs it; run it again when the old cron ran after it. The mark raised `updated_at`, so `crm_undo_import` keeps those companies.
+
+### 9.16 The schedule, pulled notes and activities, kept fields (511, lane B of PLAN_CRM_CLOSE_GAPS_2026_12_03)
 After 506 to 510; vendor neutral; service role only. Callers: selltonai-modal `crm_connect` (runner.py, reconcile.py, timeline.py, resolver.py, push.py).
 
 - **`crm_sync_schedule`** (pk connection_id): `next_poll_at`, `next_reconcile_at`, `poll_job_id`, `reconcile_job_id` (queued, end not looked at yet), `poll_failures`. Written by **`crm_schedule_due(now, limit 200, max_per_org 2) returns jsonb {made, ended, polls, reconciles, faults}`** only (pg_cron `sellton-crm-sync-schedule`, every minute, made by 514 once the Modal code is deployed: an older worker fails a job without objects; spans workspaces like `crm_claim_jobs`). It queues `sync_run` jobs with payload `{workspace_id, connection_id, mode, scheduled: true}` and no objects: the poll hourly at the connection's own second (`crm_poll_slot`), key `sync_run:<connection>`; the reconcile on Sunday between 01:00 and 04:00 UTC (`crm_reconcile_slot`), only at night (01 to 04), key `sync_run:<connection>:reconcile`. Due: active, not paused, a CRM, first import done. Left for the next minute with its time kept: a job of the connection waits for the budget (`result.waiting_for` `budget`, `run_after` ahead), its webhooks are being unregistered, its own job under that key has begun. A job that was never begun stands for the poll. Missed hours are made up once. A poll that failed: the next after 1, 2, 4, 8, 16, then 24 hours, `last_error` `poll_failed: <code>: <text>` (a reason of another kind stays); one that ends well clears both. A reconcile that failed: the next night.
@@ -784,6 +787,7 @@ Customer words (COPY.md), the model prompts (template files), secrets (server en
 | 508 | P1 | remembered opt-outs, the minute's look, the sweep after create_not_certain (9.11) |
 | 510 | app fixes | sign-in states, the limit of unread deliveries, closing a connection, maps and pairs saved whole (9.13) |
 | 515 | CSV fixes | a failed import, its restart and undo, file links of deleted records (9.14) |
+| 517 | imported companies | `crm_restore_imported_companies` (9.15) |
 | 509 to 519 | spare (DB) | lane DB's range from 2026-12-02 (main session); 480 to 499 stay lane I's |
 | 512 | lane C, C1 | `move_crm_deal_to_pipeline`, `crm_open_deal_links`, `crm_linked_to_connection` (5.9) |
 | 513 | lane C, C2 and C3 | `pipelines.mode`, the follow-up start, the needs-attention list (6.6) |
@@ -792,8 +796,8 @@ Customer words (COPY.md), the model prompts (template files), secrets (server en
 | 485 | I-12 | `crm_import_deals`, `crm_undo_import` (7.3) |
 | 486 | I-14 | deal files |
 | 487 to 499 | spare (I) | |
-| 511 | lane B | the sync schedule, the id list of a reconcile, pulled notes and activities, kept fields (9.15) |
-| 514 | lane B | the cron of the sync schedule, after the Modal code (9.15) |
+| 511 | lane B | the sync schedule, the id list of a reconcile, pulled notes and activities, kept fields (9.16) |
+| 514 | lane B | the cron of the sync schedule, after the Modal code (9.16) |
 
 Merge order per phase: supabase (DB, then I), Modal (M, then I), app (W, then I).
 
