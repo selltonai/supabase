@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# 516 contract (CRM lane C: a page never writes over a waiting move). A disposable database only; never
+# 515 (a failed import, the links of a deleted record) and 485 on it, on 501 to 510. A disposable database only; never
 # connects to any deployed environment.
 set -euo pipefail
 cd "$(dirname "$0")/.."
@@ -30,16 +30,13 @@ CORE=(
   migrations/next-release/481_crm-connections-runs-cursors.sql
   migrations/next-release/482_crm-staging-links-resolver.sql
   migrations/next-release/483_crm-imports.sql
+  migrations/next-release/485_crm-csv-import-deals-and-undo.sql
   migrations/next-release/474_crm-sync-guard.sql
   migrations/next-release/466_crm-next-nurture-claim.sql
   migrations/next-release/486_crm-deal-files.sql
   migrations/next-release/471_crm-pipeline-nurture-prefs.sql
   migrations/next-release/467_crm-deal-records.sql
-  migrations/next-release/468_crm-deal-health.sql
   migrations/next-release/473_crm-board-writes.sql
-  migrations/next-release/475_crm-next-nurture-writes.sql
-  migrations/next-release/476_crm-deal-health-writes.sql
-  migrations/next-release/478_crm-expected-close-activity.sql
   migrations/next-release/501_crm-pipedrive-users-maps-connect.sql
   migrations/next-release/502_crm-pipedrive-outbox-webhooks-audit.sql
   migrations/next-release/503_crm-connector-pull.sql
@@ -49,14 +46,14 @@ CORE=(
   migrations/next-release/507_crm-universal-layer.sql
   migrations/next-release/508_crm-opt-out-addresses.sql
   migrations/next-release/510_crm-app-fixes.sql
-  migrations/next-release/512_crm-move-deal-pipeline.sql
-  migrations/next-release/516_crm-sync-deals-waiting-move.sql
+  migrations/next-release/515_crm-file-import-recovery.sql
 )
 SUITES=(
-  tests/crm-sync-waiting-move-contract.sql
+  tests/crm-import-recovery-contract.sql
+  tests/crm-csv-import-contract.sql
 )
 
-container="sellton-crm-swm-$$"
+container="sellton-crm-import-recovery-$$"
 trap 'docker rm -f "$container" >/dev/null 2>&1 || true' EXIT
 docker run --rm -d --name "$container" -e POSTGRES_HOST_AUTH_METHOD=trust postgres:15-alpine >/dev/null
 for attempt in {1..30}; do
@@ -67,7 +64,7 @@ done
 n=0
 for suite in "${SUITES[@]}"; do
   n=$((n + 1))
-  db="crm_swm_$n"
+  db="crm_import_recovery_$n"
   docker exec "$container" createdb -U postgres "$db"
   for sql in "${BASE[@]}" "${CORE[@]}"; do
     docker exec -i "$container" psql -X -q -U postgres -d "$db" -v ON_ERROR_STOP=1 < "$sql" >/dev/null
@@ -75,4 +72,4 @@ for suite in "${SUITES[@]}"; do
   echo "Checking $suite"
   docker exec -i "$container" psql -X -q -U postgres -d "$db" -v ON_ERROR_STOP=1 < "$suite"
 done
-echo 'CRM waiting move contract passed.'
+echo 'CRM import recovery contract passed.'
