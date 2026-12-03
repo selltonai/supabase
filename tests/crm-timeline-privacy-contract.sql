@@ -63,9 +63,12 @@ CREATE FUNCTION pg_temp.words(p_object text, p_key text) RETURNS integer LANGUAG
         + (SELECT count(*) FROM crm_timeline_items x WHERE x::text LIKE '%words-%')
         + (SELECT count(*) FROM crm_timeline_names x WHERE x::text LIKE '%words-%'))::int
 $$;
-CREATE FUNCTION pg_temp.asked(p_object text) RETURNS text LANGUAGE sql AS $$
-  SELECT COALESCE(string_agg(q, ',' ORDER BY q), '') FROM crm_timeline_asked('tp-a', pg_temp.id('c'), p_object, 200) q
-$$;
+CREATE FUNCTION pg_temp.asked(p_object text) RETURNS text LANGUAGE plpgsql AS $$
+DECLARE v text[] := ARRAY(SELECT q FROM crm_timeline_asked('tp-a', pg_temp.id('c'), p_object, 200) q);
+BEGIN   -- looked at, and put back
+  PERFORM crm_timeline_answered('tp-a', pg_temp.id('c'), p_object, '{}', '{}', v);
+  RETURN COALESCE((SELECT string_agg(q, ',' ORDER BY q) FROM unnest(v) q), '');
+END $$;
 -- asked for, and answered once
 CREATE FUNCTION pg_temp.tried(p_object text) RETURNS integer LANGUAGE sql AS $$
   SELECT crm_timeline_answered('tp-a', pg_temp.id('c'), p_object, ARRAY(SELECT q FROM crm_timeline_asked('tp-a', pg_temp.id('c'), p_object, 200) q), '{}')
@@ -172,7 +175,7 @@ BEGIN
   -- and its words again when it may be seen again: open there, then done there
   PERFORM crm_note_records('tp-a', c, 'deal', '[{"remote_id": "1"}]');
   PERFORM pg_temp.put('activity', 'a1', ARRAY['deal:1'], true);
-  PERFORM pg_temp.eq('words again', (SELECT status::text || title || description || (metadata->>'crm_deal_id' = pg_temp.of('deal', 1)::text) || (metadata ? 'words_off') || (due_date = '2026-12-09') FROM tasks WHERE id = t),
+  PERFORM pg_temp.eq('words again', (SELECT status::text || title || description || (metadata->>'crm_deal_id' = pg_temp.of('deal', 1)::text) || (SELECT i2.words_off FROM crm_timeline_items i2 WHERE i2.remote_id = 'a1' AND i2.object = 'activity') || (due_date = '2026-12-09') FROM tasks WHERE id = t),
     'completedwords-activity-a1.words-activity-a1.truefalsetrue');
   PERFORM crm_leave_out_links('tp-a', c, 'deal', ARRAY['1']);
   PERFORM pg_temp.eq('no word', pg_temp.words('activity', 'a1'), 0);
@@ -237,20 +240,59 @@ BEGIN
     PERFORM * FROM crm_sync_timeline('tp-a', c, 'activity', jsonb_build_array(jsonb_build_object('key', 'p4', 'names', to_jsonb(all_names), 'remove', true, 'cause', 'record')), '{}');
     PERFORM * FROM crm_sync_timeline('tp-a', c, 'activity', jsonb_build_array(jsonb_build_object('key', 'p3', 'names', to_jsonb(all_names || 'person:2'::text), 'remove', true)), '{}');
     PERFORM pg_temp.eq(kase || ': the record', (SELECT string_agg(concat_ws('/', k.metadata->>'crm_remote_id', k.title, COALESCE(k.description, '-')), ' ' ORDER BY k.metadata->>'crm_remote_id') FROM tasks k WHERE k.metadata->>'crm_remote_id' IN ('p1', 'p3', 'p4')),
-      'p1/Activity in Acme CRM/- p3/Activity in Acme CRM/Typed p4/Activity in Acme CRM/-');
+      'p1/Activity in Acme CRM/- p3/Activity in Acme CRM/- p4/Activity in Acme CRM/-');
     -- the record itself
     PERFORM crm_leave_out_links('tp-a', c, 'deal', ARRAY['1']);
-    PERFORM pg_temp.eq(kase || ': theirs stays', (SELECT string_agg(concat_ws('/', k.metadata->>'crm_remote_id', k.status, k.title, COALESCE(k.description, '-'), COALESCE(k.due_date::date::text, '-'), COALESCE(k.contact_id::text, '-'), COALESCE(k.metadata->>'crm_deal_id', '-')), ' ' ORDER BY k.metadata->>'crm_remote_id') FROM tasks k),
-      'p1/completed/Activity in Acme CRM/-/-/-/- p2/completed/Mine/-/-/-/- p3/cancelled/Activity in Acme CRM/Typed/-/-/- p4/cancelled/Activity in Acme CRM/-/2027-01-01/-/- p5/cancelled/Activity in Acme CRM/-/-/-/- p6/cancelled/Mine too/-/-/-/-');
+    PERFORM pg_temp.eq(kase || ': all of it goes', (SELECT string_agg(concat_ws('/', k.metadata->>'crm_remote_id', k.status, k.title, COALESCE(k.description, '-'), COALESCE(k.due_date::date::text, '-'), COALESCE(k.contact_id::text, '-'), COALESCE(k.metadata->>'crm_deal_id', '-')), ' ' ORDER BY k.metadata->>'crm_remote_id') FROM tasks k),
+      'p1/completed/Activity in Acme CRM/-/-/-/- p2/completed/Activity in Acme CRM/-/-/-/- p3/cancelled/Activity in Acme CRM/-/-/-/- p4/cancelled/Activity in Acme CRM/-/-/-/- p5/cancelled/Activity in Acme CRM/-/-/-/- p6/cancelled/Activity in Acme CRM/-/-/-/-');
     -- and back: the words of the CRM where nobody typed
     UPDATE crm_connections SET settings = settings - 'pull_pipeline_remote_ids' - 'pull_filter_remote_id' WHERE id = c;
     PERFORM crm_note_records('tp-a', c, 'deal', '[{"remote_id": "1"}]');
     PERFORM pg_temp.put('activity', k, all_names, true) FROM unnest(ARRAY['p1', 'p2', 'p3', 'p4', 'p5', 'p6']) k;
-    PERFORM pg_temp.eq(kase || ': back', (SELECT string_agg(concat_ws('/', k.metadata->>'crm_remote_id', k.status, replace(k.title, 'words-activity-', 'w-'), replace(k.description, 'words-activity-', 'w-'), k.due_date::date, k.contact_id IS NOT NULL, k.metadata ? 'words_off'), ' ' ORDER BY k.metadata->>'crm_remote_id') FROM tasks k),
-      'p1/completed/w-p1./w-p1./2026-12-09/t/f p2/completed/Mine/w-p2./2026-12-09/t/f p3/pending/w-p3./Typed/2026-12-09/t/f p4/pending/w-p4./w-p4./2027-01-01/t/f p5/pending/w-p5./w-p5./2026-12-09/t/f p6/pending/Mine too/w-p6./2026-12-09/t/f');
+    PERFORM pg_temp.eq(kase || ': back', (SELECT string_agg(concat_ws('/', k.metadata->>'crm_remote_id', k.status, replace(k.title, 'words-activity-', 'w-'), replace(k.description, 'words-activity-', 'w-'), k.due_date::date, k.contact_id IS NOT NULL, (SELECT i2.words_off FROM crm_timeline_items i2 WHERE i2.object = 'activity' AND i2.remote_id = k.metadata->>'crm_remote_id')), ' ' ORDER BY k.metadata->>'crm_remote_id') FROM tasks k),
+      'p1/completed/w-p1./w-p1./2026-12-09/t/f p2/completed/w-p2./w-p2./2026-12-09/t/f p3/pending/w-p3./w-p3./2026-12-09/t/f p4/pending/w-p4./w-p4./2026-12-09/t/f p5/pending/w-p5./w-p5./2026-12-09/t/f p6/pending/w-p6./w-p6./2026-12-09/t/f');
+    -- what a person types is not written over while it is shown
+    UPDATE tasks SET title = 'Mine', due_date = '2027-01-01' WHERE id = crm_timeline_id(c, 'activity', 'p5', 'task');
+    PERFORM pg_temp.put('activity', 'p5', all_names, true);
+    PERFORM pg_temp.eq(kase || ': typed', (SELECT title || due_date::date || description FROM tasks WHERE id = crm_timeline_id(c, 'activity', 'p5', 'task')), 'Mine2027-01-01words-activity-p5.');
   END LOOP;
   UPDATE crm_connections SET settings = '{}' WHERE id = c;
   PERFORM crm_note_records('tp-a', c, o2, '[{"remote_id": "1"}, {"remote_id": "2"}]') FROM unnest(ARRAY['deal', 'person', 'company']) o2;
+  -- others write the data of a task whole, also old data: what the sync knows of its words is not there
+  DELETE FROM crm_timeline_items; DELETE FROM tasks;
+  PERFORM pg_temp.put('activity', k, all_names, true) FROM unnest(ARRAY['p1', 'p2', 'p3']) k;
+  UPDATE tasks SET metadata = '{"old": 1}';
+  UPDATE tasks SET status = 'completed' WHERE id = crm_timeline_id(c, 'activity', 'p1', 'task');
+  UPDATE tasks SET description = 'Typed' WHERE id = crm_timeline_id(c, 'activity', 'p2', 'task');
+  PERFORM crm_leave_out_links('tp-a', c, 'deal', ARRAY['1']);
+  UPDATE tasks SET metadata = '{"old": 1}' WHERE status = 'completed';
+  PERFORM crm_note_records('tp-a', c, 'deal', '[{"remote_id": "1"}]');
+  PERFORM pg_temp.put('activity', 'p1', all_names, true);
+  PERFORM pg_temp.eq('words again', (SELECT status::text || title FROM tasks WHERE id = crm_timeline_id(c, 'activity', 'p1', 'task')), 'completedwords-activity-p1.');
+  PERFORM pg_temp.put('activity', k, all_names, true) FROM unnest(ARRAY['p2', 'p3']) k;
+  UPDATE tasks SET description = 'Typed', metadata = '{"old": 1}' WHERE id = crm_timeline_id(c, 'activity', 'p2', 'task');
+  UPDATE crm_connections SET settings = settings || '{"pull_filter_remote_id": "8"}' WHERE id = c;
+  PERFORM pg_temp.eq('told apart', (SELECT string_agg(status || COALESCE(description, '-'), ' ' ORDER BY id = crm_timeline_id(c, 'activity', 'p3', 'task')) FROM tasks WHERE status <> 'completed'), 'pendingTyped cancelled-');
+  -- nothing known of its words: a person's on a choice, the sync's when it is the record
+  PERFORM pg_temp.put('activity', 'p4', all_names, true);
+  UPDATE crm_timeline_items SET synced = NULL WHERE remote_id = 'p4';
+  UPDATE crm_connections SET settings = '{}' WHERE id = c;
+  PERFORM pg_temp.eq('not known', (SELECT status::text || title FROM tasks WHERE id = crm_timeline_id(c, 'activity', 'p4', 'task')), 'pendingwords-activity-p4.');
+  PERFORM crm_leave_out_links('tp-a', c, 'deal', ARRAY['1']);
+  PERFORM pg_temp.eq('not known, the record', (SELECT status::text || title FROM tasks WHERE id = crm_timeline_id(c, 'activity', 'p4', 'task')), 'cancelledActivity in Acme CRM');
+  PERFORM crm_note_records('tp-a', c, 'deal', '[{"remote_id": "1"}]');
+  -- a question is taken until it is answered or put back; one nobody answered is asked again after half an hour, and ends
+  DELETE FROM crm_timeline_items; DELETE FROM tasks;
+  PERFORM * FROM crm_sync_timeline('tp-a', c, 'note', '[{"key": "q1", "names": ["deal:1"], "remove": true, "ask": true}]', NULL);
+  FOR i IN 1..5 LOOP
+    PERFORM pg_temp.eq('taken ' || i, (SELECT string_agg(q, ',') FROM crm_timeline_asked('tp-a', c, 'note', 200) q), 'q1');
+    PERFORM pg_temp.eq('by one', (SELECT string_agg(q, ',') FROM crm_timeline_asked('tp-a', c, 'note', 200) q), NULL);
+    UPDATE crm_timeline_items SET asked_at = asked_at - interval '29 minutes';
+    PERFORM pg_temp.eq('not yet', (SELECT string_agg(q, ',') FROM crm_timeline_asked('tp-a', c, 'note', 200) q), NULL);
+    UPDATE crm_timeline_items SET asked_at = asked_at - interval '2 minutes';
+  END LOOP;
+  PERFORM pg_temp.eq('it ends', (SELECT string_agg(q, ',') FROM crm_timeline_asked('tp-a', c, 'note', 200) q), NULL);
+  DELETE FROM crm_timeline_items;
   -- deleted there: a finished task stays finished, the CRM's words go
   DELETE FROM crm_timeline_items; DELETE FROM tasks;
   PERFORM pg_temp.put('activity', 'p1', all_names, true);

@@ -63,9 +63,12 @@ CREATE FUNCTION pg_temp.words(p_object text, p_key text) RETURNS integer LANGUAG
         + (SELECT count(*) FROM crm_timeline_items x WHERE x::text LIKE '%words-%')
         + (SELECT count(*) FROM crm_timeline_names x WHERE x::text LIKE '%words-%'))::int
 $$;
-CREATE FUNCTION pg_temp.asked(p_object text) RETURNS text LANGUAGE sql AS $$
-  SELECT COALESCE(string_agg(q, ',' ORDER BY q), '') FROM crm_timeline_asked('tp-a', pg_temp.id('c'), p_object, 200) q
-$$;
+CREATE FUNCTION pg_temp.asked(p_object text) RETURNS text LANGUAGE plpgsql AS $$
+DECLARE v text[] := ARRAY(SELECT q FROM crm_timeline_asked('tp-a', pg_temp.id('c'), p_object, 200) q);
+BEGIN   -- looked at, and put back
+  PERFORM crm_timeline_answered('tp-a', pg_temp.id('c'), p_object, '{}', '{}', v);
+  RETURN COALESCE((SELECT string_agg(q, ',' ORDER BY q) FROM unnest(v) q), '');
+END $$;
 -- asked for, and answered once
 CREATE FUNCTION pg_temp.tried(p_object text) RETURNS integer LANGUAGE sql AS $$
   SELECT crm_timeline_answered('tp-a', pg_temp.id('c'), p_object, ARRAY(SELECT q FROM crm_timeline_asked('tp-a', pg_temp.id('c'), p_object, 200) q), '{}')
@@ -131,7 +134,7 @@ BEGIN
                OR (SELECT q.timeline_choice_at FROM crm_connections q WHERE q.id = c) IS DISTINCT FROM begun LOOP   -- the lists are read in full
       PERFORM pg_temp.put(i.object, i.key, i.names, i.task);
     END LOOP;
-    UPDATE crm_timeline_items SET tries = 0;   -- after five answers: the next weekly list
+    UPDATE crm_timeline_items SET tries = 0, asked_at = NULL;   -- after five answers: the next weekly list
     FOREACH o2 IN ARRAY ARRAY['note', 'activity'] LOOP
       FOR key1 IN SELECT * FROM crm_timeline_asked('tp-a', c, o2, 200) LOOP
         SELECT * INTO i FROM pg_temp.remote r WHERE r.object = o2 AND r.key = key1;

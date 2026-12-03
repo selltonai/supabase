@@ -60,9 +60,12 @@ CREATE FUNCTION pg_temp.words(p_object text, p_key text) RETURNS integer LANGUAG
         + (SELECT count(*) FROM crm_timeline_items x WHERE x::text LIKE '%words-%')
         + (SELECT count(*) FROM crm_timeline_names x WHERE x::text LIKE '%words-%'))::int
 $$;
-CREATE FUNCTION pg_temp.asked(p_object text) RETURNS text LANGUAGE sql AS $$
-  SELECT COALESCE(string_agg(q, ',' ORDER BY q), '') FROM crm_timeline_asked('tp-a', pg_temp.id('c'), p_object, 200) q
-$$;
+CREATE FUNCTION pg_temp.asked(p_object text) RETURNS text LANGUAGE plpgsql AS $$
+DECLARE v text[] := ARRAY(SELECT q FROM crm_timeline_asked('tp-a', pg_temp.id('c'), p_object, 200) q);
+BEGIN   -- looked at, and put back
+  PERFORM crm_timeline_answered('tp-a', pg_temp.id('c'), p_object, '{}', '{}', v);
+  RETURN COALESCE((SELECT string_agg(q, ',' ORDER BY q) FROM unnest(v) q), '');
+END $$;
 -- asked for, and answered once
 CREATE FUNCTION pg_temp.tried(p_object text) RETURNS integer LANGUAGE sql AS $$
   SELECT crm_timeline_answered('tp-a', pg_temp.id('c'), p_object, ARRAY(SELECT q FROM crm_timeline_asked('tp-a', pg_temp.id('c'), p_object, 200) q), '{}')
@@ -173,7 +176,7 @@ SELECT dblink_exec('other', 'SET statement_timeout = ''3s''');
 SELECT dblink_exec('other', format('UPDATE crm_external_ids SET tombstoned_at = now() WHERE connection_id = %L AND object = ''company'' AND remote_id = ''1''', pg_temp.id('c')));
 COMMIT;
 SELECT pg_temp.eq('left', (SELECT string_agg(named, ',') FROM crm_timeline_due), 'company:1');
-SELECT purge_crm_remote_fields();
+SELECT crm_timeline_run_due();
 SELECT pg_temp.eq('off', pg_temp.words('note', 'f1')::bigint + (SELECT count(*) FROM crm_timeline_due), 0::bigint);
 
 -- the connection is closed, its choice changed or its maps saved, while a row is written
@@ -199,6 +202,20 @@ SELECT * FROM dblink_get_result('other') AS t(s text);
 SELECT * FROM dblink_get_result('other') AS t(s text);
 SELECT pg_temp.eq('off and asked for', pg_temp.words('note', 'h3') || (SELECT ask::text FROM crm_timeline_items WHERE remote_id = 'h3'), '0true');
 
+-- one that is newly private with its delete here waits for the lock all the same
+UPDATE crm_external_ids SET tombstoned_at = NULL, private_remote_at = NULL, remote_deleted_at = NULL WHERE connection_id = pg_temp.id('c') AND object IN ('deal', 'person', 'company');
+SELECT pg_temp.eq('written', pg_temp.put('note', 'k1', ARRAY['deal:1', 'company:1']), NULL);
+SELECT dblink_exec('other', 'SET statement_timeout = 0');
+BEGIN;
+SELECT crm_timeline_lock(pg_temp.id('c'));
+SELECT dblink_send_query('other', format('UPDATE crm_external_ids SET tombstoned_at = now(), private_remote_at = now() WHERE connection_id = %L AND object = ''company'' AND remote_id = ''1''', pg_temp.id('c')));
+SELECT pg_sleep(0.4);
+SELECT pg_temp.eq('it waits', dblink_is_busy('other'), 1);
+COMMIT;
+SELECT * FROM dblink_get_result('other') AS t(s text);
+SELECT * FROM dblink_get_result('other') AS t(s text);
+SELECT pg_temp.eq('off at once', pg_temp.words('note', 'k1')::bigint + (SELECT count(*) FROM crm_timeline_due), 0::bigint);
+
 -- one person linked to two connections, taken off in two sessions the other way round: neither waits for the other
 INSERT INTO crm_providers (provider, display_name, is_crm) VALUES ('zed_crm', 'Zed CRM', true);
 INSERT INTO crm_connections (organization_id, provider, status, auth_type) VALUES ('tp-a', 'zed_crm', 'active', 'oauth');
@@ -213,6 +230,17 @@ SELECT dblink_exec('other', pg_temp.tomb('acme_crm', 'two1')), dblink_exec('thir
 SELECT dblink_exec('other', pg_temp.tomb('zed_crm', 'two1')), dblink_exec('third', pg_temp.tomb('acme_crm', 'two2'));
 SELECT dblink_exec('other', 'COMMIT'), dblink_exec('third', 'COMMIT');
 SELECT pg_temp.eq('two each', (SELECT count(*) FROM crm_external_ids WHERE remote_id LIKE 'two%' AND tombstoned_at IS NOT NULL), 4::bigint);
+
+-- the queue of every connection: one that is held keeps its part and stops no other
+SELECT crm_timeline_run_due();
+INSERT INTO crm_timeline_due SELECT c.id, 'person:two1' FROM crm_connections c WHERE c.organization_id = 'tp-a';
+SELECT dblink_exec('other', 'BEGIN');
+SELECT * FROM dblink('other', (SELECT format('SELECT crm_timeline_lock(%L)::text', min(connection_id::text)) FROM crm_timeline_due)) AS t(s text);
+SELECT crm_timeline_run_due();
+SELECT pg_temp.eq('the held one', (SELECT string_agg(connection_id::text, ',') FROM crm_timeline_due), (SELECT min(id::text) FROM crm_connections WHERE organization_id = 'tp-a'));
+SELECT dblink_exec('other', 'COMMIT');
+SELECT crm_timeline_run_due();
+SELECT pg_temp.eq('then', (SELECT count(*) FROM crm_timeline_due), 0::bigint);
 
 -- the role's own limit: the change is short, its commit has its own time
 SELECT dblink_exec('other', 'SET statement_timeout = ''400ms''');
