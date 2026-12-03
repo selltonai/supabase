@@ -158,3 +158,4 @@ migrations/next-release/505_crm-providers.sql
 migrations/next-release/506_crm-webhooks.sql
 migrations/next-release/507_crm-universal-layer.sql
 migrations/next-release/508_crm-opt-out-addresses.sql
+migrations/next-release/509_signals-scope-imported-deals.sql
