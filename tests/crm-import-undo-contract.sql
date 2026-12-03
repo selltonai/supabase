@@ -306,6 +306,13 @@ BEGIN
     WHEN 'a second row of this file' THEN
       INSERT INTO public.crm_external_ids (organization_id, connection_id, object, sellton_id, remote_id) VALUES (a, conn, 'person', ct, 'l:second' || ct);
       INSERT INTO public.crm_sync_records (organization_id, connection_id, run_id, object, remote_id, payload, raw_hash) VALUES (a, conn, run, 'person', 'l:second' || ct, '{}', 'h');
+    WHEN 'another import''s repeat' THEN
+      INSERT INTO public.crm_imports (organization_id, kind, object, status, run_id) VALUES (a, 'import', 'deal', 'done', other) RETURNING id INTO other;
+      INSERT INTO public.crm_import_repeats (import_id, key, deal_id) VALUES (other, other || ':1', d);
+    WHEN 'an undone import''s repeat' THEN
+      INSERT INTO public.crm_imports (organization_id, kind, object, status, run_id) VALUES (a, 'import', 'deal', 'undone', other) RETURNING id INTO other;
+      INSERT INTO public.crm_import_repeats (import_id, key, deal_id) VALUES (other, other || ':1', d);
+    WHEN 'its own repeat' THEN INSERT INTO public.crm_import_repeats (import_id, key, deal_id) VALUES (imp, imp || ':2', d);
     WHEN 'a tombstone' THEN INSERT INTO public.crm_external_ids (organization_id, connection_id, object, sellton_id, remote_id, tombstoned_at) VALUES (a, crm, 'deal', d, '78-' || d, now());
     WHEN 'a note on the deal' THEN INSERT INTO public.deal_activities (organization_id, deal_id, activity_type, actor, title) VALUES (a, d, 'note', 'user', 'n');
     WHEN 'the import''s own note' THEN INSERT INTO public.deal_activities (organization_id, deal_id, activity_type, actor, title) VALUES (a, d, 'note', 'system', 'n');
@@ -334,6 +341,7 @@ BEGIN
   INSERT INTO public.crm_providers (provider, display_name, is_crm) VALUES ('undo_crm', 'Undo CRM', true);
   INSERT INTO public.crm_connections (organization_id, provider, status, auth_type, remote_account_id) VALUES ('org_und_b', 'undo_crm', 'active', 'api_token', 'c');
   FOR w IN SELECT * FROM (VALUES ('nothing', '0/0/0', 0), ('crm link of the deal', '1/1/1', 3), ('crm link of the contact', '0/1/1', 2), ('another import''s link', '0/0/1', 1),
+      ('another import''s repeat', '1/1/1', 3), ('an undone import''s repeat', '0/0/0', 0), ('its own repeat', '0/0/0', 0),
       ('a second row of this file', '0/0/0', 0), ('a tombstone', '0/0/0', 0), ('a note on the deal', '1/1/1', 3), ('the import''s own note', '0/0/0', 0),
       ('a note on the contact', '0/1/1', 2), ('a note of the contact page', '0/1/1', 2), ('a note on the company', '0/0/1', 1), ('what the system wrote', '0/0/0', 0),
       ('an open task of the company', '0/0/1', 1), ('a done task of the company', '0/0/0', 0)) AS x(what, stay, kept) LOOP
@@ -401,14 +409,19 @@ BEGIN
   END IF;
   -- not begun while another import of the workspace runs
   INSERT INTO public.crm_imports (organization_id, kind, object, status) VALUES (a, 'import', 'deal', 'running') RETURNING id INTO way;
-  BEGIN
-    PERFORM public.crm_begin_undo(a, two);
-    RAISE EXCEPTION 'an undo beside a running import must not begin';
-  EXCEPTION WHEN SQLSTATE '55000' THEN
-    GET STACKED DIAGNOSTICS code = PG_EXCEPTION_DETAIL;
-    IF code <> 'import_running' THEN RAISE EXCEPTION 'wrong refusal %', code; END IF;
-  END;
-  UPDATE public.crm_imports SET status = 'done' WHERE id = way;
+  FOREACH hint IN ARRAY ARRAY['begin waiting', 'undo waiting', 'begin running', 'undo running'] LOOP
+    INSERT INTO public.crm_jobs (organization_id, kind, status, dedupe_key, payload)
+    VALUES (a, 'csv_import', split_part(hint, ' ', 2), 'way', jsonb_build_object('import_id', way));
+    BEGIN
+      IF hint LIKE 'begin%' THEN PERFORM public.crm_begin_undo(a, two); ELSE PERFORM public.crm_undo_import(a, two, 2000); END IF;
+      RAISE EXCEPTION 'an undo beside a running import must not begin: %', hint;
+    EXCEPTION WHEN SQLSTATE '55000' THEN
+      GET STACKED DIAGNOSTICS code = PG_EXCEPTION_DETAIL;
+      IF code <> 'import_running' THEN RAISE EXCEPTION 'wrong refusal %', code; END IF;
+    END;
+    UPDATE public.crm_jobs SET status = 'done' WHERE dedupe_key = 'way';
+  END LOOP;
+  -- an import whose job is over stands in nobody's way, whatever its row says (begun below, beside it)
   INSERT INTO public.crm_imports (organization_id, kind, object, status) VALUES (a, 'import', 'deal', 'waiting') RETURNING id INTO way;
   -- begun: under way from then on
   v := public.crm_begin_undo(a, two); PERFORM public.crm_begin_undo(a, three);

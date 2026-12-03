@@ -116,6 +116,16 @@ BEGIN
   IF v_import.status <> 'undoing' AND (v_import.undo_until IS NULL OR NOW() > v_import.undo_until) THEN
     RAISE EXCEPTION 'The undo window of this import has closed' USING ERRCODE = '22023', DETAIL = 'undo_window_closed';
   END IF;
+  IF v_import.status <> 'undoing' THEN
+    -- under the lock an import begins under. One whose job is over runs no more, whatever its row says
+    PERFORM pg_advisory_xact_lock(hashtext('public.crm_imports:' || p_organization_id));
+    IF EXISTS (SELECT 1 FROM public.crm_imports i
+                JOIN public.crm_jobs j ON j.organization_id = i.organization_id AND j.status IN ('waiting', 'running')
+                 AND (j.id = i.job_id OR j.payload ->> 'import_id' = i.id::text)
+               WHERE i.organization_id = p_organization_id AND i.kind = 'import' AND i.status = 'running' AND i.id <> p_import_id) THEN
+      RAISE EXCEPTION 'Another import of this workspace is running' USING ERRCODE = '55000', DETAIL = 'import_running';
+    END IF;
+  END IF;
   RETURN v_import;
 END;
 $$;
@@ -134,7 +144,7 @@ $$;
 -- Deletes of these records (locked by the caller) the ones the undo may take, and answers them. Everything that is asked is asked
 -- in the delete itself. May go: made by the run, untouched since the part that made it had ended (515: not since the last part),
 -- in no other use; and nobody's: no link to an outside CRM or of another import that still counts (as a tombstone the record
--- would never come back), no note a person wrote, no open task.
+-- would never come back), no row of another import that still counts and was its repeat, no note a person wrote, no open task.
 CREATE OR REPLACE FUNCTION public.crm_undo_delete(p_import public.crm_imports, p_object text, p_ids uuid[])
 RETURNS uuid[]
 LANGUAGE plpgsql
@@ -146,7 +156,9 @@ DECLARE
   v_task text := CASE p_object WHEN 'deal' THEN 'deal_id' WHEN 'person' THEN 'contact_id' ELSE 'company_id' END;
   v_uses text := CASE p_object
     WHEN 'deal' THEN
-      'AND NOT EXISTS (SELECT 1 FROM public.deal_activities n WHERE n.deal_id = r.id AND n.activity_type = ''note'' AND n.actor = ''user'')'
+      'AND NOT EXISTS (SELECT 1 FROM public.deal_activities n WHERE n.deal_id = r.id AND n.activity_type = ''note'' AND n.actor = ''user'')
+       AND NOT EXISTS (SELECT 1 FROM public.crm_import_repeats p JOIN public.crm_imports i ON i.id = p.import_id
+                        WHERE p.deal_id = r.id AND i.run_id IS DISTINCT FROM $5 AND i.status NOT IN (''undoing'', ''undone''))'
     WHEN 'person' THEN
       'AND NOT EXISTS (SELECT 1 FROM public.campaign_contacts cc WHERE cc.contact_id = r.id)
        AND NOT EXISTS (SELECT 1 FROM public.deal_people dp WHERE dp.contact_id = r.id)
@@ -200,11 +212,6 @@ DECLARE
   v_import public.crm_imports := public.crm_undo_check(p_organization_id, p_import_id);
 BEGIN
   IF v_import.status NOT IN ('undone', 'undoing') THEN
-    PERFORM pg_advisory_xact_lock(hashtext('public.crm_imports:' || p_organization_id));
-    IF EXISTS (SELECT 1 FROM public.crm_imports i WHERE i.organization_id = p_organization_id AND i.kind = 'import'
-                  AND i.status = 'running' AND i.id <> p_import_id) THEN
-      RAISE EXCEPTION 'Another import of this workspace is running' USING ERRCODE = '55000', DETAIL = 'import_running';
-    END IF;
     UPDATE public.crm_imports SET status = 'undoing', updated_at = now() WHERE id = p_import_id;
   END IF;
   RETURN jsonb_build_object('left', CASE WHEN v_import.status = 'undone' THEN 0
