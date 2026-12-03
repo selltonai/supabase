@@ -361,7 +361,7 @@ BEGIN
   PERFORM dblink_send_query('carrier', 'CALL lk_drain()');
   FOR i IN 1..400 LOOP
     t0 := clock_timestamp();
-    PERFORM dblink_exec('writer', format('UPDATE contacts SET headline = ''own'' WHERE id = %L', lk_id('B' || i)));
+    PERFORM dblink_exec('writer', format('UPDATE contacts SET headline = ''own'' WHERE id = %L', lk_id('B' || (1 + i * 37 % 400))));
     ms := extract(epoch FROM clock_timestamp() - t0) * 1000;
     worst := GREATEST(worst, ms);
   END LOOP;
