@@ -81,6 +81,7 @@ CREATE UNIQUE INDEX IF NOT EXISTS uq_company_work_queue_source
   ON public.company_work_queue (source_id, company_id, kind) WHERE source_id IS NOT NULL;
 CREATE INDEX IF NOT EXISTS idx_company_work_queue_due
   ON public.company_work_queue (kind, next_attempt_at) WHERE status = 'waiting';
+CREATE INDEX IF NOT EXISTS idx_company_work_queue_company ON public.company_work_queue (company_id);  -- a delete of companies
 CREATE INDEX IF NOT EXISTS idx_company_work_queue_lease
   ON public.company_work_queue (lease_until) WHERE status = 'running';
 CREATE INDEX IF NOT EXISTS idx_company_work_queue_org
