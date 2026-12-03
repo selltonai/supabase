@@ -59,6 +59,7 @@ SUITES=(
   tests/crm-timeline-privacy-contract.sql
   tests/crm-timeline-privacy-random.sql
   tests/crm-timeline-privacy-scale.sql
+  tests/crm-timeline-privacy-locks.sql
   tests/crm-task-sweep-locks.sql
   tests/crm-pipedrive-outbox-webhooks-contract.sql
   tests/crm-connector-pull-contract.sql

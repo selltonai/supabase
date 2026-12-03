@@ -1,0 +1,105 @@
+-- Disposable database only, after 511 and tests/fixtures/crm-timeline-bootstrap.sql. NOT rolled back: commits and two sessions.
+-- What may not be seen any more is off at the commit that says so, whoever writes meanwhile; a large one has the time for it.
+CREATE EXTENSION IF NOT EXISTS dblink;
+INSERT INTO organization(id) VALUES ('tp-a') ON CONFLICT DO NOTHING;
+INSERT INTO "user"(id, email) VALUES ('tp-u1', 'ada@example.com') ON CONFLICT DO NOTHING;
+INSERT INTO user_organizations(user_id, organization_id, role) VALUES ('tp-u1', 'tp-a', 'org:admin');
+INSERT INTO crm_providers (provider, display_name, is_crm) VALUES ('acme_crm', 'Acme CRM', true);
+CREATE FUNCTION pg_temp.eq(p_what text, p_a anyelement, p_b anyelement) RETURNS void LANGUAGE plpgsql AS $$
+BEGIN IF p_a IS DISTINCT FROM p_b THEN RAISE EXCEPTION '%: % is not %', p_what, p_a, p_b; END IF; END $$;
+CREATE TEMP TABLE ids (name text PRIMARY KEY, id uuid);
+CREATE TEMP TABLE world (kind text, n integer, sellton_id uuid, PRIMARY KEY (kind, n));
+CREATE FUNCTION pg_temp.id(p text) RETURNS uuid LANGUAGE sql STABLE AS $$ SELECT id FROM pg_temp.ids WHERE name = p $$;
+CREATE FUNCTION pg_temp.of(p_kind text, p_n integer) RETURNS uuid LANGUAGE sql STABLE AS $$ SELECT sellton_id FROM pg_temp.world WHERE kind = p_kind AND n = p_n $$;
+-- two pipelines, in each a deal, a person, a company, all linked
+CREATE FUNCTION pg_temp.make() RETURNS void LANGUAGE plpgsql AS $$
+DECLARE c uuid; pl uuid; st uuid; co uuid; ct uuid; d uuid; i integer;
+BEGIN
+  INSERT INTO crm_connections (organization_id, provider, status, auth_type) VALUES ('tp-a', 'acme_crm', 'active', 'oauth') RETURNING id INTO c;
+  INSERT INTO pg_temp.ids VALUES ('c', c);
+  FOR i IN 1..2 LOOP
+    SELECT p.pipeline_id INTO pl FROM crm_sync_pipelines('tp-a', jsonb_build_array(jsonb_build_object('key', i::text, 'name', 'Sales ' || i)), c) p;
+    SELECT s.stage_id INTO st FROM crm_sync_pipeline_stages('tp-a', jsonb_build_array(jsonb_build_object('key', i::text, 'pipeline_id', pl, 'name', 'Intro', 'position', 0, 'meaning', 'lead', 'probability', 10))) s;
+    INSERT INTO crm_external_ids (organization_id, connection_id, object, sellton_id, remote_id) VALUES ('tp-a', c, 'pipeline', pl, i::text) ON CONFLICT DO NOTHING;
+    INSERT INTO companies (organization_id, name) VALUES ('tp-a', 'Company ' || i) RETURNING id INTO co;
+    INSERT INTO contacts (organization_id, name) VALUES ('tp-a', 'Person ' || i) RETURNING id INTO ct;
+    INSERT INTO company_contacts (organization_id, company_id, contact_id) VALUES ('tp-a', co, ct);
+    SELECT k.deal_id INTO d FROM crm_sync_deals('tp-a', c, NULL, jsonb_build_array(jsonb_build_object('key', i::text, 'company_id', co, 'contact_ids', '[]'::jsonb, 'pipeline_id', pl, 'pipeline_stage_id', st, 'name', 'Deal ' || i, 'status', 'open'))) k;
+    INSERT INTO pg_temp.world VALUES ('deal', i, d), ('person', i, ct), ('company', i, co);
+  END LOOP;
+  INSERT INTO crm_external_ids (organization_id, connection_id, object, sellton_id, remote_id)
+  SELECT 'tp-a', c, w.kind, w.sellton_id, w.n::text FROM pg_temp.world w ON CONFLICT DO NOTHING;
+END $$;
+-- what the engine writes of a note or an activity: its words are `words-<object>-<key>.`
+CREATE FUNCTION pg_temp.put(p_object text, p_key text, p_names text[], p_task boolean DEFAULT false, p_choice jsonb DEFAULT NULL) RETURNS text LANGUAGE plpgsql AS $$
+DECLARE r record; v jsonb; d uuid; p uuid; k uuid; w text := 'words-' || p_object || '-' || p_key || '.';
+BEGIN
+  SELECT pg_temp.of('deal', split_part(m, ':', 2)::int) INTO d FROM unnest(p_names) m WHERE m LIKE 'deal:%' LIMIT 1;
+  SELECT pg_temp.of('person', split_part(m, ':', 2)::int) INTO p FROM unnest(p_names) m WHERE m LIKE 'person:%' LIMIT 1;
+  SELECT pg_temp.of('company', split_part(m, ':', 2)::int) INTO k FROM unnest(p_names) m WHERE m LIKE 'company:%' LIMIT 1;
+  v := jsonb_build_object('key', p_key, 'names', to_jsonb(p_names), 'title', 'T', 'content', w, 'deal_id', d, 'contact_id', p, 'company_id', k);
+  IF p_task THEN
+    v := v || jsonb_build_object('deal_id', NULL, 'contact_id', NULL, 'company_id', NULL, 'task', jsonb_build_object('title', w,
+      'description', w, 'assigned_to_user_id', 'tp-u1', 'deal_id', d, 'contact_id', p, 'company_id', k));
+  END IF;
+  SELECT * INTO r FROM crm_sync_timeline('tp-a', pg_temp.id('c'), p_object, jsonb_build_array(v),
+    COALESCE(p_choice, (SELECT settings FROM crm_connections WHERE id = pg_temp.id('c'))));
+  IF r.skip_reason IS NULL THEN
+    INSERT INTO crm_external_ids (organization_id, connection_id, object, sellton_id, remote_id, last_pulled_at, field_hash)
+    VALUES ('tp-a', pg_temp.id('c'), p_object, r.sellton_id, p_key, now(), 'h')
+    ON CONFLICT (connection_id, object, remote_id) DO UPDATE SET field_hash = 'h', sellton_id = EXCLUDED.sellton_id;
+  END IF;
+  RETURN r.skip_reason;
+END $$;
+-- at how many places its words are, anywhere
+CREATE FUNCTION pg_temp.words(p_object text, p_key text) RETURNS integer LANGUAGE sql STABLE AS $$
+  SELECT ((SELECT count(*) FROM deal_activities x WHERE x::text LIKE '%words-' || p_object || '-' || p_key || '.%')
+        + (SELECT count(*) FROM contact_activities x WHERE x::text LIKE '%words-' || p_object || '-' || p_key || '.%')
+        + (SELECT count(*) FROM company_activities x WHERE x::text LIKE '%words-' || p_object || '-' || p_key || '.%')
+        + (SELECT count(*) FROM tasks x WHERE x::text LIKE '%words-' || p_object || '-' || p_key || '.%')
+        + (SELECT count(*) FROM crm_timeline_items x WHERE x::text LIKE '%words-%')
+        + (SELECT count(*) FROM crm_timeline_names x WHERE x::text LIKE '%words-%'))::int
+$$;
+CREATE FUNCTION pg_temp.asked(p_object text) RETURNS text LANGUAGE sql AS $$
+  SELECT COALESCE(string_agg(q, ',' ORDER BY q), '') FROM crm_timeline_asked('tp-a', pg_temp.id('c'), p_object, 200) q
+$$;
+
+SELECT pg_temp.make();
+SELECT pg_temp.put('note', 'n1', ARRAY['deal:1', 'person:1', 'company:1']);
+INSERT INTO deal_activities (id, deal_id, organization_id, activity_type, actor, title, metadata)
+SELECT crm_timeline_id(pg_temp.id('c'), 'note', 'm' || i, 'deal'), pg_temp.of('deal', 2), 'tp-a', 'note', 'system', 'T', '{"content": "words-"}' FROM generate_series(1, 60000) i;
+INSERT INTO crm_timeline_items (connection_id, object, remote_id, organization_id, shown) SELECT pg_temp.id('c'), 'note', 'm' || i, 'tp-a', true FROM generate_series(1, 60000) i;
+INSERT INTO crm_timeline_names SELECT pg_temp.id('c'), 'note', 'm' || i, 'deal:2' FROM generate_series(1, 60000) i;
+SELECT dblink_connect('other', format('host=%s dbname=%s user=%s', split_part(current_setting('unix_socket_directories'), ',', 1),
+                                       current_database(), current_user));
+
+-- one session hides the deal and has not committed; the other, which may still see it, writes the note: the commit takes it off
+SELECT dblink_exec('other', 'BEGIN');
+SELECT dblink_exec('other', format('UPDATE crm_external_ids SET private_remote_at = now() WHERE connection_id = %L AND object = ''deal'' AND remote_id = ''1''', pg_temp.id('c')));
+SET lock_timeout = '5s';
+SELECT pg_temp.eq('written meanwhile', pg_temp.put('note', 'n3', ARRAY['deal:1']), NULL);
+SELECT dblink_exec('other', 'COMMIT');
+SELECT pg_temp.eq('off at the commit', pg_temp.words('note', 'n1') + pg_temp.words('note', 'n3'), 0);
+
+-- the other way round: the writer has not committed yet; the commit that hides waits for it and takes it off
+UPDATE crm_external_ids SET private_remote_at = NULL WHERE connection_id = pg_temp.id('c');
+BEGIN;
+SELECT pg_temp.eq('written', pg_temp.put('note', 'n3', ARRAY['deal:1']), NULL);
+SELECT dblink_exec('other', 'BEGIN');
+SELECT dblink_exec('other', format('UPDATE crm_external_ids SET private_remote_at = now() WHERE connection_id = %L AND object = ''deal'' AND remote_id = ''1''', pg_temp.id('c')));
+SELECT dblink_send_query('other', 'COMMIT');
+SELECT pg_sleep(0.3);
+SELECT pg_temp.eq('it waits', dblink_is_busy('other'), 1);
+COMMIT;
+SELECT * FROM dblink_get_result('other') AS t(s text);
+SELECT * FROM dblink_get_result('other') AS t(s text);
+SELECT pg_temp.eq('off', pg_temp.words('note', 'n3'), 0);
+
+-- the role's own limit: the change is short, its commit has its own time
+SELECT dblink_exec('other', 'SET statement_timeout = ''400ms''');
+SELECT dblink_exec('other', 'BEGIN');
+SELECT dblink_exec('other', format('UPDATE crm_connections SET status = ''disconnected'' WHERE id = %L', pg_temp.id('c')));
+SELECT dblink_exec('other', 'COMMIT');
+SELECT pg_temp.eq('all off', (SELECT count(*) FROM deal_activities WHERE metadata::text LIKE '%words-%'), 0::bigint);
+SELECT pg_temp.eq('its limit is back', (SELECT s FROM dblink('other', 'SELECT current_setting(''statement_timeout'')') AS t(s text)), '400ms');
+SELECT dblink_disconnect('other');

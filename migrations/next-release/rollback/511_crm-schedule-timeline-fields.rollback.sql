@@ -11,9 +11,11 @@ BEGIN
 END;
 $do$;
 DROP TRIGGER IF EXISTS trg_crm_timeline_follow_connection ON public.crm_connections;
+DROP TRIGGER IF EXISTS trg_crm_timeline_take_time ON public.crm_connections;
 DROP TRIGGER IF EXISTS trg_crm_timeline_follow_link_gone ON public.crm_external_ids;
 DROP TRIGGER IF EXISTS trg_crm_timeline_follow_link ON public.crm_external_ids;
 DROP FUNCTION IF EXISTS public.crm_timeline_follow_connection();
+DROP FUNCTION IF EXISTS public.crm_timeline_take_time();
 DROP FUNCTION IF EXISTS public.crm_timeline_follow_link();
 DROP TRIGGER IF EXISTS trg_crm_drop_remote_fields ON public.crm_external_ids;
 DROP TRIGGER IF EXISTS trg_crm_cut_staged_fields ON public.crm_sync_records;
