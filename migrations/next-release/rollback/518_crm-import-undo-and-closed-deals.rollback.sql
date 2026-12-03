@@ -11,7 +11,11 @@ BEGIN
   END IF;
 END;
 $$;
+DROP TRIGGER IF EXISTS trg_crm_import_not_while_undoing ON public.crm_imports;
+DROP FUNCTION IF EXISTS public.crm_import_not_while_undoing();
 DROP FUNCTION IF EXISTS public.crm_continue_undos();
+DROP FUNCTION IF EXISTS public.crm_begin_undo(text, uuid);
+DROP FUNCTION IF EXISTS public.crm_end_undo(text, uuid);
 UPDATE public.crm_imports SET status = 'done', undo_until = GREATEST(undo_until, now() + interval '1 day') WHERE status = 'undoing';
 ALTER TABLE public.crm_imports DROP CONSTRAINT IF EXISTS crm_imports_status_check;
 ALTER TABLE public.crm_imports ADD CONSTRAINT crm_imports_status_check
@@ -394,6 +398,9 @@ $$;
 
 COMMENT ON FUNCTION public.crm_undo_import(TEXT, UUID, INTEGER) IS
   '485, 515: undo an import, done or failed, within its window: deletes only records the import''s run created (crm_external_ids.created_run_id) and that nothing touched since the import finished; at most p_limit records a call; repeat until done.';
+DROP FUNCTION IF EXISTS public.crm_undo_delete(public.crm_imports, text, uuid[]);
+DROP FUNCTION IF EXISTS public.crm_undo_check(text, uuid);
+DROP FUNCTION IF EXISTS public.crm_undo_left(text, uuid);
 DROP FUNCTION IF EXISTS public.crm_import_part_end(jsonb, timestamptz, timestamptz);
 DROP INDEX IF EXISTS public.idx_crm_imports_org_file;
 DROP INDEX IF EXISTS public.idx_crm_imports_undoing;

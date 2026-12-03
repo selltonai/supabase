@@ -8,6 +8,7 @@ BASE=(
   tests/fixtures/crm-core-bootstrap.sql
   tests/fixtures/crm-import-bootstrap.sql
   tests/fixtures/crm-connector-bootstrap.sql
+  tests/fixtures/crm-notes-bootstrap.sql
   migrations/release_1.3.0/349_crm-deals-foundation.sql
   tests/fixtures/crm-source-event-key-bootstrap.sql
   migrations/release_1.3.0/350_crm-deals-contact-projection.sql
@@ -51,6 +52,7 @@ CORE=(
 )
 SUITES=(
   tests/crm-import-undo-contract.sql
+  tests/crm-import-undo-locks.sql
   tests/crm-import-recovery-contract.sql
   tests/crm-csv-import-contract.sql
 )
