@@ -119,6 +119,12 @@ BEGIN
   -- gone there: its rows go, an open task is cancelled, a completed one stays
   PERFORM * FROM crm_sync_timeline(a, c, 'activity', '[{"key": "a8", "remove": true}, {"key": "a2", "remove": true}]');
   PERFORM pg_temp.eq('gone', (SELECT string_agg(status::text, ',' ORDER BY metadata->>'crm_remote_id') FROM tasks WHERE metadata->>'crm_remote_id' IN ('a2', 'a8')), 'completed,cancelled');
+  -- done here, but gone there: nothing is sent to what is not there
+  PERFORM * FROM crm_sync_timeline(a, c, 'activity', jsonb_build_array(jsonb_build_object('key', 'a7', 'task', t)));
+  INSERT INTO crm_external_ids (organization_id, connection_id, object, sellton_id, remote_id, remote_deleted_at)
+  VALUES (a, c, 'activity', crm_timeline_id(c, 'activity', 'a7', 'task'), 'a7', now());
+  UPDATE tasks SET status = 'completed' WHERE id = crm_timeline_id(c, 'activity', 'a7', 'task');
+  PERFORM pg_temp.eq('gone there', crm_task_sweep(a, c), 0);
   -- nobody here keeps it: no task, the row says so
   SELECT * INTO r FROM crm_sync_timeline(a, c, 'activity', jsonb_build_array(jsonb_build_object('key', 'a9', 'deal_id', d, 'title', 'Open', 'content', 'x', 'task', t || '{"assigned_to_user_id": "tl-u9"}')));
   IF r.task_id IS NOT NULL OR r.written <> 1 THEN RAISE EXCEPTION 'a task of nobody: %', to_jsonb(r); END IF;
