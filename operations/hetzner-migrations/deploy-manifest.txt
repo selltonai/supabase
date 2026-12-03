@@ -156,3 +156,4 @@ migrations/next-release/503_crm-connector-pull.sql
 migrations/next-release/504_crm-sync-guard-fixes.sql
 migrations/next-release/505_crm-providers.sql
 migrations/next-release/512_crm-move-deal-pipeline.sql
+migrations/next-release/513_crm-pipeline-modes-attention.sql
