@@ -96,7 +96,7 @@ CREATE OR REPLACE FUNCTION public.move_crm_deal_to_pipeline(
   p_from_pipeline_id UUID,
   p_to_pipeline_id UUID,
   p_to_stage_id UUID DEFAULT NULL,
-  p_only_own BOOLEAN DEFAULT FALSE,
+  p_only_own BOOLEAN DEFAULT TRUE,
   p_now TIMESTAMPTZ DEFAULT NOW()
 )
 RETURNS JSONB
@@ -151,7 +151,7 @@ BEGIN
   FROM public.deals d
   WHERE d.id = p_deal_id AND d.organization_id = p_organization_id
   FOR UPDATE;
-  IF NOT FOUND OR (p_only_own AND v_deal.owner_user_id IS DISTINCT FROM v_actor) THEN
+  IF NOT FOUND OR (COALESCE(p_only_own, TRUE) AND v_deal.owner_user_id IS DISTINCT FROM v_actor) THEN
     RAISE EXCEPTION 'Deal not found' USING ERRCODE = 'P0002', DETAIL = 'deal_not_found';
   END IF;
 
