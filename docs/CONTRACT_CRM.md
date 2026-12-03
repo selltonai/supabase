@@ -720,6 +720,13 @@ Findings G1 and G3 of reads/CRM_STACK_ON_STAGE_2026_12_03.md. Service role only.
 ### 9.15 Imported companies outside plays (517, 2026-12-03)
 A company an import or a connection makes is stored `imported` and stays so while it is in no play; the scheduled-company cron (selltonai-modal) takes `imported` companies only through their play links. `crm_restore_imported_companies(p_after bigint, p_limit int) returns (next_after, restored)` (service role only, one batch, `next_after` NULL = the end) sets back the ones the cron had marked `failed` / `orphaned_no_campaign_link`: created by a run, in no play, nothing else touched. The migration runs it; run it again when the old cron ran after it. The mark raised `updated_at`, so `crm_undo_import` keeps those companies.
 
+### 9.16 The undo at any size, and closed deals of a file that comes again (518, 2026-12-03)
+Faults F1 and F2 of reads/CRM_CSV_RERUN_ON_STAGE_2026_12_03.md. No signature changes.
+
+- **Indexes** for the foreign keys a delete of a company, contact or deal follows: `deals(close_contact_id)`, `deal_people(contact_id)`, `mobile_scheduled_actions(contact_id)`, `company_signal_contact_use(contact_id)`, `crm_mailbox_messages(contact_id)`, `company_signal_workspace(deal_id)`, `crm_mailbox_outbox(deal_id)`, `people_search_request_companies(company_id)`, `company_offers(company_id)`. Without the first three every contact deleted read three whole tables (measured on a copy: 5.4 ms a contact at 14,000 rows, 467 ms at 1,000,000). Not concurrent: writes to a table wait while its index is built and until the migration commits. At 1,000,000 rows a table (4 cores, fsync off): 0.10, 0.31, 0.41 (0.51 when every row has a contact) and 0.45 seconds for the four that have rows; the whole migration 2.3 seconds. Companies and contacts are not locked. `engine_actions(contact_id)` is the new engine's and has none yet.
+- `crm_undo_import(org, import, limit)`: parts of up to 400 records, at most about 3 seconds and `limit` records a call, then `{..., done: false, left}`; call again until `done`. Status `undoing` in between (new in `crm_imports.status`): not `done`, not restartable, ended also after the window. `crm_continue_undos()` (pg_cron `sellton-crm-undos`, every minute) goes on with an undo nobody called for a minute.
+- `crm_import_deals`: more keys of a row, `row`, `occurrence`, `sellton_id`; `crm_imports.file_sha256`. A row is not made again when (1) its key is known: its own id (`x:<id>`, the column `deal_id`) is the same in every file; (2) `sellton_id` is a deal of the workspace; (3) an earlier import of the same bytes made this row's deal and it is still there; these answer `deal_already_there`. (4) A closed row with a close date: a closed deal of the same company, main person, name (letters and outer spaces aside), pipeline, won or lost and UTC day; the n-th equal row of a file (`occurrence`) stands for the n-th such deal: `closed_deal_exists`. Two sales in two months, or two equal rows of one file, are both made, once. A closed row without a close date and without an id, in another file, cannot be told apart and is made; the app's preview counts these.
+
 ## 10. Hooks between lanes (plan 10.1)
 | Hook | From | To | Shape |
 |---|---|---|---|
@@ -777,6 +784,7 @@ Customer words (COPY.md), the model prompts (template files), secrets (server en
 | 510 | app fixes | sign-in states, the limit of unread deliveries, closing a connection, maps and pairs saved whole (9.13) |
 | 515 | CSV fixes | a failed import, its restart and undo, file links of deleted records (9.14) |
 | 517 | imported companies | `crm_restore_imported_companies` (9.15) |
+| 518 | CSV fixes | the undo at any size, indexes for deletes, closed deals once (9.16) |
 | 509 to 519 | spare (DB) | lane DB's range from 2026-12-02 (main session); 480 to 499 stay lane I's |
 | 512 | lane C, C1 | `move_crm_deal_to_pipeline`, `crm_open_deal_links`, `crm_linked_to_connection` (5.9) |
 | 513 | lane C, C2 and C3 | `pipelines.mode`, the follow-up start, the needs-attention list (6.6) |
