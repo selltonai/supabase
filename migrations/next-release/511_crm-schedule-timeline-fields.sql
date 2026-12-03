@@ -694,13 +694,13 @@ BEGIN
   -- closes the connection is waited for here, with nothing in the hand, or waits for the end of this
   PERFORM 1 FROM public.crm_connections c WHERE c.id = p_connection_id FOR KEY SHARE;
   PERFORM 1 FROM public.companies c WHERE c.organization_id = p_organization_id AND c.id IN (
-    SELECT NULLIF(v, '')::uuid FROM jsonb_array_elements(p_rows) e, unnest(ARRAY[e->>'company_id', e->'task'->>'company_id']) v WHERE v ~ '^[0-9a-fA-F-]{36}$')
+    SELECT CASE WHEN v ~ '^[0-9a-fA-F]{8}(-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}$' THEN v::uuid END FROM jsonb_array_elements(p_rows) e, unnest(ARRAY[e->>'company_id', e->'task'->>'company_id']) v)
     ORDER BY c.id FOR KEY SHARE;
   PERFORM 1 FROM public.contacts c WHERE c.organization_id = p_organization_id AND c.id IN (
-    SELECT NULLIF(v, '')::uuid FROM jsonb_array_elements(p_rows) e, unnest(ARRAY[e->>'contact_id', e->'task'->>'contact_id']) v WHERE v ~ '^[0-9a-fA-F-]{36}$')
+    SELECT CASE WHEN v ~ '^[0-9a-fA-F]{8}(-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}$' THEN v::uuid END FROM jsonb_array_elements(p_rows) e, unnest(ARRAY[e->>'contact_id', e->'task'->>'contact_id']) v)
     ORDER BY c.id FOR KEY SHARE;
   PERFORM 1 FROM public.deals c WHERE c.organization_id = p_organization_id AND c.id IN (
-    SELECT NULLIF(v, '')::uuid FROM jsonb_array_elements(p_rows) e, unnest(ARRAY[e->>'deal_id']) v WHERE v ~ '^[0-9a-fA-F-]{36}$')
+    SELECT CASE WHEN v ~ '^[0-9a-fA-F]{8}(-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}$' THEN v::uuid END FROM jsonb_array_elements(p_rows) e, unnest(ARRAY[e->>'deal_id']) v)
     ORDER BY c.id FOR KEY SHARE;
   PERFORM public.crm_timeline_catch_up(p_connection_id);
   SELECT * INTO v_conn FROM public.crm_connections c WHERE c.id = p_connection_id;

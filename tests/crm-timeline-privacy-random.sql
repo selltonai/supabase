@@ -107,7 +107,7 @@ BEGIN
       ended := (SELECT status = 'disconnected' FROM crm_connections WHERE id = c);
       CASE what
         WHEN 'write' THEN IF NOT ended THEN PERFORM pg_temp.put(i.object, i.key, i.names, i.task); END IF;
-        WHEN 'old choice' THEN IF NOT ended THEN PERFORM pg_temp.put(i.object, i.key, i.names, i.task, '{"pull_filter_remote_id": "old"}'); END IF;
+        WHEN 'old choice' THEN IF NOT ended THEN PERFORM pg_temp.put(i.object, i.key, i.names, i.task, '{"pull_filter_remote_id": "old"}'); END IF; begun := NULL;   -- the choice was changed since
         WHEN 'held back' THEN IF NOT ended THEN PERFORM * FROM crm_sync_timeline('tp-a', c, i.object, jsonb_build_array(jsonb_build_object('key', i.key, 'names', to_jsonb(i.names), 'remove', true, 'ask', true)), '{}'); END IF;
         WHEN 'hide' THEN UPDATE crm_external_ids SET remote_deleted_at = CASE WHEN remote_deleted_at IS NULL THEN now() END WHERE connection_id = c AND object = w.kind AND remote_id = w.n::text;
         WHEN 'leave' THEN PERFORM crm_leave_out_links('tp-a', c, w.kind, ARRAY[w.n::text]);
