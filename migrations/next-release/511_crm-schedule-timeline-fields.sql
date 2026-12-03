@@ -22,7 +22,7 @@
 --            timeline.py, resolver.py, push.py, store.py) calls the functions with the service role. The app shows the timeline
 --            rows as they are; the task type crm_task needs its own card there (read and complete only, D19): no task of it is
 --            made until an admin turns pull_activity_tasks on. Applied before that code, 511 starts nothing.
--- Contract:  Five tables, three columns, one enum value, seventeen functions and five trigger functions; triggers on crm_sync_records (one),
+-- Contract:  Five tables, three columns, one enum value, eighteen functions and five trigger functions; triggers on crm_sync_records (one),
 --            crm_external_ids (three) and crm_connections (two). Replaced: 508 crm_connection_admin_keys (one key more). docs/CONTRACT_CRM.md 9.16.
 -- Depends:   480, 481, 482, 501, 502, 503, 505, 508. It comes after 506 to 510; the one column of theirs it reads
 --            (crm_external_ids.remote_read_at, 506) is added here too when it is not there.
@@ -339,7 +339,7 @@ BEGIN
          AND x.created_at < v_run.started_at) q;
   v_missing := COALESCE(cardinality(v_links), 0);
   IF v_timeline THEN   -- what this list holds was not missed, and is asked for again where that was given up
-    UPDATE public.crm_timeline_items i SET missed_run_id = NULL, tries = CASE WHEN i.ask THEN 0 ELSE i.tries END
+    UPDATE public.crm_timeline_items i SET missed_run_id = NULL, tries = CASE WHEN i.ask THEN 0 ELSE i.tries END, asked_at = NULL
      WHERE i.connection_id = p_connection_id AND i.object = p_object AND (i.missed_run_id IS NOT NULL OR (i.ask AND i.tries > 0))
        AND EXISTS (SELECT 1 FROM public.crm_reconcile_seen n WHERE n.run_id = p_run_id AND n.object = p_object AND n.remote_id = i.remote_id);
   END IF;
@@ -406,11 +406,16 @@ CREATE TABLE IF NOT EXISTS public.crm_timeline_items (
   tries           integer NOT NULL DEFAULT 0,
   missed_run_id   uuid,
   kept            boolean NOT NULL DEFAULT false,
+  synced          jsonb,
+  words_off       boolean NOT NULL DEFAULT false,
+  asked_at        timestamptz,
   updated_at      timestamptz NOT NULL DEFAULT now(),
   PRIMARY KEY (connection_id, object, remote_id)
 );
 COMMENT ON COLUMN public.crm_timeline_items.kept IS
   'Taken off because of a choice or the end of the connection; its task, which a person finished or edited, stayed as it was.';
+COMMENT ON COLUMN public.crm_timeline_items.synced IS
+  'Hashes of what the sync last wrote of its task''s title, description and due date (crm_task_words): here and not at the task, whose data others write whole.';
 COMMENT ON COLUMN public.crm_timeline_items.missed_run_id IS
   'The last weekly reconcile whose list did not hold it: missing in the next one too, it is gone there.';
 CREATE INDEX IF NOT EXISTS idx_crm_timeline_items_ask ON public.crm_timeline_items (connection_id, object, updated_at) WHERE ask;
@@ -436,8 +441,8 @@ LANGUAGE sql
 SET search_path = public, pg_temp
 AS $$ SELECT pg_advisory_xact_lock(hashtextextended('crm_timeline:' || p_connection_id::text, 511)) $$;
 
--- What a person's own delete found the lock taken for: it never waits for it. Taken off by whoever comes next, at the latest by the
--- purge's call (every ten minutes).
+-- What a person's own delete found the lock taken for: it never waits for it. Taken off by whoever comes next, at the latest by
+-- crm_timeline_run_due (every minute).
 CREATE TABLE IF NOT EXISTS public.crm_timeline_due (
   connection_id uuid NOT NULL REFERENCES public.crm_connections(id) ON DELETE CASCADE,
   named         text NOT NULL,
@@ -459,7 +464,7 @@ AS $$
                             'pull_private_records', p_settings->'pull_private_records')
 $$;
 
--- What the sync last wrote of a task's words (metadata.synced): a field that is not this any more is a person's.
+-- What the sync last wrote of a task's words (crm_timeline_items.synced): a field that is not this any more is a person's.
 CREATE OR REPLACE FUNCTION public.crm_task_words(p_title text, p_description text, p_due_date timestamptz)
 RETURNS jsonb
 LANGUAGE sql
@@ -471,9 +476,9 @@ AS $$
 $$;
 
 -- The one place where what is shown is taken off: of the items that name one of p_named (NULL: of all of the connection), or of
--- these p_remote_ids of p_object. Rows are deleted, an open task is cancelled, what the sync wrote of a task goes (its title, description
--- and due date while they are what it last wrote, what it is about and the data), what a person typed there stays and a finished task
--- stays finished; the hash of the link is cleared, so its next read writes it anew. p_ask: they are read again by id. p_keep (a choice,
+-- these p_remote_ids of p_object. Rows are deleted, an open task is cancelled, a finished one stays finished, and title, description,
+-- due date, contact, company and data of both go, also what a person typed (v_typed_stays); the hash of the link is cleared, so its next
+-- read writes it anew. p_ask: they are read again by id. p_keep (a choice,
 -- the end of the connection: the records themselves are what they were): a task a person finished or edited stays exactly as it is.
 CREATE OR REPLACE FUNCTION public.crm_timeline_take_off(
   p_connection_id uuid,
@@ -494,11 +499,13 @@ DECLARE
   v_objects text[];
   v_ids text[];
   v_old_suppress text := current_setting('app.crm_suppress_notifications', true);
+  -- Asked of Borce, 2026-12-03: when the record itself may not be seen, does what a person typed in its task stay? true: it does.
+  v_typed_stays constant boolean := false;
 BEGIN
   PERFORM public.crm_timeline_lock(p_connection_id);
   IF p_remote_ids IS NOT NULL THEN
     WITH done AS (
-      UPDATE public.crm_timeline_items i SET shown = false, ask = p_ask, tries = CASE WHEN p_ask OR i.shown THEN 0 ELSE i.tries END, kept = i.kept AND p_keep, updated_at = now()
+      UPDATE public.crm_timeline_items i SET shown = false, ask = p_ask, asked_at = CASE WHEN NOT p_ask THEN i.asked_at END, tries = CASE WHEN p_ask OR i.shown THEN 0 ELSE i.tries END, kept = i.kept AND p_keep, updated_at = now()
        WHERE i.connection_id = p_connection_id AND i.object = p_object AND i.remote_id = ANY (p_remote_ids)
          AND (i.shown OR i.ask <> p_ask OR (p_ask AND i.tries > 0) OR (i.kept AND NOT p_keep))
       RETURNING i.object, i.remote_id
@@ -506,7 +513,7 @@ BEGIN
     SELECT array_agg(d.object), array_agg(d.remote_id) INTO v_objects, v_ids FROM done d;
   ELSIF p_named IS NOT NULL THEN
     WITH done AS (
-      UPDATE public.crm_timeline_items i SET shown = false, ask = p_ask, tries = CASE WHEN p_ask OR i.shown THEN 0 ELSE i.tries END, kept = i.kept AND p_keep, updated_at = now()
+      UPDATE public.crm_timeline_items i SET shown = false, ask = p_ask, asked_at = CASE WHEN NOT p_ask THEN i.asked_at END, tries = CASE WHEN p_ask OR i.shown THEN 0 ELSE i.tries END, kept = i.kept AND p_keep, updated_at = now()
         FROM (SELECT DISTINCT m.object, m.remote_id FROM public.crm_timeline_names m
                WHERE m.connection_id = p_connection_id AND m.named = ANY (p_named)) n
        WHERE i.connection_id = p_connection_id AND i.object = n.object AND i.remote_id = n.remote_id
@@ -516,7 +523,7 @@ BEGIN
     SELECT array_agg(d.object), array_agg(d.remote_id) INTO v_objects, v_ids FROM done d;
   ELSE
     WITH done AS (
-      UPDATE public.crm_timeline_items i SET shown = false, ask = p_ask, tries = CASE WHEN p_ask OR i.shown THEN 0 ELSE i.tries END, kept = i.kept AND p_keep, updated_at = now()
+      UPDATE public.crm_timeline_items i SET shown = false, ask = p_ask, asked_at = CASE WHEN NOT p_ask THEN i.asked_at END, tries = CASE WHEN p_ask OR i.shown THEN 0 ELSE i.tries END, kept = i.kept AND p_keep, updated_at = now()
        WHERE i.connection_id = p_connection_id
          AND (i.shown OR i.ask <> p_ask OR (p_ask AND i.tries > 0) OR (i.kept AND NOT p_keep))
       RETURNING i.object, i.remote_id
@@ -541,31 +548,35 @@ BEGIN
   ), x3 AS (DELETE FROM public.company_activities a USING ids q WHERE a.id = q.company AND a.organization_id = q.organization_id
   ), was AS (
     SELECT k.id, q.remote_id, k.status IN ('pending', 'in_progress', 'scheduled', 'in_review') AS is_open,
-           k.metadata->'synced'->>'title' IS NOT DISTINCT FROM w.now->>'title' OR k.metadata->'synced' IS NULL AS title_ours,
-           k.metadata->'synced'->>'description' IS NOT DISTINCT FROM w.now->>'description' OR k.metadata->'synced' IS NULL AS description_ours,
-           k.metadata->'synced'->>'due_date' IS NOT DISTINCT FROM w.now->>'due_date' OR k.metadata->'synced' IS NULL AS due_ours,
-           (k.metadata->'synced' IS DISTINCT FROM w.now                                               -- edited, or not known
+           NOT v_typed_stays OR i.synced IS NULL OR i.synced->>'title' = w.now->>'title' AS title_goes,
+           NOT v_typed_stays OR i.synced IS NULL OR i.synced->>'description' = w.now->>'description' AS description_goes,
+           NOT v_typed_stays OR i.synced IS NULL OR i.synced->>'due_date' = w.now->>'due_date' AS due_goes,
+           (i.synced IS DISTINCT FROM w.now                                                           -- edited, or not known
             OR (k.status NOT IN ('pending', 'in_progress', 'scheduled', 'in_review') AND COALESCE(k.metadata->>'closed_by_sync', '') <> 'true')) AS persons
       FROM ids q JOIN public.tasks k ON k.id = q.task AND k.organization_id = q.organization_id AND q.object = 'activity'
+      JOIN public.crm_timeline_items i ON i.connection_id = p_connection_id AND i.object = q.object AND i.remote_id = q.remote_id
      CROSS JOIN LATERAL (SELECT public.crm_task_words(k.title, k.description, k.due_date) AS now) w
   ), x4 AS (
     UPDATE public.tasks k
        SET status = CASE WHEN o.is_open THEN 'cancelled'::public.task_status ELSE k.status END,
-           title = CASE WHEN o.title_ours THEN v_title ELSE k.title END,
-           description = CASE WHEN o.description_ours THEN NULL ELSE k.description END,
-           due_date = CASE WHEN o.due_ours THEN NULL ELSE k.due_date END,
+           title = CASE WHEN o.title_goes THEN v_title ELSE k.title END,
+           description = CASE WHEN o.description_goes THEN NULL ELSE k.description END,
+           due_date = CASE WHEN o.due_goes THEN NULL ELSE k.due_date END,
            contact_id = NULL, company_id = NULL, updated_at = now(),
            metadata = (k.metadata - ARRAY['crm_deal_id', 'owner', 'url', 'due_date', 'kind', 'remote_kind'])
                       || CASE WHEN o.is_open THEN '{"closed_by_sync": true}'::jsonb ELSE '{}'::jsonb END
-                      || jsonb_build_object('words_off', true, 'synced', jsonb_build_object(
-                           'title', CASE WHEN o.title_ours THEN e.now->>'title' ELSE k.metadata->'synced'->>'title' END,
-                           'description', CASE WHEN o.description_ours THEN e.now->>'description' ELSE k.metadata->'synced'->>'description' END,
-                           'due_date', CASE WHEN o.due_ours THEN e.now->>'due_date' ELSE k.metadata->'synced'->>'due_date' END))
-      FROM was o CROSS JOIN (SELECT public.crm_task_words(v_title, NULL, NULL) AS now) e
+      FROM was o
      WHERE k.id = o.id AND NOT (p_keep AND o.persons)
   ), x6 AS (
-    UPDATE public.crm_timeline_items i SET kept = true FROM was o
-     WHERE p_keep AND o.persons AND i.connection_id = p_connection_id AND i.object = 'activity' AND i.remote_id = o.remote_id AND NOT i.kept
+    UPDATE public.crm_timeline_items i
+       SET kept = p_keep AND o.persons,
+           words_off = i.words_off OR NOT (p_keep AND o.persons),
+           synced = CASE WHEN p_keep AND o.persons THEN i.synced ELSE jsonb_build_object(
+                      'title', CASE WHEN o.title_goes THEN e.now ELSE i.synced END->>'title',
+                      'description', CASE WHEN o.description_goes THEN e.now ELSE i.synced END->>'description',
+                      'due_date', CASE WHEN o.due_goes THEN e.now ELSE i.synced END->>'due_date') END
+      FROM was o CROSS JOIN (SELECT public.crm_task_words(v_title, NULL, NULL) AS now) e
+     WHERE i.connection_id = p_connection_id AND i.object = 'activity' AND i.remote_id = o.remote_id
   ), x5 AS (
     UPDATE public.crm_external_ids x SET field_hash = NULL
       FROM ids q WHERE x.connection_id = p_connection_id AND x.object = q.object AND x.remote_id = q.remote_id
@@ -596,7 +607,31 @@ BEGIN
 END;
 $$;
 
--- To be read again by id, at most p_limit, the longest waiting first; each until it was answered five times.
+-- The queue of every connection (pg_cron, every minute), in the order of their ids; one that fails or is held keeps its part.
+CREATE OR REPLACE FUNCTION public.crm_timeline_run_due()
+RETURNS integer
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = public, pg_temp
+SET lock_timeout = '5s'
+AS $$
+DECLARE
+  v_id uuid;
+  v_count integer := 0;
+BEGIN
+  FOR v_id IN SELECT DISTINCT q.connection_id FROM public.crm_timeline_due q ORDER BY 1 LOOP
+    BEGIN
+      v_count := v_count + public.crm_timeline_catch_up(v_id);
+    EXCEPTION WHEN OTHERS THEN
+      RAISE WARNING 'crm_timeline_run_due: connection % not caught up: %', v_id, SQLSTATE;
+    END;
+  END LOOP;
+  RETURN v_count;
+END;
+$$;
+
+-- To be read again by id, at most p_limit, the longest waiting first; each until it was answered five times. A question is taken until it
+-- is answered or put back; one that was not within half an hour (its worker died) is asked again, and that was a try.
 CREATE OR REPLACE FUNCTION public.crm_timeline_asked(
   p_organization_id text,
   p_connection_id   uuid,
@@ -610,21 +645,31 @@ AS $$
 BEGIN
   PERFORM public.crm_connection_of(p_organization_id, p_connection_id);
   PERFORM public.crm_timeline_catch_up(p_connection_id);
+  UPDATE public.crm_timeline_items i SET tries = i.tries + 1, asked_at = NULL
+   WHERE i.connection_id = p_connection_id AND i.object = p_object AND i.ask AND i.asked_at < clock_timestamp() - interval '30 minutes';
   RETURN QUERY
-  SELECT q.remote_id FROM public.crm_timeline_items q
-   WHERE q.connection_id = p_connection_id AND q.organization_id = p_organization_id AND q.object = p_object AND q.ask AND q.tries < 5
-   ORDER BY q.updated_at, q.remote_id LIMIT LEAST(GREATEST(COALESCE(p_limit, 200), 1), 1000);
+  WITH next AS (
+    SELECT q.object, q.remote_id, q.updated_at FROM public.crm_timeline_items q
+     WHERE q.connection_id = p_connection_id AND q.organization_id = p_organization_id AND q.object = p_object AND q.ask AND q.tries < 5
+       AND q.asked_at IS NULL
+     ORDER BY q.updated_at, q.remote_id LIMIT LEAST(GREATEST(COALESCE(p_limit, 200), 1), 1000)
+  ), taken AS (
+    UPDATE public.crm_timeline_items i SET asked_at = clock_timestamp() FROM next n
+     WHERE i.connection_id = p_connection_id AND i.object = n.object AND i.remote_id = n.remote_id
+  )
+  SELECT n.remote_id FROM next n ORDER BY n.updated_at, n.remote_id;
 END;
 $$;
 
 -- What became of the question: p_answered were read or refused for good (one try each), p_failed met a fault of the remote (no try, but
--- they come after the others); the rest was not asked and stays where it is.
+-- they come after the others); p_back was not asked and is put back where it was.
 CREATE OR REPLACE FUNCTION public.crm_timeline_answered(
   p_organization_id text,
   p_connection_id   uuid,
   p_object          text,
   p_answered        text[],
-  p_failed          text[]
+  p_failed          text[],
+  p_back            text[] DEFAULT '{}'
 ) RETURNS integer
 LANGUAGE plpgsql
 SECURITY DEFINER
@@ -634,12 +679,13 @@ DECLARE
   v_count integer;
 BEGIN
   PERFORM public.crm_connection_of(p_organization_id, p_connection_id);
-  IF COALESCE(cardinality(p_answered), 0) + COALESCE(cardinality(p_failed), 0) > 1000 THEN
+  IF COALESCE(cardinality(p_answered), 0) + COALESCE(cardinality(p_failed), 0) + COALESCE(cardinality(p_back), 0) > 1000 THEN
     RAISE EXCEPTION 'crm_timeline_answered: at most 1000 ids' USING ERRCODE = '22023';
   END IF;
   UPDATE public.crm_timeline_items i
-     SET tries = i.tries + CASE WHEN i.remote_id = ANY (p_answered) THEN 1 ELSE 0 END, updated_at = clock_timestamp()
-   WHERE i.connection_id = p_connection_id AND i.object = p_object AND i.remote_id = ANY (p_answered || p_failed);
+     SET tries = i.tries + CASE WHEN i.remote_id = ANY (p_answered) THEN 1 ELSE 0 END, asked_at = NULL,
+         updated_at = CASE WHEN i.remote_id = ANY (p_back) THEN i.updated_at ELSE clock_timestamp() END
+   WHERE i.connection_id = p_connection_id AND i.object = p_object AND i.remote_id = ANY (p_answered || p_failed || p_back);
   GET DIAGNOSTICS v_count = ROW_COUNT;
   RETURN v_count;
 END;
@@ -676,7 +722,7 @@ DECLARE
   v_old_suppress text := current_setting('app.crm_suppress_notifications', true);
   r jsonb;
   t jsonb;
-  v_names text[]; v_all boolean; v_other boolean; v_keep boolean;
+  v_names text[]; v_all boolean; v_other boolean; v_keep boolean; v_synced jsonb; v_words jsonb; v_off boolean;
   v_key text; v_deal uuid; v_contact uuid; v_company uuid; v_task uuid; v_first uuid; v_count integer; v_n integer;
   v_at timestamptz; v_title text; v_content text; v_author text; v_keeper text; v_meta jsonb; v_removed boolean; v_done boolean;
   v_state text; v_detail text;
@@ -714,6 +760,9 @@ BEGIN
         RAISE EXCEPTION 'no key' USING ERRCODE = '22023';
       END IF;
       v_removed := COALESCE((r->>'remove')::boolean, false);
+      v_synced := NULL; v_off := NULL; v_words := NULL;
+      SELECT i.synced, i.words_off INTO v_synced, v_off FROM public.crm_timeline_items i
+       WHERE i.connection_id = p_connection_id AND i.object = p_object AND i.remote_id = v_key;
       v_names := CASE WHEN jsonb_typeof(r->'names') = 'array' THEN ARRAY(SELECT DISTINCT jsonb_array_elements_text(r->'names')) END;
       IF NOT v_removed AND COALESCE(cardinality(v_names), 0) = 0 THEN
         RAISE EXCEPTION 'no names' USING ERRCODE = '22023', DETAIL = 'no_names';
@@ -840,22 +889,26 @@ BEGIN
                   (SELECT c.id FROM public.companies c WHERE c.id = NULLIF(t->>'company_id', '')::uuid AND c.organization_id = p_organization_id),
                   v_keeper,
                   v_meta || jsonb_build_object('no_draft', true, 'remote_done', false)
-                         || CASE WHEN NULLIF(t->>'deal_id', '') IS NULL THEN '{}'::jsonb ELSE jsonb_build_object('crm_deal_id', t->>'deal_id') END
-                         || jsonb_build_object('synced', public.crm_task_words(left(COALESCE(NULLIF(btrim(t->>'title'), ''), 'Task'), 255),
-                              left(t->>'description', 20000), NULLIF(t->>'due_at', '')::timestamptz)),
+                         || CASE WHEN NULLIF(t->>'deal_id', '') IS NULL THEN '{}'::jsonb ELSE jsonb_build_object('crm_deal_id', t->>'deal_id') END,
                   now())
           -- what a person typed there stays
           ON CONFLICT (id) DO UPDATE SET
-                 title = CASE WHEN COALESCE(k.metadata->'synced'->>'title', md5(COALESCE(k.title, ''))) = md5(COALESCE(k.title, '')) THEN EXCLUDED.title ELSE k.title END,
-                 description = CASE WHEN COALESCE(k.metadata->'synced'->>'description', md5(COALESCE(k.description, ''))) = md5(COALESCE(k.description, ''))
+                 title = CASE WHEN v_synced IS NULL OR v_synced->>'title' = md5(COALESCE(k.title, '')) THEN EXCLUDED.title ELSE k.title END,
+                 description = CASE WHEN v_synced IS NULL OR v_synced->>'description' = md5(COALESCE(k.description, ''))
                                     THEN EXCLUDED.description ELSE k.description END,
-                 due_date = CASE WHEN COALESCE(k.metadata->'synced'->>'due_date', '') IN ('', public.crm_task_words(NULL, NULL, k.due_date)->>'due_date')
+                 due_date = CASE WHEN v_synced IS NULL OR v_synced->>'due_date' = public.crm_task_words(NULL, NULL, k.due_date)->>'due_date'
                                  THEN EXCLUDED.due_date ELSE k.due_date END,
                  contact_id = EXCLUDED.contact_id, company_id = EXCLUDED.company_id,
                  assigned_to_user_id = EXCLUDED.assigned_to_user_id, metadata = EXCLUDED.metadata, updated_at = now(),
                  status = CASE WHEN k.status = 'cancelled' THEN 'pending'::public.task_status ELSE k.status END
            WHERE k.organization_id = p_organization_id AND (k.status IN ('pending', 'in_progress', 'scheduled', 'in_review')
                  OR (k.status = 'cancelled' AND k.metadata->>'closed_by_sync' = 'true'));
+          GET DIAGNOSTICS v_n = ROW_COUNT;
+          IF v_n > 0 THEN
+            v_off := false;
+            v_words := public.crm_task_words(left(COALESCE(NULLIF(btrim(t->>'title'), ''), 'Task'), 255), left(t->>'description', 20000),
+                                             NULLIF(t->>'due_at', '')::timestamptz);
+          END IF;
         ELSIF t IS NOT NULL THEN
           -- done there, or nobody here keeps it any more
           UPDATE public.tasks k
@@ -866,20 +919,20 @@ BEGIN
              AND k.status IN ('pending', 'in_progress', 'scheduled', 'in_review');
         END IF;
         -- one that was finished and then taken off has the words of the sync again
-        UPDATE public.tasks k
-           SET title = CASE WHEN k.metadata->'synced'->>'title' = md5(COALESCE(k.title, '')) THEN left(btrim(t->>'title'), 255) ELSE k.title END,
-               description = CASE WHEN k.metadata->'synced'->>'description' = md5(COALESCE(k.description, '')) THEN left(t->>'description', 20000) ELSE k.description END,
-               due_date = CASE WHEN k.metadata->'synced'->>'due_date' = public.crm_task_words(NULL, NULL, k.due_date)->>'due_date'
-                               THEN NULLIF(t->>'due_at', '')::timestamptz ELSE k.due_date END,
-               contact_id = (SELECT c.id FROM public.contacts c WHERE c.id = NULLIF(t->>'contact_id', '')::uuid AND c.organization_id = p_organization_id),
-               company_id = (SELECT c.id FROM public.companies c WHERE c.id = NULLIF(t->>'company_id', '')::uuid AND c.organization_id = p_organization_id),
-               metadata = (k.metadata - 'words_off')
-                          || CASE WHEN NULLIF(t->>'deal_id', '') IS NULL THEN '{}'::jsonb ELSE jsonb_build_object('crm_deal_id', t->>'deal_id') END
-                          || jsonb_build_object('synced', public.crm_task_words(left(btrim(t->>'title'), 255), left(t->>'description', 20000),
-                               NULLIF(t->>'due_at', '')::timestamptz)),
-               updated_at = now()
-         WHERE NOT v_removed AND k.id = v_task AND k.organization_id = p_organization_id AND k.metadata->>'words_off' = 'true'
-           AND NULLIF(btrim(t->>'title'), '') IS NOT NULL;
+        IF NOT v_removed AND v_off AND NULLIF(btrim(t->>'title'), '') IS NOT NULL THEN
+          UPDATE public.tasks k
+             SET title = CASE WHEN v_synced->>'title' = md5(COALESCE(k.title, '')) THEN left(btrim(t->>'title'), 255) ELSE k.title END,
+                 description = CASE WHEN v_synced->>'description' = md5(COALESCE(k.description, '')) THEN left(t->>'description', 20000) ELSE k.description END,
+                 due_date = CASE WHEN v_synced->>'due_date' = public.crm_task_words(NULL, NULL, k.due_date)->>'due_date'
+                                 THEN NULLIF(t->>'due_at', '')::timestamptz ELSE k.due_date END,
+                 contact_id = (SELECT c.id FROM public.contacts c WHERE c.id = NULLIF(t->>'contact_id', '')::uuid AND c.organization_id = p_organization_id),
+                 company_id = (SELECT c.id FROM public.companies c WHERE c.id = NULLIF(t->>'company_id', '')::uuid AND c.organization_id = p_organization_id),
+                 metadata = k.metadata || CASE WHEN NULLIF(t->>'deal_id', '') IS NULL THEN '{}'::jsonb ELSE jsonb_build_object('crm_deal_id', t->>'deal_id') END,
+                 updated_at = now()
+           WHERE k.id = v_task AND k.organization_id = p_organization_id;
+          v_off := false;
+          v_words := public.crm_task_words(left(btrim(t->>'title'), 255), left(t->>'description', 20000), NULLIF(t->>'due_at', '')::timestamptz);
+        END IF;
         IF v_done THEN   -- also one a person completed here: it is known there
           UPDATE public.tasks k SET metadata = k.metadata || jsonb_build_object('remote_done', true)
            WHERE k.id = v_task AND k.organization_id = p_organization_id AND COALESCE(k.metadata->>'remote_done', '') <> 'true';
@@ -890,7 +943,8 @@ BEGIN
       key := v_key; sellton_id := COALESCE(v_task, v_first); task_id := v_task; written := v_count;
       skip_reason := CASE WHEN NOT v_removed AND COALESCE(v_task, v_first) IS NULL THEN 'not_stored' END;
       IF NOT v_removed THEN
-        UPDATE public.crm_timeline_items i SET shown = skip_reason IS NULL, kept = i.kept AND skip_reason IS NOT NULL, tries = CASE WHEN skip_reason IS NULL THEN 0 ELSE i.tries END,
+        UPDATE public.crm_timeline_items i SET shown = skip_reason IS NULL, kept = i.kept AND skip_reason IS NOT NULL,
+               synced = COALESCE(v_words, i.synced), words_off = COALESCE(v_off, i.words_off), tries = CASE WHEN skip_reason IS NULL THEN 0 ELSE i.tries END,
                ask = skip_reason IS NOT NULL
          WHERE i.connection_id = p_connection_id AND i.object = p_object AND i.remote_id = v_key;
       END IF;
@@ -987,8 +1041,11 @@ DECLARE
 BEGIN
   IF TG_OP = 'DELETE' THEN x := OLD; ELSE x := NEW; END IF;
   v_moved := TG_OP = 'UPDATE' AND NEW.sellton_id IS DISTINCT FROM OLD.sellton_id;
-  IF TG_OP = 'DELETE' OR v_moved OR (TG_OP = 'UPDATE' AND NEW.tombstoned_at IS DISTINCT FROM OLD.tombstoned_at) THEN
-    -- a person's delete or merge in Sellton: it holds what others may wait for, so it never waits here
+  IF TG_OP = 'DELETE' OR ((v_moved OR (TG_OP = 'UPDATE' AND NEW.tombstoned_at IS DISTINCT FROM OLD.tombstoned_at))
+                          AND NOT (NEW.private_remote_at IS NOT NULL AND OLD.private_remote_at IS NULL)
+                          AND NOT (NEW.remote_deleted_at IS NOT NULL AND OLD.remote_deleted_at IS NULL)) THEN
+    -- a person's delete or merge in Sellton: it holds what others may wait for, so it never waits here. One that is newly private or
+    -- deleted there always does.
     IF NOT pg_try_advisory_xact_lock(hashtextextended('crm_timeline:' || x.connection_id::text, 511)) THEN
       INSERT INTO public.crm_timeline_due (connection_id, named)
       SELECT c.id, x.object || ':' || x.remote_id FROM public.crm_connections c WHERE c.id = x.connection_id
@@ -1015,7 +1072,7 @@ BEGIN
   IF v_moved THEN
     PERFORM public.crm_timeline_take_off(x.connection_id, ARRAY[x.object || ':' || x.remote_id], NULL, NULL, true);
   END IF;
-  UPDATE public.crm_timeline_items i SET ask = true, tries = 0, updated_at = now()
+  UPDATE public.crm_timeline_items i SET ask = true, tries = 0, asked_at = NULL, updated_at = now()
     FROM public.crm_timeline_names n
    WHERE n.connection_id = x.connection_id AND n.named = x.object || ':' || x.remote_id
      AND i.connection_id = n.connection_id AND i.object = n.object AND i.remote_id = n.remote_id AND NOT i.shown
@@ -1231,7 +1288,6 @@ BEGIN
     SELECT q.ctid FROM public.crm_sync_runs w JOIN public.crm_reconcile_seen q ON q.run_id = w.id
      WHERE w.mode = 'reconcile' AND w.status <> 'running' AND w.finished_at < p_now - interval '1 day'
      LIMIT LEAST(GREATEST(COALESCE(p_batch, 20000), 1), 100000)));
-  PERFORM public.crm_timeline_catch_up(d.connection_id) FROM (SELECT DISTINCT q.connection_id FROM public.crm_timeline_due q ORDER BY 1) d;
   RETURN v_count;
 END;
 $$;
@@ -1262,8 +1318,9 @@ BEGIN
     'public.crm_timeline_choice(jsonb)',
     'public.crm_timeline_take_off(uuid, text[], text, text[], boolean, boolean)',
     'public.crm_timeline_asked(text, uuid, text, integer)',
-    'public.crm_timeline_answered(text, uuid, text, text[], text[])',
+    'public.crm_timeline_answered(text, uuid, text, text[], text[], text[])',
     'public.crm_timeline_catch_up(uuid)',
+    'public.crm_timeline_run_due()',
     'public.crm_timeline_stamp_choice()',
     'public.crm_timeline_follow_link()',
     'public.crm_timeline_follow_connection()',
@@ -1285,13 +1342,17 @@ DO $do$
 BEGIN
   -- the cron of crm_schedule_due is 514's, once the code that can run its jobs is deployed
   IF to_regnamespace('cron') IS NULL THEN
-    RAISE NOTICE '511: pg_cron is not installed here; the purge of kept fields is not scheduled';
+    RAISE NOTICE '511: pg_cron is not installed here; the purge of kept fields and the queue of the timelines are not scheduled';
     RETURN;
   END IF;
   IF EXISTS (SELECT 1 FROM cron.job WHERE jobname = 'sellton-crm-remote-fields-purge') THEN
     PERFORM cron.unschedule('sellton-crm-remote-fields-purge');
   END IF;
   PERFORM cron.schedule('sellton-crm-remote-fields-purge', '4-59/10 * * * *', $cron$SELECT public.purge_crm_remote_fields();$cron$);
+  IF EXISTS (SELECT 1 FROM cron.job WHERE jobname = 'sellton-crm-timeline-due') THEN
+    PERFORM cron.unschedule('sellton-crm-timeline-due');
+  END IF;
+  PERFORM cron.schedule('sellton-crm-timeline-due', '* * * * *', $cron$SELECT public.crm_timeline_run_due();$cron$);
 END;
 $do$;
 

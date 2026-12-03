@@ -62,9 +62,12 @@ CREATE FUNCTION pg_temp.words(p_object text, p_key text) RETURNS integer LANGUAG
         + (SELECT count(*) FROM crm_timeline_items x WHERE x::text LIKE '%words-%')
         + (SELECT count(*) FROM crm_timeline_names x WHERE x::text LIKE '%words-%'))::int
 $$;
-CREATE FUNCTION pg_temp.asked(p_object text) RETURNS text LANGUAGE sql AS $$
-  SELECT COALESCE(string_agg(q, ',' ORDER BY q), '') FROM crm_timeline_asked('tp-a', pg_temp.id('c'), p_object, 200) q
-$$;
+CREATE FUNCTION pg_temp.asked(p_object text) RETURNS text LANGUAGE plpgsql AS $$
+DECLARE v text[] := ARRAY(SELECT q FROM crm_timeline_asked('tp-a', pg_temp.id('c'), p_object, 200) q);
+BEGIN   -- looked at, and put back
+  PERFORM crm_timeline_answered('tp-a', pg_temp.id('c'), p_object, '{}', '{}', v);
+  RETURN COALESCE((SELECT string_agg(q, ',' ORDER BY q) FROM unnest(v) q), '');
+END $$;
 -- asked for, and answered once
 CREATE FUNCTION pg_temp.tried(p_object text) RETURNS integer LANGUAGE sql AS $$
   SELECT crm_timeline_answered('tp-a', pg_temp.id('c'), p_object, ARRAY(SELECT q FROM crm_timeline_asked('tp-a', pg_temp.id('c'), p_object, 200) q), '{}')
@@ -81,11 +84,11 @@ BEGIN
   INSERT INTO contact_activities (id, contact_id, organization_id, activity_type, title, description)
   SELECT crm_timeline_id(c, 'note', 'n' || i, 'person'), pg_temp.of('person', 1), 'tp-a', 'note', 'T', 'words' FROM generate_series(1, 50000) i;
   INSERT INTO tasks (id, organization_id, title, status, task_type, assigned_to_user_id, metadata)
-  SELECT crm_timeline_id(c, 'activity', 'a' || i, 'task'), 'tp-a', 'words', 'pending', 'crm_task', 'tp-u1', jsonb_build_object('synced', crm_task_words('words', NULL, NULL)) FROM generate_series(1, 10000) i;
+  SELECT crm_timeline_id(c, 'activity', 'a' || i, 'task'), 'tp-a', 'words', 'pending', 'crm_task', 'tp-u1', '{}' FROM generate_series(1, 10000) i;
   INSERT INTO crm_external_ids (organization_id, connection_id, object, sellton_id, remote_id, last_pulled_at, field_hash)
   SELECT 'tp-a', c, 'note', gen_random_uuid(), 'n' || i, now(), 'h' FROM generate_series(1, 50000) i;
   INSERT INTO crm_timeline_items (connection_id, object, remote_id, organization_id, shown) SELECT c, 'note', 'n' || i, 'tp-a', true FROM generate_series(1, 50000) i;
-  INSERT INTO crm_timeline_items (connection_id, object, remote_id, organization_id, shown) SELECT c, 'activity', 'a' || i, 'tp-a', true FROM generate_series(1, 10000) i;
+  INSERT INTO crm_timeline_items (connection_id, object, remote_id, organization_id, shown, synced) SELECT c, 'activity', 'a' || i, 'tp-a', true, crm_task_words('words', NULL, NULL) FROM generate_series(1, 10000) i;
   INSERT INTO crm_timeline_names SELECT c, 'note', 'n' || i, 'deal:1' FROM generate_series(1, 50000) i;
   INSERT INTO crm_timeline_names SELECT c, 'activity', 'a' || i, 'deal:1' FROM generate_series(1, 10000) i;
   ANALYZE crm_timeline_items; ANALYZE crm_timeline_names; ANALYZE deal_activities; ANALYZE contact_activities; ANALYZE tasks; ANALYZE crm_external_ids;
