@@ -75,6 +75,7 @@ conversational reply sends from the outbound denominator.
 | **crm_list_members** | selltonai-modal | selltonai | Manual memberships for existing contacts/companies in CRM lists |
 | **crm_raw_records** | selltonai-modal | selltonai | Raw CSV data |
 | **crm_import_jobs** | selltonai-modal | selltonai via Modal API | Durable progress for large CRM CSV imports |
+| **company_work_queue** | selltonai-modal (`company_work_cron`) | selltonai (asks through `company_work_*`) | 520: company details to fetch and ticked research to run; service role only |
 | **deals** | selltonai, database projection | selltonai, selltonai-modal, backoffice | Authoritative company-scoped CRM opportunities |
 | **deal_activities** | selltonai, selltonai-modal, database audit triggers | selltonai, selltonai-modal, backoffice | Deal audit and explicit engagement clock events |
 | **crm_deal_projection_failures** | database projection trigger/reconciliation | database operators | Failure ledger that prevents deal sync from breaking contact writes |
