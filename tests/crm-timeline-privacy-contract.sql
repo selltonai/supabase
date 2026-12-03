@@ -149,6 +149,11 @@ BEGIN
   PERFORM pg_temp.put('note', 'n2', ARRAY['deal:2', 'person:2']);
   UPDATE crm_external_ids SET sellton_id = gen_random_uuid() WHERE connection_id = c AND object = 'person' AND remote_id = '2';
   PERFORM pg_temp.eq('taken off and asked for', pg_temp.words('note', 'n2') || pg_temp.asked('note'), '0n1,n2,n3,n4,n6');
+  -- what it does not name any more takes nothing off
+  PERFORM pg_temp.put('note', 'n7', ARRAY['deal:2', 'company:2']);
+  PERFORM pg_temp.put('note', 'n7', ARRAY['deal:2']);
+  PERFORM crm_leave_out_links('tp-a', c, 'company', ARRAY['2']);
+  PERFORM pg_temp.eq('its names now', pg_temp.words('note', 'n7'), 1);
   -- gone there: nothing is known of it any more
   PERFORM * FROM crm_sync_timeline('tp-a', c, 'note', '[{"key": "n2", "remove": true}]', NULL);
   IF EXISTS (SELECT 1 FROM crm_timeline_items WHERE remote_id = 'n2') OR EXISTS (SELECT 1 FROM crm_timeline_names WHERE remote_id = 'n2') THEN RAISE EXCEPTION 'gone'; END IF;
