@@ -28,6 +28,13 @@ DROP INDEX IF EXISTS public.idx_crm_external_ids_remote_fields;
 ALTER TABLE public.crm_external_ids DROP CONSTRAINT IF EXISTS crm_external_ids_remote_fields_check;
 ALTER TABLE public.crm_external_ids DROP COLUMN IF EXISTS remote_fields, DROP COLUMN IF EXISTS private_remote_at;
 
+-- 508's function
+CREATE OR REPLACE FUNCTION public.crm_connection_admin_keys()
+RETURNS text[]
+LANGUAGE sql
+IMMUTABLE
+AS $$ SELECT ARRAY['mostly_private_ok', 'pull_filter_remote_id', 'pull_pipeline_remote_ids', 'pull_private_records', 'push_pipeline_id', 'watch_signals']::text[] $$;
+
 -- 502's function
 CREATE OR REPLACE FUNCTION public.crm_reconcile_finish(
   p_organization_id text,

@@ -1,5 +1,5 @@
 -- Disposable database only, after 480 to 482, 501 to 505 and 511. Rolled back.
--- docs/CONTRACT_CRM.md 9.12 (511): crm_schedule_due and the id list of a reconcile.
+-- docs/CONTRACT_CRM.md 9.13 (511): crm_schedule_due and the id list of a reconcile.
 BEGIN;
 SET LOCAL TIME ZONE 'UTC';
 INSERT INTO organization(id) VALUES ('sc-a'), ('sc-b') ON CONFLICT DO NOTHING;
@@ -22,6 +22,14 @@ BEGIN IF p_a IS DISTINCT FROM p_b THEN RAISE EXCEPTION '%: % is not %', p_what, 
 CREATE FUNCTION pg_temp.ends(p uuid, p_status text, p_code text DEFAULT NULL, p_text text DEFAULT NULL) RETURNS void LANGUAGE sql AS $$
   UPDATE crm_jobs SET status = p_status, started_at = now(), finished_at = now(), error_code = p_code, error_text = p_text
    WHERE payload->>'connection_id' = p::text AND status IN ('waiting', 'running') $$;
+
+-- 511 alone starts nothing: the cron of the schedule is 514's, after the code that can run its jobs
+DO $$
+BEGIN
+  IF to_regclass('cron.job') IS NOT NULL THEN
+    EXECUTE $q$DO $i$ BEGIN IF EXISTS (SELECT 1 FROM cron.job WHERE jobname = 'sellton-crm-sync-schedule') THEN RAISE EXCEPTION 'the schedule started'; END IF; END $i$ $q$;
+  END IF;
+END $$;
 
 DO $$
 DECLARE
@@ -271,6 +279,12 @@ BEGIN
   PERFORM pg_temp.eq('the one', (SELECT string_agg(remote_id, ',') FROM crm_external_ids WHERE connection_id = c AND remote_deleted_at IS NOT NULL), 'p100');
   PERFORM pg_temp.eq('listed', (SELECT count(*) FROM crm_sync_issues WHERE connection_id = c AND kind = 'remote_deleted'), 1::bigint);
   IF EXISTS (SELECT 1 FROM crm_reconcile_seen) THEN RAISE EXCEPTION 'the list stays'; END IF;
+  -- private there now: the sign-in may not be shown it, so its absence says nothing (and it is no part of the 2%)
+  UPDATE crm_external_ids SET private_remote_at = now() WHERE connection_id = c AND remote_id IN ('p1', 'p2', 'p3', 'p4');
+  PERFORM crm_reconcile_page(o, c, run, 'person', ARRAY(SELECT 'p' || i FROM generate_series(5, 99) i));
+  a := crm_reconcile_finish(o, c, run, 'person', 0.02);
+  PERFORM pg_temp.eq('private ones are left out', a, '{"linked": 95, "missing": 0, "marked": 0, "stopped": false}'::jsonb);
+  UPDATE crm_external_ids SET private_remote_at = NULL WHERE connection_id = c;
   -- more than 2%: nothing is marked
   PERFORM crm_reconcile_page(o, c, run, 'person', ARRAY(SELECT 'p' || i FROM generate_series(1, 90) i));
   UPDATE crm_external_ids SET remote_read_at = NULL WHERE connection_id = c;

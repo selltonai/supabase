@@ -1,5 +1,5 @@
 -- Disposable database only, after 511 and tests/fixtures/crm-timeline-bootstrap.sql. Rolled back.
--- docs/CONTRACT_CRM.md 9.12 (511): pulled notes and activities, their tasks, what Sellton has no place for.
+-- docs/CONTRACT_CRM.md 9.13 (511): pulled notes and activities, their tasks, what Sellton has no place for.
 BEGIN;
 SET LOCAL TIME ZONE 'UTC';
 INSERT INTO organization(id) VALUES ('tl-a'), ('tl-b') ON CONFLICT DO NOTHING;
@@ -172,15 +172,29 @@ BEGIN
   PERFORM pg_temp.eq('cut', (SELECT payload FROM crm_sync_records WHERE id = rec), '{"name": "Birch"}'::jsonb);
   -- a connection that was ended: nothing is taken; 30 days later nothing is kept
   PERFORM crm_note_records(a, c, 'company', '[{"remote_id": "r1", "fields": {"k1": "red"}}]');
-  UPDATE crm_connections SET status = 'disconnected', disconnected_at = now() - interval '29 days' WHERE id = c;
+  UPDATE crm_connections SET status = 'disconnected', disconnected_at = now() - interval '28 days' WHERE id = c;
   PERFORM pg_temp.eq('ended', crm_note_records(a, c, 'company', '[{"remote_id": "r1", "fields": {"k1": "blue"}}]'), 0);
   PERFORM pg_temp.eq('not yet', purge_crm_remote_fields(), 0);
-  PERFORM pg_temp.eq('then', purge_crm_remote_fields(now() + interval '2 days'), 1);
+  PERFORM pg_temp.eq('then', purge_crm_remote_fields(now() + interval '25 hours'), 1);
   BEGIN
     PERFORM * FROM crm_sync_timeline(a, c, 'note', '[]');
     RAISE EXCEPTION 'of an ended connection';
   EXCEPTION WHEN SQLSTATE 'P0002' THEN NULL;
   END;
+END $$;
+
+-- the admin's settings: pulled tasks too, off until somebody says so; all others as they were (508)
+DO $$
+DECLARE
+  c uuid;
+BEGIN
+  PERFORM pg_temp.eq('the keys', crm_connection_admin_keys(), ARRAY['mostly_private_ok', 'pull_activity_tasks', 'pull_filter_remote_id',
+    'pull_pipeline_remote_ids', 'pull_private_records', 'push_pipeline_id', 'watch_signals']);
+  SELECT id INTO c FROM crm_connect('tl-b', 'acme_crm', '9', 'api_token', '{}', 'tl-u1');
+  IF (SELECT settings ? 'pull_activity_tasks' FROM crm_connections WHERE id = c) THEN RAISE EXCEPTION 'on by itself'; END IF;
+  PERFORM pg_temp.eq('on', crm_set_connection_settings('tl-b', c, '{"pull_activity_tasks": true}')->>'pull_activity_tasks', 'true');
+  PERFORM pg_temp.eq('off', crm_set_connection_settings('tl-b', c, '{"pull_activity_tasks": null}') ? 'pull_activity_tasks', false);
+  IF has_function_privilege('authenticated', 'crm_connection_admin_keys()', 'EXECUTE') THEN RAISE EXCEPTION 'grants'; END IF;
 END $$;
 
 -- service role only

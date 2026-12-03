@@ -3,7 +3,7 @@
 -- Date:      2026-12-03
 -- Purpose:   Lane B of PLAN_CRM_CLOSE_GAPS_2026_12_03 (B1, B2, B3; G3, G4 and F5 of PLAN_CRM_FOLD_IN_2026_12_02; D19, D22 to
 --            D24, D36 of the sync plan). Vendor neutral: no connector's name in a function.
---              1. crm_sync_schedule and crm_schedule_due (pg_cron, every minute): the hourly poll of every connection, spread
+--              1. crm_sync_schedule and crm_schedule_due (called every minute by the pg_cron job of 514): the hourly poll of every connection, spread
 --                 over the hour, and the weekly reconcile at a quiet hour, as sync_run jobs; back-off and last_error after a
 --                 poll that failed.
 --              2. crm_reconcile_seen with crm_reconcile_page; crm_reconcile_finish (502) counts what is in it too: an id list
@@ -12,14 +12,16 @@
 --                 (one deterministic id each, so a repeat writes the same rows); crm_task_sweep queues what was done in Sellton.
 --              4. crm_external_ids.remote_fields (the remote's fields Sellton has no place for, at most 8 KB a record) and
 --                 private_remote_at (a linked record that is private there now), with crm_note_records and crm_leave_out_links;
---                 gone with the record, and 30 days after the connection was ended (purge_crm_remote_fields, pg_cron, nightly).
+--                 gone with the record, and within 30 days of the connection's end (purge_crm_remote_fields, pg_cron, every ten minutes).
+--              5. pull_activity_tasks joins the admin's settings (crm_connection_admin_keys, 508); absent is off.
 -- Projects:  selltonai-database/supabase (owner); selltonai-modal sellton_api/services/crm_connect (runner.py, reconcile.py,
 --            timeline.py, resolver.py, push.py, store.py) calls the functions with the service role. The app shows the timeline
 --            rows as they are; the task type crm_task needs its own card there (read and complete only, D19): no task of it is
---            made until the connection's settings say pull_activity_tasks.
+--            made until an admin turns pull_activity_tasks on. Applied before that code, 511 starts nothing.
 -- Contract:  Two tables, two columns, one enum value, nine functions and two trigger functions, one trigger on crm_sync_records
---            and one on crm_external_ids. Replaced: 502 crm_reconcile_finish (its answer is the same). docs/CONTRACT_CRM.md 9.12.
--- Depends:   480, 481, 482, 501, 502, 503, 505. It comes after 506 to 510; the one column of theirs it reads
+--            and one on crm_external_ids. Replaced: 502 crm_reconcile_finish (its answer is the same), 508
+--            crm_connection_admin_keys (one key more). docs/CONTRACT_CRM.md 9.13.
+-- Depends:   480, 481, 482, 501, 502, 503, 505, 508. It comes after 506 to 510; the one column of theirs it reads
 --            (crm_external_ids.remote_read_at, 506) is added here too when it is not there.
 -- Rollback:  rollback/511_crm-schedule-timeline-fields.rollback.sql
 -- ============================================================
@@ -317,12 +319,14 @@ BEGIN
 
   SELECT count(*) INTO v_linked FROM public.crm_external_ids x
    WHERE x.connection_id = p_connection_id AND x.organization_id = p_organization_id AND x.object = p_object
-     AND x.remote_deleted_at IS NULL AND x.tombstoned_at IS NULL AND x.created_at < v_run.started_at;
+     AND x.remote_deleted_at IS NULL AND x.tombstoned_at IS NULL AND x.created_at < v_run.started_at
+     AND x.private_remote_at IS NULL;
 
   INSERT INTO pg_temp.crm_reconcile_missing
   SELECT x.id, x.sellton_id, x.remote_id FROM public.crm_external_ids x
    WHERE x.connection_id = p_connection_id AND x.organization_id = p_organization_id AND x.object = p_object
      AND x.remote_deleted_at IS NULL AND x.tombstoned_at IS NULL AND x.created_at < v_run.started_at
+     AND x.private_remote_at IS NULL   -- the sign-in may not be shown it any more: its absence says nothing
      AND (x.remote_read_at IS NULL OR x.remote_read_at < v_run.started_at)
      AND NOT EXISTS (SELECT 1 FROM public.crm_sync_records s
                       WHERE s.connection_id = p_connection_id AND s.object = p_object
@@ -554,15 +558,17 @@ BEGIN
   IF v_conn.status <> 'active' OR NOT public.crm_provider_is_crm(v_conn.provider) THEN
     RETURN 0;
   END IF;
-  WITH mine AS (
-    SELECT DISTINCT k.id
-      FROM public.crm_external_ids x
-      JOIN public.tasks k ON k.id = x.sellton_id AND k.organization_id = p_organization_id
-     WHERE x.connection_id = p_connection_id AND x.organization_id = p_organization_id AND x.object = 'activity'
-       AND x.remote_deleted_at IS NULL AND x.tombstoned_at IS NULL
+  WITH mine AS (   -- one somebody is saving is taken the next time
+    SELECT k.id
+      FROM public.tasks k
+     WHERE k.organization_id = p_organization_id
+       AND k.id IN (SELECT x.sellton_id FROM public.crm_external_ids x
+                     WHERE x.connection_id = p_connection_id AND x.organization_id = p_organization_id AND x.object = 'activity'
+                       AND x.remote_deleted_at IS NULL AND x.tombstoned_at IS NULL)
        AND k.task_type::text = 'crm_task' AND k.status::text = 'completed'
        AND COALESCE(k.metadata->>'remote_done', '') <> 'true' AND NOT k.metadata ? 'done_sent'
      LIMIT LEAST(GREATEST(COALESCE(p_limit, 500), 1), 1000)
+       FOR UPDATE OF k SKIP LOCKED
   ), sent AS (
     UPDATE public.tasks k SET metadata = k.metadata || jsonb_build_object('done_sent', now())
       FROM mine m WHERE k.id = m.id
@@ -697,7 +703,8 @@ CREATE TRIGGER trg_crm_cut_staged_fields
   WHEN (NEW.resolved_at IS NOT NULL AND NEW.payload ? 'other_fields')
   EXECUTE FUNCTION public.crm_cut_staged_fields();
 
--- Nothing of them 30 days after the connection was ended (a sign-in in between keeps them). Every night, a batch a call.
+-- Nothing of them 30 days after the connection was ended (a sign-in in between keeps them): from the 29th day, a batch every ten
+-- minutes, so a million records are gone within that day. A row somebody holds is left for the next call.
 CREATE OR REPLACE FUNCTION public.purge_crm_remote_fields(p_now timestamptz DEFAULT now(), p_batch integer DEFAULT 20000)
 RETURNS integer
 LANGUAGE plpgsql
@@ -709,19 +716,31 @@ DECLARE
 BEGIN
   UPDATE public.crm_external_ids x SET remote_fields = NULL
    WHERE x.id IN (
-     SELECT y.id FROM public.crm_connections c
-       JOIN public.crm_external_ids y ON y.connection_id = c.id AND y.remote_fields IS NOT NULL
-      WHERE c.status = 'disconnected' AND c.disconnected_at < p_now - interval '30 days'
-      LIMIT LEAST(GREATEST(COALESCE(p_batch, 20000), 1), 100000));
+     SELECT y.id FROM public.crm_external_ids y
+      WHERE y.remote_fields IS NOT NULL
+        AND y.connection_id IN (SELECT c.id FROM public.crm_connections c
+                                 WHERE c.status = 'disconnected' AND c.disconnected_at <= p_now - interval '29 days')
+      LIMIT LEAST(GREATEST(COALESCE(p_batch, 20000), 1), 100000)
+        FOR UPDATE SKIP LOCKED);
   GET DIAGNOSTICS v_count = ROW_COUNT;
   -- the id lists of reconciles that never came to their end
-  DELETE FROM public.crm_reconcile_seen n USING public.crm_sync_runs w
-   WHERE w.id = n.run_id AND w.status <> 'running' AND w.finished_at < p_now - interval '1 day';
+  DELETE FROM public.crm_reconcile_seen n
+   WHERE n.run_id IN (SELECT w.id FROM public.crm_sync_runs w
+                       WHERE w.mode = 'reconcile' AND w.status <> 'running' AND w.finished_at < p_now - interval '1 day'
+                         AND EXISTS (SELECT 1 FROM public.crm_reconcile_seen q WHERE q.run_id = w.id)
+                       LIMIT 5);
   RETURN v_count;
 END;
 $$;
 
--- 5. Who may call, and the schedules --------------------------------------------------------------------------------------
+-- 508's list and pulled tasks (D19); absent is off
+CREATE OR REPLACE FUNCTION public.crm_connection_admin_keys()
+RETURNS text[]
+LANGUAGE sql
+IMMUTABLE
+AS $$ SELECT ARRAY['mostly_private_ok', 'pull_activity_tasks', 'pull_filter_remote_id', 'pull_pipeline_remote_ids', 'pull_private_records', 'push_pipeline_id', 'watch_signals']::text[] $$;
+
+-- 5. Who may call, and the purge's schedule --------------------------------------------------------------------------------------
 
 DO $$
 DECLARE
@@ -740,7 +759,8 @@ BEGIN
     'public.crm_leave_out_links(text, uuid, text, text[])',
     'public.crm_drop_remote_fields()',
     'public.crm_cut_staged_fields()',
-    'public.purge_crm_remote_fields(timestamptz, integer)']
+    'public.purge_crm_remote_fields(timestamptz, integer)',
+    'public.crm_connection_admin_keys()']
   LOOP
     EXECUTE format('REVOKE ALL ON FUNCTION %s FROM PUBLIC, anon, authenticated', f);
     EXECUTE format('GRANT EXECUTE ON FUNCTION %s TO service_role', f);
@@ -750,18 +770,15 @@ $$;
 
 DO $do$
 BEGIN
+  -- the cron of crm_schedule_due is 514's, once the code that can run its jobs is deployed
   IF to_regnamespace('cron') IS NULL THEN
-    RAISE NOTICE '511: pg_cron is not installed here; the sync schedule is not created';
+    RAISE NOTICE '511: pg_cron is not installed here; the purge of kept fields is not scheduled';
     RETURN;
   END IF;
-  IF EXISTS (SELECT 1 FROM cron.job WHERE jobname = 'sellton-crm-sync-schedule') THEN
-    PERFORM cron.unschedule('sellton-crm-sync-schedule');
-  END IF;
-  PERFORM cron.schedule('sellton-crm-sync-schedule', '* * * * *', $cron$SELECT public.crm_schedule_due();$cron$);
   IF EXISTS (SELECT 1 FROM cron.job WHERE jobname = 'sellton-crm-remote-fields-purge') THEN
     PERFORM cron.unschedule('sellton-crm-remote-fields-purge');
   END IF;
-  PERFORM cron.schedule('sellton-crm-remote-fields-purge', '47 2 * * *', $cron$SELECT public.purge_crm_remote_fields();$cron$);
+  PERFORM cron.schedule('sellton-crm-remote-fields-purge', '4-59/10 * * * *', $cron$SELECT public.purge_crm_remote_fields();$cron$);
 END;
 $do$;
 

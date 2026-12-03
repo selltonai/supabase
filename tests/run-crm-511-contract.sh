@@ -43,6 +43,7 @@ CORE=(
   migrations/next-release/505_crm-providers.sql
   migrations/next-release/506_crm-webhooks.sql
   migrations/next-release/507_crm-universal-layer.sql
+  migrations/next-release/508_crm-opt-out-addresses.sql
   tests/fixtures/crm-timeline-bootstrap.sql
   migrations/next-release/511_crm-schedule-timeline-fields.sql
 )
@@ -51,12 +52,16 @@ SUITES=(
   tests/crm-schedule-random.sql
   tests/crm-schedule-scale.sql
   tests/crm-timeline-fields-contract.sql
+  tests/crm-timeline-fields-scale.sql
+  tests/crm-task-sweep-locks.sql
   tests/crm-pipedrive-outbox-webhooks-contract.sql
   tests/crm-connector-pull-contract.sql
   tests/crm-connector-contract.sql
   tests/crm-jobs-queue-contract.sql
   tests/crm-webhooks-contract.sql
   tests/crm-universal-layer-contract.sql
+  tests/crm-opt-out-addresses-contract.sql
+  tests/crm-providers-contract.sql
 )
 
 container="sellton-crm-511-$$"
