@@ -16,8 +16,8 @@
 --               redeem_package_code opens at once, with no approval. activate_package_checkout also clears the lock and
 --               what an ended budget left behind.
 -- Projects:  selltonai-database/supabase (owner). selltonai (redeem, checkout, free-activate, the gate), selltonai-modal
---            (the gate, card added), backoffice (grants, codes, locks, the 15-minute job). The mobile service: reads
---            nothing here yet.
+--            (the gate, card added), backoffice (grants, codes, locks, the 15-minute job). The mobile service
+--            reads nothing here: the lock closes the web (Billing and Market contacts stay), not the phone app.
 -- Contract:  Additive columns; three functions replaced with the same names and arguments. redeem_package_code no
 --            longer returns recommendation_id for new redemptions (it returns kind and allowance_id).
 --            With lock_new_workspaces off nothing locks by itself and every existing row reads as before
@@ -75,7 +75,6 @@ BEGIN
   IF NEW.payment_lock IS NULL
      AND NEW.id ~ '^org_[0-9A-Za-z]{20,}$'
      AND NEW.activation_paid_at IS NULL
-     AND NEW.signup_source IS DISTINCT FROM 'mobile'
      AND coalesce((SELECT value FROM public.billing_settings WHERE key = 'lock_new_workspaces'), 0) >= 1 THEN
     NEW.payment_lock := 'not_paid';
     NEW.payment_locked_at := now();
@@ -192,6 +191,23 @@ BEGIN
   END IF;
   RETURN v_flag;
 END;
+$$;
+
+-- A workspace that signed up in the phone app is phone-only on the web until it opens with a package, a code or a
+-- Grant (its web pages: Billing and Market contacts). Opening gives the person who did it a full web seat; with no
+-- person (a Grant by hand) everyone whose seat nobody decided by hand.
+CREATE OR REPLACE FUNCTION public.open_web_seats(p_org_id text, p_user_id text, p_actor text)
+RETURNS void
+LANGUAGE sql
+SECURITY DEFINER
+SET search_path = public
+AS $$
+  UPDATE public.org_seats s
+     SET seat_kind = 'web', seat_kind_changed_at = now(), seat_kind_changed_by = left(coalesce(p_actor, 'system'), 320)
+    FROM public.organization o
+   WHERE o.id = p_org_id AND o.signup_source = 'mobile' AND s.organization_id = p_org_id
+     AND s.seat_kind_changed_at IS NULL
+     AND (nullif(btrim(coalesce(p_user_id, '')), '') IS NULL OR s.clerk_user_id = p_user_id);
 $$;
 
 -- A Grant whose date has passed is over, whether or not the 15-minute job has closed its row yet. Called with the
@@ -339,6 +355,9 @@ BEGIN
                                           THEN NULL ELSE dispatch_suspended_reason END
    WHERE id = p_org_id;
 
+  IF p_by_staff THEN
+    PERFORM public.open_web_seats(p_org_id, NULL, v_actor);
+  END IF;
   RETURN jsonb_build_object('status', 'started', 'allowance_id', v_id, 'amount_usd', round(p_amount_usd, 2),
                             'expires_at', v_until, 'card_on_file', v_card,
                             'replaced_goodwill_id', v_active.id);
@@ -539,6 +558,7 @@ BEGIN
                                       THEN v_now ELSE dispatch_suspended_at END,
          dispatch_suspended = CASE WHEN NOT v_card AND NOT v_running THEN true ELSE dispatch_suspended END
    WHERE id = p_org_id;
+  PERFORM public.open_web_seats(p_org_id, p_user_id, 'system:discount_code');
   INSERT INTO public.activation_fees
     (organization_id, amount_paid_cents, amount_discounted_cents, discount_code, activated_by, paid_at, source, metadata)
   VALUES (p_org_id, 0, greatest(coalesce(p_discounted_cents, 0), 0), p_code, p_user_id, v_now, 'discount_code',
@@ -548,7 +568,7 @@ END;
 $$;
 
 -- Staff lock a workspace that is open without paying. Statuses: locked | already_locked | card_on_file |
--- grant_running | paying | phone | archived | unknown_organization.
+-- grant_running | paying | archived | unknown_organization.
 CREATE OR REPLACE FUNCTION public.lock_unpaid_workspace(p_org_id text, p_actor text)
 RETURNS jsonb
 LANGUAGE plpgsql
@@ -567,7 +587,6 @@ BEGIN
   IF public.workspace_is_archived(p_org_id) THEN RETURN jsonb_build_object('status', 'archived'); END IF;
   IF public.workspace_card_on_file(p_org_id) THEN RETURN jsonb_build_object('status', 'card_on_file'); END IF;
   IF v_org.billing_cohort = 'existing' THEN RETURN jsonb_build_object('status', 'paying'); END IF;
-  IF v_org.signup_source = 'mobile' THEN RETURN jsonb_build_object('status', 'phone'); END IF;
   PERFORM public.close_past_workspace_grant(p_org_id, v_actor);
   IF EXISTS (SELECT 1 FROM public.workspace_allowances
               WHERE organization_id = p_org_id AND status = 'active' AND kind <> 'goodwill') THEN
@@ -720,6 +739,8 @@ BEGIN
     VALUES (p_org_id, left(v_code, 200), v_reason);
     RETURN jsonb_build_object('ok', false, 'reason', v_reason);
   END IF;
+
+  PERFORM public.open_web_seats(p_org_id, p_user_id, 'system:package_code');
 
   IF v_row.kind = 'grant' THEN
     UPDATE public.package_codes
@@ -885,6 +906,8 @@ BEGIN
                               'ended_allowance_id', NULL);
   END IF;
 
+  PERFORM public.open_web_seats(p_org_id, p_user_id, v_actor);
+
   -- 530: paid, so whatever kept the workspace closed for not paying goes: the lock, the missing-card pause and what an
   -- ended grant or budget left (its block and the paused fees). Any other block keeps its own reason.
   UPDATE public.organization
@@ -1027,29 +1050,6 @@ BEGIN
 END;
 $$;
 
--- 10. A workspace the phone app created: the row may have been made first by another writer, locked as a web one.
-CREATE OR REPLACE FUNCTION public.unlock_phone_signup()
-RETURNS trigger
-LANGUAGE plpgsql
-SECURITY DEFINER
-SET search_path = public
-AS $$
-BEGIN
-  IF NEW.signup_source = 'mobile' AND OLD.signup_source IS NULL AND NEW.payment_lock = 'not_paid'
-     AND NEW.payment_lock_by = 'system:signup' THEN
-    NEW.payment_lock := NULL;
-    NEW.payment_locked_at := NULL;
-    NEW.payment_lock_by := NULL;
-  END IF;
-  RETURN NEW;
-END;
-$$;
-
-DROP TRIGGER IF EXISTS organization_unlock_phone_signup ON public.organization;
-CREATE TRIGGER organization_unlock_phone_signup
-  BEFORE UPDATE OF signup_source ON public.organization
-  FOR EACH ROW EXECUTE FUNCTION public.unlock_phone_signup();
-
 -- 11. Service role only ---------------------------------------------------------------------------------
 
 DO $$
@@ -1059,6 +1059,7 @@ BEGIN
     'public.workspace_card_on_file(text)',
     'public.workspace_is_archived(text)',
     'public.close_past_workspace_grant(text, text)',
+    'public.open_web_seats(text, text, text)',
     'public.start_workspace_grant(text, numeric, integer, text, text, text, boolean, uuid)',
     'public.extend_workspace_grant(uuid, numeric, integer, text)',
     'public.end_workspace_grant(uuid, text, text, numeric, numeric, timestamptz)',
@@ -1067,7 +1068,6 @@ BEGIN
     'public.activate_with_discount_code(text, text, text, integer)',
     'public.lock_unpaid_workspace(text, text)',
     'public.lock_new_workspace()',
-    'public.unlock_phone_signup()',
     'public.redeem_package_code(text, text, text, text)',
     'public.activate_package_checkout(text, text, text, integer, text, text, text)'
   ] LOOP

@@ -45,10 +45,10 @@ BEGIN
   INSERT INTO public.organization (id, name) VALUES ('org_crm_stack_sim_20261203', 'Test sim');
   PERFORM contract_fixture.check(contract_fixture.lock_of('org_crm_stack_sim_20261203') = '-', 'D1 a test id is not locked');
   INSERT INTO public.organization (id, name, signup_source) VALUES ('org_3MpXT6SkEF3nL5lF6mbDOhb9vQD', 'Phone', 'mobile');
-  PERFORM contract_fixture.check(contract_fixture.lock_of('org_3MpXT6SkEF3nL5lF6mbDOhb9vQD') = '-', 'D1 a phone sign-up is not locked');
+  PERFORM contract_fixture.check(contract_fixture.lock_of('org_3MpXT6SkEF3nL5lF6mbDOhb9vQD') = 'not_paid', 'D1 a phone sign-up is locked on the web too');
   INSERT INTO public.organization (id, name) VALUES ('org_3MpXT6SkEF3nL5lF6mbDOhb9vQE', 'Untitled Organization');
   UPDATE public.organization SET signup_source = 'mobile', name = 'Phone later' WHERE id = 'org_3MpXT6SkEF3nL5lF6mbDOhb9vQE';
-  PERFORM contract_fixture.check(contract_fixture.lock_of('org_3MpXT6SkEF3nL5lF6mbDOhb9vQE') = '-', 'D1 unlocked when the phone claims it');
+  PERFORM contract_fixture.check(contract_fixture.lock_of('org_3MpXT6SkEF3nL5lF6mbDOhb9vQE') = 'not_paid', 'D1 still locked when the phone claims it');
   UPDATE public.organization SET signup_source = 'web' WHERE id = 'org_3MpXT6SkEF3nL5lF6mbDOhb9vQC';
   PERFORM contract_fixture.check(contract_fixture.lock_of('org_3MpXT6SkEF3nL5lF6mbDOhb9vQC') = 'not_paid', 'D1 web stays locked');
   INSERT INTO public.organization (id, name) VALUES ('org_3MpXT6SkEF3nL5lF6mbDOhb9vQA', 'Again')
@@ -88,12 +88,12 @@ BEGIN
     AND NOT has_table_privilege('anon', 'public.activation_fees', 'INSERT') AND NOT has_table_privilege('anon', 'public.discount_code_redemptions', 'SELECT')
     AND has_table_privilege('service_role', 'public.discount_codes', 'UPDATE') AND has_table_privilege('service_role', 'public.activation_fees', 'INSERT'),
     'D2 codes and activation records are server-only');
-  PERFORM contract_fixture.check((SELECT count(*) = 12 AND bool_and(NOT has_function_privilege('anon', p.oid, 'EXECUTE')
+  PERFORM contract_fixture.check((SELECT count(*) = 13 AND bool_and(NOT has_function_privilege('anon', p.oid, 'EXECUTE')
       AND NOT has_function_privilege('authenticated', p.oid, 'EXECUTE') AND has_function_privilege('service_role', p.oid, 'EXECUTE')
       AND p.prosecdef AND p.proconfig = ARRAY['search_path=public'])
     FROM pg_proc p WHERE p.proname IN ('start_workspace_grant', 'extend_workspace_grant', 'end_workspace_grant',
       'payment_lock_card_added', 'payment_lock_card_removed', 'activate_with_discount_code', 'lock_unpaid_workspace',
-      'workspace_card_on_file', 'workspace_is_archived', 'close_past_workspace_grant', 'redeem_package_code', 'activate_package_checkout')),
+      'workspace_card_on_file', 'workspace_is_archived', 'close_past_workspace_grant', 'open_web_seats', 'redeem_package_code', 'activate_package_checkout')),
     'D2 functions: service role only, definer, search_path');
   SET LOCAL ROLE service_role;
   UPDATE public.organization SET payment_lock = NULL WHERE id = 'org_3MpXT6SkEF3nL5lF6mbDOhb9vQG';
@@ -508,7 +508,7 @@ BEGIN
   UPDATE public.organization SET signup_source = 'mobile' WHERE id = 'v_phone';
   INSERT INTO public.billing_customers (organization_id, billing_started_at) VALUES ('v_billed', now() - interval '90 days');
   PERFORM contract_fixture.check((public.lock_unpaid_workspace('v_exist', 'b'))->>'status' = 'paying'
-    AND (public.lock_unpaid_workspace('v_phone', 'b'))->>'status' = 'phone'
+    AND (public.lock_unpaid_workspace('v_phone', 'b'))->>'payment_lock' = 'not_paid'
     AND (public.lock_unpaid_workspace('v_billed', 'b'))->>'payment_lock' = 'card_required', 'D12 who can be locked');
 
   -- 22: staff's block refuses every code.
@@ -538,4 +538,32 @@ BEGIN
   -- A refund of a package after it opened the workspace: the grant ends, as 454, nothing locks or unlocks.
   r := public.end_package_grant_for_payment('pi_v', 'refund', 50000, 50000);
   PERFORM contract_fixture.check(r->>'status' = 'ended', 'D12 refund: ' || r::text);
+END $$;
+
+-- D13. Phone sign-ups -------------------------------------------------------------------------------------
+INSERT INTO public.organization (id, name, signup_source, payment_lock, payment_lock_by) VALUES
+  ('p_code', 'P code', 'mobile', 'not_paid', 's'), ('p_hand', 'P hand', 'mobile', 'not_paid', 's'), ('p_buy', 'P buy', 'mobile', 'not_paid', 's'),
+  ('p_card', 'P card', 'mobile', 'not_paid', 's'), ('p_web', 'Web', 'web', 'not_paid', 's');
+INSERT INTO public.org_seats (organization_id, clerk_user_id, clerk_membership_id, seat_kind, seat_kind_changed_at) VALUES
+  ('p_code', 'u1', 'm1', 'phone', NULL), ('p_code', 'u2', 'm2', 'phone', NULL), ('p_hand', 'u3', 'm3', 'phone', NULL),
+  ('p_hand', 'u4', 'm4', 'phone', now()), ('p_buy', 'u5', 'm5', 'web', NULL), ('p_web', 'u6', 'm6', 'web', NULL);
+INSERT INTO public.package_codes (code, kind, grant_usd, validity_days, price_usd, email_domain, expires_at, created_by)
+VALUES ('G-PHONE', 'grant', 10, 5, 0, 'phone.io', now() + interval '3 days', 's'), ('G-WEB', 'grant', 10, 5, 0, 'web.io', now() + interval '3 days', 's');
+DO $$
+DECLARE r jsonb;
+BEGIN
+  r := public.redeem_package_code('G-PHONE', 'p_code', 'a@phone.io', 'u1');
+  PERFORM contract_fixture.check((r->>'ok')::boolean
+    AND (SELECT seat_kind = 'web' AND seat_kind_changed_at IS NOT NULL AND seat_kind_changed_by = 'system:package_code' FROM public.org_seats WHERE clerk_user_id = 'u1')
+    AND (SELECT seat_kind = 'phone' FROM public.org_seats WHERE clerk_user_id = 'u2'), 'D13 a code gives its person a web seat: ' || r::text);
+  PERFORM public.start_workspace_grant('p_hand', 10, 5, 'x', 'borce@sellton.ai', NULL, true);
+  PERFORM contract_fixture.check((SELECT seat_kind = 'web' FROM public.org_seats WHERE clerk_user_id = 'u3')
+    AND (SELECT seat_kind = 'phone' FROM public.org_seats WHERE clerk_user_id = 'u4'), 'D13 by hand: seats nobody decided');
+  PERFORM public.activate_package_checkout('cs_p', 'p_buy', 'solo', 50000, 'usd', 'pi_p', 'u5');
+  PERFORM contract_fixture.check((SELECT seat_kind_changed_at IS NOT NULL FROM public.org_seats WHERE clerk_user_id = 'u5') AND contract_fixture.is_open('p_buy'), 'D13 a package');
+  -- The phone plan's own card opens no web.
+  PERFORM contract_fixture.add_card('p_card'); PERFORM public.payment_lock_card_added('p_card');
+  PERFORM contract_fixture.check(contract_fixture.lock_of('p_card') = 'not_paid', 'D13 a card for the phone plan opens no web');
+  PERFORM public.redeem_package_code('G-WEB', 'p_web', 'a@web.io', 'u6');
+  PERFORM contract_fixture.check((SELECT seat_kind_changed_at IS NULL FROM public.org_seats WHERE clerk_user_id = 'u6'), 'D13 a web workspace keeps its seats');
 END $$;

@@ -15,10 +15,8 @@ UPDATE public.organization o
   FROM ended WHERE o.id = ended.organization_id AND o.work_access_mode = 'force_allow'
    AND starts_with(coalesce(o.work_access_reason, ''), 'Allowance');
 
-DROP TRIGGER IF EXISTS organization_unlock_phone_signup ON public.organization;
 DROP TRIGGER IF EXISTS organization_guard_access_columns ON public.organization;
 DROP TRIGGER IF EXISTS organization_lock_new_workspace ON public.organization;
-DROP FUNCTION IF EXISTS public.unlock_phone_signup();
 DROP FUNCTION IF EXISTS public.guard_workspace_access_columns();
 DROP FUNCTION IF EXISTS public.lock_new_workspace();
 DROP FUNCTION IF EXISTS public.payment_lock_card_removed(text);
@@ -28,6 +26,7 @@ DROP FUNCTION IF EXISTS public.payment_lock_card_added(text);
 DROP FUNCTION IF EXISTS public.end_workspace_grant(uuid, text, text, numeric, numeric, timestamptz);
 DROP FUNCTION IF EXISTS public.extend_workspace_grant(uuid, numeric, integer, text);
 DROP FUNCTION IF EXISTS public.start_workspace_grant(text, numeric, integer, text, text, text, boolean, uuid);
+DROP FUNCTION IF EXISTS public.open_web_seats(text, text, text);
 DROP FUNCTION IF EXISTS public.close_past_workspace_grant(text, text);
 DROP FUNCTION IF EXISTS public.workspace_is_archived(text);
 DROP FUNCTION IF EXISTS public.workspace_card_on_file(text);
