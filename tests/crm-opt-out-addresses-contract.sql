@@ -80,7 +80,7 @@ BEGIN
   PERFORM pg_temp.is(pg_temp.off(k) AND NOT pg_temp.off(here), 'a new record');
   PERFORM crm_take_opt_outs('oo-a', pg_temp.conn(), '[]', ARRAY['r2']);
   PERFORM pg_temp.is(pg_temp.listed('crm@two.example') <> '[]' AND pg_temp.listed('new@two.example') = '[]', 'another record still says it');
-  -- another map makes nothing new of a record that was taken before (M1), and takes none away (M2)
+  -- said under another map it is new, after a clear by hand too; read without it under another map it stays (M2)
   PERFORM pg_temp.clear(k, tagged, here);
   PERFORM crm_take_opt_outs('oo-a', pg_temp.conn(), '[{"record":"r3","emails":["crm@two.example"]}]', '{}', '{}', 'seven');
   PERFORM pg_temp.is(NOT pg_temp.off(k), 'taken with no map known: none of its own');
@@ -89,7 +89,10 @@ BEGIN
   PERFORM crm_take_opt_outs('oo-a', pg_temp.conn(), '[]', ARRAY['r3'], '{}', 'eleven');
   PERFORM pg_temp.is(pg_temp.listed('crm@two.example') <> '[]', 'withdrawn under another map');
   PERFORM crm_take_opt_outs('oo-a', pg_temp.conn(), '[{"record":"r3","emails":["crm@two.example"]}]', '{}', '{}', 'nine');
-  PERFORM pg_temp.is(NOT pg_temp.off(k) AND NOT pg_temp.off(tagged), 'another map overruled a person');
+  PERFORM pg_temp.is(pg_temp.off(k) AND pg_temp.off(tagged), 'the corrected option');
+  PERFORM pg_temp.clear(k, tagged);
+  PERFORM crm_take_opt_outs('oo-a', pg_temp.conn(), '[{"record":"r3","emails":["crm@two.example"]}]', '{}', '{}', 'nine');
+  PERFORM pg_temp.is(NOT pg_temp.off(k) AND NOT pg_temp.off(tagged), 'once under that map');
   PERFORM crm_take_opt_outs('oo-a', pg_temp.conn(), '[{"record":"r3n","emails":["crm@two.example"]}]', '{}', '{}', 'nine');
   PERFORM pg_temp.is(pg_temp.off(k), 'a record that was never taken');
   PERFORM pg_temp.clear(k);
@@ -130,6 +133,17 @@ BEGIN
   PERFORM pg_temp.is(v->'refused' = '[{"person": 0, "reason": "no_record"}]' AND pg_temp.listed('x@three.example', 'y@three.example') = '["y@three.example"]', 'no record: ' || v::text);
   PERFORM pg_temp.say('r10', NULL, 'n1@three.example', 'n2@three.example');
   PERFORM pg_temp.is(pg_temp.off(k), 'taken the next time');
+  -- said under another map while a contact cannot be written: taken stays, and that map says it again until it is written
+  PERFORM pg_temp.made('n5@three.example');
+  PERFORM crm_take_opt_outs('oo-a', pg_temp.conn(), '[{"record":"r13","emails":["n5@three.example"]}]', '{}', '{}', 'm5');
+  UPDATE contacts SET do_not_contact = false WHERE email = 'n5@three.example';
+  ALTER TABLE contacts ADD CONSTRAINT oo_never CHECK (email <> 'n5@three.example' OR NOT do_not_contact) NOT VALID;
+  PERFORM crm_take_opt_outs('oo-a', pg_temp.conn(), '[{"record":"r13","emails":["n5@three.example"]}]', '{}', '{}', 'm6');
+  ALTER TABLE contacts DROP CONSTRAINT oo_never;
+  PERFORM pg_temp.is((SELECT count(*) FROM crm_opt_out_records WHERE organization_id = 'oo-a' AND map = 'm5' AND taken) = 1, 'taken stays, the map waits');
+  PERFORM crm_take_opt_outs('oo-a', pg_temp.conn(), '[{"record":"r13","emails":["n5@three.example"]}]', '{}', '{}', 'm6');
+  PERFORM pg_temp.is((SELECT do_not_contact FROM contacts WHERE email = 'n5@three.example')
+                     AND (SELECT count(*) FROM crm_opt_out_records WHERE organization_id = 'oo-a' AND map = 'm6' AND taken) = 1, 'an opt-out is never lost');
   -- not taken under a map, taken later with none known: the map stays
   ALTER TABLE contacts ADD CONSTRAINT oo_never CHECK (email <> 'n4@three.example' OR NOT do_not_contact) NOT VALID;
   PERFORM pg_temp.made('n4@three.example');

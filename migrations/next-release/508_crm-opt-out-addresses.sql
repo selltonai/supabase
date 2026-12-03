@@ -9,8 +9,8 @@
 --                 admin and a backup hold both).
 --                 crm_opt_out_records: which record said so, the same way, and under which map. An opt-out is taken
 --                 once: a person who takes it off a contact in Sellton is not overruled by the same opt-out read again,
---                 whatever else changed there, another Do Not Contact map too; only by one that is new (the record was read
---                 without it in between, or it is another record or another file). An address is remembered as long as one
+--                 whatever else changed there; only by one that is new (the record was read without it in between, it is another
+--                 record or another file, or another Do Not Contact map says it: the clear was of what the old one said). An address is remembered as long as one
 --                 record that says it: read without it under the map it was taken with (or one of the two is not known), the
 --                 record goes and its addresses with it; another map says nothing about it. No flag of a contact is ever taken off.
 --                 crm_take_opt_outs is the only way in and the only check, one call a page: fed by what a connector or a CSV
@@ -68,7 +68,7 @@ COMMENT ON TABLE public.crm_opt_out_secrets IS
 COMMENT ON TABLE public.crm_opt_out_addresses IS
   'The email addresses a connector or a CSV import read as opted out (a keyed hash, no plain address): a contact a connector or a CSV import makes with one, or gives one, is set to Do Not Contact. A row a record that says it; source: its provider. Gone with its last record; kept as long as the workspace, unless erased.';
 COMMENT ON TABLE public.crm_opt_out_records IS
-  'The records outside that say an opt-out (a keyed hash), and under which Do Not Contact map (a signature): taken once it is not taken again, whatever the map. taken false: a contact could not be written, and it was never taken before. Gone when the record is read without it under that map.';
+  'The records outside that say an opt-out (a keyed hash), and under which Do Not Contact map (a signature): taken under one it is not taken again under that one. taken false: a contact could not be written, and it was never taken before. Gone when the record is read without it under that map.';
 
 CREATE OR REPLACE FUNCTION public.crm_opt_out_secret(p_organization_id text)
 RETURNS bytea
@@ -117,7 +117,7 @@ $$;
 -- p_check: the addresses contacts are about to be made with, or given. Answers {set [contact ids], refused [{id, reason}], shared
 -- [{person (index), address (a mark)}], listed [of p_check, the remembered ones]}. p_map: what is mapped as Do Not Contact,
 -- as a signature ('': not known, a file or a row that was read before the map was taken away: it is none of its own): a record is only
--- withdrawn under the map it was said with; another map makes nothing new. A person without a record is refused ({person, no_record}) and costs the others nothing. Of an opt-out that is new, the contact and whoever
+-- withdrawn under the map it was said with; said under another map it is new, until every contact was written. A person without a record is refused ({person, no_record}) and costs the others nothing. Of an opt-out that is new, the contact and whoever
 -- has one of the addresses is set to Do Not Contact; of one that was taken before, only the contact the record meets for the first time,
 -- and whoever has an address that is remembered for the first time. One whose contact could not be written counts as new the next time. A lock or a deadlock ends the call.
 CREATE OR REPLACE FUNCTION public.crm_take_opt_outs(
@@ -157,7 +157,8 @@ BEGIN
     SELECT COALESCE(jsonb_agg(to_jsonb(s)), '[]'::jsonb) INTO v_said FROM (
       SELECT p.n - 1 AS n, p.v->>'contact_id' AS contact_id, encode(h.record, 'hex') AS record,
              NOT EXISTS (SELECT 1 FROM public.crm_opt_out_records r
-                          WHERE r.organization_id = p_organization_id AND r.record_hash = h.record AND r.taken) AS new,
+                          WHERE r.organization_id = p_organization_id AND r.record_hash = h.record AND r.taken
+                             AND (r.map = p_map OR '' IN (r.map, p_map))) AS new,
              COALESCE((p.v->>'first_met')::boolean, false) AS first_met,
              e.address, encode(e.hash, 'hex') AS hash,
              split_part(e.address, '@', 1) = ANY (ARRAY[
@@ -218,8 +219,9 @@ BEGIN
     SELECT p_organization_id, decode(s.v->>'record', 'hex'), p_map, NOT bool_or((s.v->>'n')::integer = ANY (v_refused_of))
       FROM jsonb_array_elements(v_said) s(v) GROUP BY 2 ORDER BY 2
     ON CONFLICT (organization_id, record_hash) DO UPDATE
-       SET map = COALESCE(NULLIF(EXCLUDED.map, ''), r.map), taken = r.taken OR EXCLUDED.taken, at = clock_timestamp()
-     WHERE r.map <> COALESCE(NULLIF(EXCLUDED.map, ''), r.map) OR (EXCLUDED.taken AND NOT r.taken);
+       SET map = COALESCE(NULLIF(EXCLUDED.map, ''), r.map), taken = EXCLUDED.taken, at = clock_timestamp()
+     WHERE EXCLUDED.taken >= r.taken   -- taken stays taken; not all could be written under another map: that one is new the next time too
+       AND (r.map <> COALESCE(NULLIF(EXCLUDED.map, ''), r.map) OR r.taken <> EXCLUDED.taken);
     INSERT INTO public.crm_opt_out_addresses (organization_id, address_hash, record_hash, source)
     SELECT DISTINCT p_organization_id, decode(s.v->>'hash', 'hex'), decode(s.v->>'record', 'hex'), v_conn.provider
       FROM jsonb_array_elements(v_said) s(v) WHERE s.v->>'hash' IS NOT NULL ORDER BY 2, 3
