@@ -158,6 +158,53 @@ SELECT pg_temp.eq('left', (SELECT string_agg(named, ',') FROM crm_timeline_due),
 SELECT purge_crm_remote_fields();
 SELECT pg_temp.eq('off', pg_temp.words('note', 'f1')::bigint + (SELECT count(*) FROM crm_timeline_due), 0::bigint);
 
+-- the connection is closed, or its maps are saved, while a row is written
+CREATE FUNCTION pg_temp.beside(p_what text, p_sql text, p_row text) RETURNS text LANGUAGE plpgsql AS $$
+DECLARE v text;
+BEGIN
+  PERFORM dblink_exec('other', 'BEGIN');
+  PERFORM * FROM dblink('other', p_sql) AS t(s text);
+  PERFORM dblink_send_query('third', p_row);
+  PERFORM pg_sleep(0.4);
+  PERFORM dblink_exec('other', 'COMMIT');
+  SELECT string_agg(COALESCE(t.s, '-'), ' ') INTO v FROM dblink_get_result('third', false) AS t(s text);
+  PERFORM * FROM dblink_get_result('third', false) AS t(s text);
+  RETURN COALESCE(v, dblink_error_message('third'));
+END $$;
+UPDATE crm_external_ids SET tombstoned_at = NULL WHERE connection_id = pg_temp.id('c') AND object IN ('deal', 'person', 'company') AND remote_id IN ('1', '2');
+SELECT pg_temp.eq('maps', pg_temp.beside('maps', format('SELECT id::text FROM crm_connections WHERE id = %L FOR UPDATE', pg_temp.id('c')), format(
+  'SELECT (crm_sync_timeline(''tp-a'', %L, ''note'', %L, ''{}'')).skip_reason', pg_temp.id('c'), jsonb_build_array(jsonb_build_object('key', 'h1', 'names', '["deal:1"]'::jsonb, 'content', 'words-note-h1.', 'deal_id', pg_temp.of('deal', 1))))), '-');
+SELECT pg_temp.eq('written', pg_temp.words('note', 'h1'), 1);
+-- merged there (506) beside it: the note that names the record that went is off and asked for, the writer comes through
+SELECT pg_temp.eq('merged beside it', pg_temp.beside('merge', format('SELECT crm_move_link(''tp-a'', %L, NULL, ''deal'', ''1'', ''2'')', pg_temp.id('c')), format(
+  'SELECT (crm_sync_timeline(''tp-a'', %L, ''note'', %L, ''{}'')).skip_reason', pg_temp.id('c'), jsonb_build_array(jsonb_build_object('key', 'h2', 'names', '["deal:1"]'::jsonb, 'content', 'words-note-h2.', 'deal_id', pg_temp.of('deal', 1))))), '-');
+SELECT pg_temp.eq('off', pg_temp.words('note', 'h1') + pg_temp.words('note', 'h2'), 0);
+SELECT pg_temp.eq('and asked for', (SELECT string_agg(remote_id, ',' ORDER BY remote_id) FROM crm_timeline_items WHERE ask AND remote_id IN ('h1', 'h2')), 'h1,h2');
+-- the writer holds the lock, the merge waits for its end
+BEGIN;
+SELECT pg_temp.eq('written', pg_temp.put('note', 'h3', ARRAY['deal:2']), NULL);
+SELECT dblink_send_query('other', format('SELECT crm_move_link(''tp-a'', %L, NULL, ''deal'', ''2'', ''4'')', pg_temp.id('c')));
+SELECT pg_sleep(0.3);
+COMMIT;
+SELECT * FROM dblink_get_result('other') AS t(s text);
+SELECT * FROM dblink_get_result('other') AS t(s text);
+SELECT pg_temp.eq('off and asked for', pg_temp.words('note', 'h3') || (SELECT ask::text FROM crm_timeline_items WHERE remote_id = 'h3'), '0true');
+
+-- one person linked to two connections, taken off in two sessions the other way round: neither waits for the other
+INSERT INTO crm_providers (provider, display_name, is_crm) VALUES ('zed_crm', 'Zed CRM', true);
+INSERT INTO crm_connections (organization_id, provider, status, auth_type) VALUES ('tp-a', 'zed_crm', 'active', 'oauth');
+INSERT INTO crm_external_ids (organization_id, connection_id, object, sellton_id, remote_id)
+SELECT 'tp-a', c.id, 'person', gen_random_uuid(), 'two' || n FROM crm_connections c, generate_series(1, 2) n WHERE c.organization_id = 'tp-a';
+CREATE FUNCTION pg_temp.tomb(p_provider text, p_ref text) RETURNS text LANGUAGE sql AS $$
+  SELECT format('UPDATE crm_external_ids SET tombstoned_at = now() WHERE connection_id = %L AND remote_id = %L', c.id, p_ref) FROM crm_connections c WHERE c.organization_id = 'tp-a' AND c.provider = p_provider
+$$;
+SELECT dblink_exec('other', 'SET statement_timeout = ''5s'''), dblink_exec('third', 'SET statement_timeout = ''5s''');
+SELECT dblink_exec('other', 'BEGIN; SET CONSTRAINTS ALL IMMEDIATE'), dblink_exec('third', 'BEGIN; SET CONSTRAINTS ALL IMMEDIATE');
+SELECT dblink_exec('other', pg_temp.tomb('acme_crm', 'two1')), dblink_exec('third', pg_temp.tomb('zed_crm', 'two2'));
+SELECT dblink_exec('other', pg_temp.tomb('zed_crm', 'two1')), dblink_exec('third', pg_temp.tomb('acme_crm', 'two2'));
+SELECT dblink_exec('other', 'COMMIT'), dblink_exec('third', 'COMMIT');
+SELECT pg_temp.eq('two each', (SELECT count(*) FROM crm_external_ids WHERE remote_id LIKE 'two%' AND tombstoned_at IS NOT NULL), 4::bigint);
+
 -- the role's own limit: the change is short, its commit has its own time
 SELECT dblink_exec('other', 'SET statement_timeout = ''400ms''');
 SELECT dblink_exec('other', 'BEGIN');

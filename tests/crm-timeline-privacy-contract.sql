@@ -73,7 +73,7 @@ $$;
 
 DO $$
 DECLARE
-  c uuid; kase text; n integer; i integer; t uuid; x record; stamp timestamptz; run uuid; all_names text[] := ARRAY['deal:1', 'person:1', 'company:1'];
+  c uuid; kase text; n integer; i integer; t uuid; x record; stamp timestamptz; run uuid; before jsonb; all_names text[] := ARRAY['deal:1', 'person:1', 'company:1'];
 BEGIN
   PERFORM pg_temp.make();
   c := pg_temp.id('c');
@@ -202,6 +202,57 @@ BEGIN
   UPDATE crm_external_ids SET remote_deleted_at = now(), merged_into_remote_id = '2' WHERE connection_id = c AND object = 'person' AND remote_id = '1';
   PERFORM pg_temp.eq('merged', pg_temp.words('note', 'g1') || pg_temp.asked('note'), '0g1');
   UPDATE crm_external_ids SET remote_deleted_at = NULL, merged_into_remote_id = NULL WHERE connection_id = c;
+  -- a task a person finished or edited: exactly as they left it when a choice or the end of the connection takes it off; when the record
+  -- itself may not be seen any more, the words of the CRM go and theirs stay
+  UPDATE crm_connections SET status = 'active', settings = '{}' WHERE id = c;
+  PERFORM crm_note_records('tp-a', c, o2, '[{"remote_id": "1"}, {"remote_id": "2"}]') FROM unnest(ARRAY['deal', 'person', 'company']) o2;
+  FOREACH kase IN ARRAY ARRAY['filter', 'private on', 'private off', 'other pipeline', 'ended', 'the engine'] LOOP
+    DELETE FROM crm_timeline_items; DELETE FROM tasks;
+    PERFORM pg_temp.eq(kase || ': written', (SELECT count(pg_temp.put('activity', k, all_names, true)) FROM unnest(ARRAY['p1', 'p2', 'p3', 'p4', 'p5']) k), 0::bigint);
+    UPDATE tasks SET status = 'completed' WHERE id = crm_timeline_id(c, 'activity', 'p1', 'task');
+    UPDATE tasks SET status = 'completed', title = 'Mine' WHERE id = crm_timeline_id(c, 'activity', 'p2', 'task');
+    UPDATE tasks SET description = 'Typed' WHERE id = crm_timeline_id(c, 'activity', 'p3', 'task');
+    UPDATE tasks SET due_date = '2027-01-01' WHERE id = crm_timeline_id(c, 'activity', 'p4', 'task');
+    before := (SELECT jsonb_object_agg(k.metadata->>'crm_remote_id', to_jsonb(k)) FROM tasks k);
+    CASE kase
+      WHEN 'filter' THEN UPDATE crm_connections SET settings = settings || '{"pull_filter_remote_id": "7"}' WHERE id = c;
+      WHEN 'private on' THEN UPDATE crm_connections SET settings = settings || '{"pull_private_records": true}' WHERE id = c;
+      WHEN 'private off' THEN UPDATE crm_connections SET settings = settings - 'pull_private_records' WHERE id = c;
+      WHEN 'other pipeline' THEN UPDATE crm_connections SET settings = settings || '{"pull_pipeline_remote_ids": ["2"]}' WHERE id = c;
+      WHEN 'ended' THEN UPDATE crm_connections SET status = 'disconnected' WHERE id = c; UPDATE crm_connections SET status = 'active' WHERE id = c;
+      WHEN 'the engine' THEN PERFORM * FROM crm_sync_timeline('tp-a', c, 'activity', (SELECT jsonb_agg(jsonb_build_object('key', k, 'names', to_jsonb(all_names), 'remove', true, 'cause', 'choice'))
+        FROM unnest(ARRAY['p1', 'p2', 'p3', 'p4', 'p5']) k), '{}');
+    END CASE;
+    FOR x IN SELECT k.*, k.metadata->>'crm_remote_id' AS ref FROM tasks k LOOP
+      IF x.ref <> 'p5' AND to_jsonb(x) - 'ref' <> before->x.ref THEN RAISE EXCEPTION '%: % is not as it was: % %', kase, x.ref, to_jsonb(x), before->x.ref; END IF;
+      IF x.ref = 'p5' AND (x.status <> 'cancelled' OR x.description IS NOT NULL) THEN RAISE EXCEPTION '%: nobody''s: %', kase, to_jsonb(x); END IF;
+    END LOOP;
+    -- read again and judged hidden by the same choice, or marked by it once more: still as it was
+    PERFORM * FROM crm_sync_timeline('tp-a', c, 'activity', jsonb_build_array(jsonb_build_object('key', 'p1', 'names', to_jsonb(all_names), 'remove', true, 'waits', true)), '{}');
+    PERFORM crm_leave_out_links('tp-a', c, 'deal', ARRAY['1'], false) WHERE kase = 'other pipeline';
+    PERFORM pg_temp.eq(kase || ': still', (SELECT to_jsonb(k) FROM tasks k WHERE k.id = crm_timeline_id(c, 'activity', 'p1', 'task')), before->'p1');
+    -- it names another record now, or is private itself
+    PERFORM * FROM crm_sync_timeline('tp-a', c, 'activity', jsonb_build_array(jsonb_build_object('key', 'p1', 'names', '["deal:1"]'::jsonb, 'remove', true)), '{}');
+    PERFORM * FROM crm_sync_timeline('tp-a', c, 'activity', jsonb_build_array(jsonb_build_object('key', 'p4', 'names', to_jsonb(all_names), 'remove', true, 'cause', 'record')), '{}');
+    -- the record itself
+    PERFORM crm_leave_out_links('tp-a', c, 'deal', ARRAY['1']);
+    PERFORM pg_temp.eq(kase || ': theirs stays', (SELECT string_agg(concat_ws('/', k.metadata->>'crm_remote_id', k.status, k.title, COALESCE(k.description, '-'), COALESCE(k.due_date::date::text, '-'), COALESCE(k.contact_id::text, '-'), COALESCE(k.metadata->>'crm_deal_id', '-')), ' ' ORDER BY k.metadata->>'crm_remote_id') FROM tasks k),
+      'p1/completed/Activity in Acme CRM/-/-/-/- p2/completed/Mine/-/-/-/- p3/cancelled/Activity in Acme CRM/Typed/-/-/- p4/cancelled/Activity in Acme CRM/-/2027-01-01/-/- p5/cancelled/Activity in Acme CRM/-/-/-/-');
+    -- and back: the words of the CRM where nobody typed
+    UPDATE crm_connections SET settings = settings - 'pull_pipeline_remote_ids' - 'pull_filter_remote_id' WHERE id = c;
+    PERFORM crm_note_records('tp-a', c, 'deal', '[{"remote_id": "1"}]');
+    PERFORM pg_temp.put('activity', k, all_names, true) FROM unnest(ARRAY['p1', 'p2', 'p3', 'p4', 'p5']) k;
+    PERFORM pg_temp.eq(kase || ': back', (SELECT string_agg(concat_ws('/', k.metadata->>'crm_remote_id', k.status, replace(k.title, 'words-activity-', 'w-'), replace(k.description, 'words-activity-', 'w-'), k.due_date::date, k.contact_id IS NOT NULL, k.metadata ? 'words_off'), ' ' ORDER BY k.metadata->>'crm_remote_id') FROM tasks k),
+      'p1/completed/w-p1./w-p1./2026-12-09/t/f p2/completed/Mine/w-p2./2026-12-09/t/f p3/pending/w-p3./Typed/2026-12-09/t/f p4/pending/w-p4./w-p4./2027-01-01/t/f p5/pending/w-p5./w-p5./2026-12-09/t/f');
+  END LOOP;
+  UPDATE crm_connections SET settings = '{}' WHERE id = c;
+  PERFORM crm_note_records('tp-a', c, o2, '[{"remote_id": "1"}, {"remote_id": "2"}]') FROM unnest(ARRAY['deal', 'person', 'company']) o2;
+  -- deleted there: a finished task stays finished, the CRM's words go
+  DELETE FROM crm_timeline_items; DELETE FROM tasks;
+  PERFORM pg_temp.put('activity', 'p1', all_names, true);
+  UPDATE tasks SET status = 'completed';
+  PERFORM * FROM crm_sync_timeline('tp-a', c, 'activity', '[{"key": "p1", "remove": true}]', '{}');
+  PERFORM pg_temp.eq('gone there', (SELECT status::text || title FROM tasks), 'completedActivity in Acme CRM');
   -- a setting that says nothing of what may be seen takes nothing off
   UPDATE crm_connections SET status = 'active' WHERE id = c;
   PERFORM crm_note_records('tp-a', c, 'deal', '[{"remote_id": "1"}]');
