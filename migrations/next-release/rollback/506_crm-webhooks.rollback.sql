@@ -208,7 +208,7 @@ BEGIN
   END IF;
   FOR r IN SELECT n.id, n.contact_id FROM public.crm_opt_out_notes n WHERE n.done_at IS NULL ORDER BY n.id LOOP
     BEGIN
-      PERFORM public.crm_carry_opt_out_note(r.id);
+      PERFORM public.crm_carry_opt_out_note(r.id, NULL);   -- each to its end
     EXCEPTION WHEN OTHERS THEN
       RAISE WARNING '506 rollback: note of contact %: %', r.contact_id, SQLSTATE;
     END;
@@ -220,8 +220,8 @@ END;
 $$;
 DROP FUNCTION IF EXISTS public.crm_note_opt_out();
 DROP FUNCTION IF EXISTS public.crm_reopen_opt_out_notes();
-DROP PROCEDURE IF EXISTS public.crm_carry_opt_outs(integer, numeric);
-DROP FUNCTION IF EXISTS public.crm_carry_opt_out_note(bigint);
+DROP FUNCTION IF EXISTS public.crm_carry_opt_outs(integer, numeric);
+DROP FUNCTION IF EXISTS public.crm_carry_opt_out_note(bigint, timestamptz, integer);
 DROP FUNCTION IF EXISTS public.crm_opt_out_note_failed(bigint, text);
 DROP FUNCTION IF EXISTS public.crm_opt_out_group(text, uuid, boolean);
 DROP TABLE IF EXISTS public.crm_opt_out_notes;
