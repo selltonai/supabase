@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# 521 (what an import fills on companies, and its lookups), with the suites of 520, 519, 518, 515 and 485 on it, and the rollback.
+# 521 (what an import fills on companies, and its lookups), with the suites of 520, 519, 518, 515, 508 to 501 and 485 on it, and the rollback.
 # A disposable database only; never connects to any deployed environment.
 set -euo pipefail
 cd "$(dirname "$0")/.."
@@ -71,6 +71,12 @@ SUITES=(
   tests/crm-import-repeats-random.sql
   tests/crm-import-recovery-contract.sql
   tests/crm-csv-import-contract.sql
+  tests/crm-pipedrive-outbox-webhooks-contract.sql
+  tests/crm-connector-pull-contract.sql
+  tests/crm-opt-out-addresses-contract.sql
+  tests/crm-webhooks-contract.sql
+  tests/crm-universal-layer-contract.sql
+  tests/crm-providers-contract.sql
 )
 
 container="sellton-crm-import-company-data-$$"

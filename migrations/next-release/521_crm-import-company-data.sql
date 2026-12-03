@@ -2,20 +2,21 @@
 -- Migration: 521_crm-import-company-data
 -- Date:      2026-12-03
 -- Purpose:   PLAN_CRM_IMPORT_DATA_OFFERS_REPORTS_2026_12_03.md, E1, E2, E6 to E13 (confirmed by Borce 2026-12-03).
---            1. companies.brought_fields: which fields an import or a connector set, with the md5 of the value it set.
+--            1. companies.brought_fields: which of the fields of 2 an import or a connector set, with the md5 of its value.
 --            2. crm_insert_companies and crm_update_companies (501's bodies) also write description, industries,
 --               employee_count, size, founded_year and logo, and the marks. A field that holds a value is written over
 --               only when it still holds exactly what an import or a connector set (E12).
 --            3. company_work_queue (520) takes two more sources, crm_import and crm_sync, and keeps when a lookup of an
---               import touched its company. crm_queue_company_lookups queues the empty companies of one run (E2, E6).
+--               import or a sync touched its company, and what it filled. crm_queue_company_lookups queues the empty companies of one run (E2, E6).
 --            4. crm_import_company_data and crm_import_company_page: the numbers and the companies of one import.
 --            5. crm_undo_delete (519's body): a company that only its own lookup touched since is still untouched. An
---               undo takes the import's waiting lookups off the queue.
+--               undo takes the import's waiting lookups off the queue. crm_outbox_sweep (508's body): the same company is no
+--               change of Sellton's. What AI Ark filled is never sent to a customer's CRM (Modal store.push_companies).
 --            6. Two more issue kinds: value_kept, value_not_read.
 -- Projects:  selltonai-database/supabase (owner); selltonai-modal (crm_connect, company_work, the play's AI Ark writes);
 --            selltonai (the import's page).
 -- Contract:  Additive. No signature changes, no value of any existing row changes. Vendor neutral. docs/CONTRACT_CRM.md 9.19.
--- Depends:   501, 506, 518, 519, 520.
+-- Depends:   501, 506, 508, 518, 519, 520.
 -- Rollback:  rollback/521_crm-import-company-data.rollback.sql
 -- ============================================================
 
@@ -122,8 +123,7 @@ BEGIN
             public.crm_member_or_null(p_organization_id, r->>'assigned_to_user_id'),
             now(), d.description, d.industries, d.employee_count, d.size, d.founded_year, d.logo,
             NULLIF(jsonb_strip_nulls(jsonb_build_object(
-              'website', md5(NULLIF(r->>'website', '')), 'linkedin_url', md5(NULLIF(r->>'linkedin_url', '')),
-              'location', md5(NULLIF(r->>'location', '')), 'description', md5(d.description),
+              'description', md5(d.description),
               'industries', md5(array_to_string(d.industries, chr(31))), 'employee_count', md5(d.employee_count::text),
               'size', md5(d.size), 'founded_year', md5(d.founded_year::text), 'logo', md5(d.logo))), '{}'::jsonb))
     ON CONFLICT (organization_id, name) DO NOTHING
@@ -140,7 +140,7 @@ BEGIN
 END;
 $$;
 
--- 501's body, with the new fields and the marks. Website, LinkedIn address, location and owner are written as before.
+-- 501's body, with the new fields and their marks. Website, LinkedIn address, location and owner are written as before, unmarked.
 CREATE OR REPLACE FUNCTION public.crm_update_companies(
   p_organization_id text,
   p_rows            jsonb
@@ -179,8 +179,6 @@ BEGIN
                              THEN r.founded_year ELSE c.founded_year END,
          logo = CASE WHEN r.logo IS NOT NULL AND public.crm_may_bring(c.brought_fields, 'logo', c.logo) THEN r.logo ELSE c.logo END,
          brought_fields = NULLIF(COALESCE(c.brought_fields, '{}'::jsonb) || jsonb_strip_nulls(jsonb_build_object(
-           'website', md5(NULLIF(r.v->>'website', '')), 'linkedin_url', md5(NULLIF(r.v->>'linkedin_url', '')),
-           'location', md5(NULLIF(r.v->>'location', '')),
            'description', CASE WHEN public.crm_may_bring(c.brought_fields, 'description', c.description) THEN md5(r.description) END,
            'industries', CASE WHEN public.crm_may_bring(c.brought_fields, 'industries', array_to_string(c.industries, chr(31)))
                               THEN md5(array_to_string(r.industries, chr(31))) END,
@@ -207,9 +205,12 @@ ALTER TABLE public.company_work_queue ADD CONSTRAINT company_work_queue_source_c
   CHECK (source IN ('added_by_hand', 'list_upload', 'crm_import', 'crm_sync'));
 ALTER TABLE public.company_work_queue
   ADD COLUMN IF NOT EXISTS company_before timestamptz,
-  ADD COLUMN IF NOT EXISTS company_after timestamptz;
+  ADD COLUMN IF NOT EXISTS company_after timestamptz,
+  ADD COLUMN IF NOT EXISTS company_filled jsonb;
 COMMENT ON COLUMN public.company_work_queue.company_after IS
-  '521: companies.updated_at right after the lookup of an import saved what it found, company_before the one right before. An undo of the import takes a company whose only touch was this one.';
+  '521: companies.updated_at right after the lookup of an import or a sync saved what it found, company_before the one right before. A company whose only touch was this one is untouched for an undo and for crm_outbox_sweep.';
+COMMENT ON COLUMN public.company_work_queue.company_filled IS
+  '521: the fields this lookup filled, each with the md5 of the value, written before the save. A field that still holds it is never sent to a CRM.';
 
 -- The empty companies of one run (E2, E6): details only, never research. A page of the run's records, or of the companies
 -- it and the webhooks made (p_created_only: a later sync looks up only new ones); call again with next_after until it is NULL. Repeating it
@@ -265,6 +266,8 @@ BEGIN
         AND e.remote_id = x.remote_id AND e.organization_id = p_organization_id AND e.tombstoned_at IS NULL;
   END IF;
 
+  -- two runs at the same moment never ask for one domain twice
+  PERFORM pg_advisory_xact_lock(hashtextextended('crm_queue_company_lookups:' || p_organization_id, 0));
   WITH had AS MATERIALIZED (
     -- what the workspace asked already: open, done, or failed (under this very import; for a later sync under any)
     SELECT q.company_id, o.domain FROM public.company_work_queue q JOIN public.companies o ON o.id = q.company_id
@@ -299,7 +302,8 @@ $$;
 -- 4. The companies of one import ----------------------------------------------------------------------------------------
 -- Each company once, with one state:
 --   queued (a lookup waits or runs), filled (empty at the import, its lookup filled it), have_data, and for an empty one with
---   no lookup ahead: nothing_found, lookup_failed, no_address (no website and no LinkedIn page), same_domain.
+--   no lookup ahead: nothing_found, lookup_failed, no_address (no website and no LinkedIn page), not_asked (never queued:
+--   another company of its domain was, or the queueing did not get to it).
 CREATE OR REPLACE FUNCTION public.crm_import_company_states(p_organization_id text, p_import_id uuid)
 RETURNS TABLE (company_id uuid, created boolean, state text, waits_for_limit boolean)
 LANGUAGE plpgsql
@@ -339,7 +343,7 @@ BEGIN
               WHEN w.done OR NULLIF(btrim(c.ai_ark_company_id), '') IS NOT NULL THEN 'nothing_found'
               WHEN w.failed THEN 'lookup_failed'
               WHEN NOT public.crm_company_has_address(c) THEN 'no_address'
-              ELSE 'same_domain' END,
+              ELSE 'not_asked' END,
          COALESCE(w.blocked, false)
     FROM mine m
     JOIN public.companies c ON c.id = m.id AND c.organization_id = p_organization_id
@@ -347,7 +351,7 @@ BEGIN
 END;
 $$;
 
--- The numbers for the import's page, read live. `cannot_be_looked_up` is the sum of the four that follow it.
+-- The numbers for the import's page, read live. `cannot_be_looked_up` is the sum of the three that follow it.
 CREATE OR REPLACE FUNCTION public.crm_import_company_data(p_organization_id text, p_import_id uuid)
 RETURNS jsonb
 LANGUAGE sql
@@ -361,11 +365,11 @@ AS $$
     'queued', count(*) FILTER (WHERE s.state = 'queued'),
     'waiting_for_limit', count(*) FILTER (WHERE s.state = 'queued' AND s.waits_for_limit),
     'filled', count(*) FILTER (WHERE s.state = 'filled'),
-    'cannot_be_looked_up', count(*) FILTER (WHERE s.state IN ('no_address', 'nothing_found', 'same_domain', 'lookup_failed')),
+    'cannot_be_looked_up', count(*) FILTER (WHERE s.state IN ('no_address', 'nothing_found', 'lookup_failed')),
     'no_address', count(*) FILTER (WHERE s.state = 'no_address'),
     'nothing_found', count(*) FILTER (WHERE s.state = 'nothing_found'),
-    'same_domain', count(*) FILTER (WHERE s.state = 'same_domain'),
-    'lookup_failed', count(*) FILTER (WHERE s.state = 'lookup_failed'))
+    'lookup_failed', count(*) FILTER (WHERE s.state = 'lookup_failed'),
+    'not_asked', count(*) FILTER (WHERE s.state = 'not_asked'))
     FROM public.crm_import_company_states(p_organization_id, p_import_id) AS s
 $$;
 
@@ -448,6 +452,121 @@ BEGIN
     INTO v_gone USING p_import.restarts, p_import.finished_at, p_import.organization_id, p_object, p_import.run_id, p_ids,
           p_import.file_sha256;
   RETURN COALESCE(v_gone, '{}');
+END;
+$$;
+
+-- 508's body, with the one condition
+CREATE OR REPLACE FUNCTION public.crm_outbox_sweep(
+  p_organization_id text,
+  p_connection_id   uuid,
+  p_limit           integer DEFAULT 1000
+) RETURNS jsonb
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = public, pg_temp
+AS $$
+DECLARE
+  v_conn public.crm_connections := public.crm_connection_of(p_organization_id, p_connection_id);
+  v_limit integer := LEAST(GREATEST(COALESCE(p_limit, 1000), 1), 1000);
+  v_rows jsonb;
+BEGIN
+  IF v_conn.status <> 'active' OR NOT public.crm_provider_is_crm(v_conn.provider) THEN
+    RETURN jsonb_build_object('added', 0, 'dropped', 0, 'job_queued', false);
+  END IF;
+  WITH opted AS (
+    SELECT x.sellton_id, min(x.id) AS at
+      FROM public.crm_external_ids x
+      JOIN public.contacts ct ON ct.id = x.sellton_id AND ct.organization_id = p_organization_id
+     WHERE x.connection_id = p_connection_id AND x.organization_id = p_organization_id AND x.object = 'person'
+       AND x.tombstoned_at IS NULL AND x.remote_deleted_at IS NULL AND x.opt_out_pushed_at IS NULL
+       AND (ct.do_not_contact OR ct.unsubscribed_at IS NOT NULL)
+       -- D34: only when the admin named the remote's field
+       AND EXISTS (SELECT 1 FROM public.crm_field_maps f
+                    WHERE f.connection_id = p_connection_id AND f.object = 'person' AND f.map_kind = 'do_not_contact'
+                      AND f.remote_key IS NOT NULL)
+       AND NOT EXISTS (SELECT 1 FROM public.crm_sync_outbox o
+                        WHERE o.connection_id = p_connection_id AND o.object = 'person' AND o.sellton_id = x.sellton_id
+                          AND (o.status IN ('waiting', 'in_flight')
+                               OR (o.status = 'failed' AND o.finished_at > now() - interval '1 day')
+                               OR (o.status = 'done' AND o.finished_at > now() - interval '1 day'
+                                   AND o.finished_at >= GREATEST(ct.updated_at, x.updated_at))))
+     GROUP BY x.sellton_id
+     ORDER BY min(x.id)
+     LIMIT (v_limit + 1) / 2
+  ), changed AS (
+    SELECT x.object, x.sellton_id, min(r.updated_at) AS updated_at
+      FROM public.crm_external_ids x
+      JOIN LATERAL (
+        SELECT d.updated_at FROM public.deals d
+         WHERE x.object = 'deal' AND d.id = x.sellton_id AND d.organization_id = p_organization_id
+        UNION ALL
+        SELECT c.updated_at FROM public.companies c
+         WHERE x.object = 'company' AND c.id = x.sellton_id AND c.organization_id = p_organization_id
+        UNION ALL
+        SELECT ct.updated_at FROM public.contacts ct
+         WHERE x.object = 'person' AND ct.id = x.sellton_id AND ct.organization_id = p_organization_id
+      ) r ON true
+     WHERE x.connection_id = p_connection_id AND x.organization_id = p_organization_id
+       AND x.object IN ('deal', 'company', 'person')
+       AND x.tombstoned_at IS NULL AND x.remote_deleted_at IS NULL
+       AND r.updated_at > GREATEST(x.created_at, COALESCE(x.last_pulled_at, x.created_at),
+                                   COALESCE(x.last_pushed_at, x.created_at)) + interval '1 minute'
+       -- 521: what a lookup filled is not the customer's: a company nobody else touched is no change of Sellton's
+       AND NOT (x.object = 'company' AND EXISTS (
+             SELECT 1 FROM public.company_work_queue q
+              WHERE q.company_id = x.sellton_id AND q.kind = 'details' AND q.company_after = r.updated_at
+                AND q.company_before <= GREATEST(x.created_at, COALESCE(x.last_pulled_at, x.created_at),
+                                                 COALESCE(x.last_pushed_at, x.created_at)) + interval '1 minute'))
+       AND NOT EXISTS (SELECT 1 FROM public.crm_sync_outbox o
+                        WHERE o.connection_id = p_connection_id AND o.object = x.object
+                          AND o.sellton_id = x.sellton_id
+                          AND (o.status IN ('waiting', 'in_flight')
+                               OR (o.status = 'failed' AND o.finished_at >= r.updated_at)))
+     GROUP BY x.object, x.sellton_id
+     ORDER BY min(r.updated_at)
+     LIMIT v_limit
+  ), unlinked AS (
+    -- D21: a deal made in Sellton (by a person or by a reply) in the connection's push pipeline, not yet linked
+    SELECT 'deal'::text AS object, d.id AS sellton_id, d.created_at
+      FROM public.deals d
+     WHERE d.organization_id = p_organization_id
+       AND d.pipeline_id::text = v_conn.settings->>'push_pipeline_id'
+       AND d.source_kind IS DISTINCT FROM 'crm_sync'
+       AND d.created_at > v_conn.created_at
+       AND NOT EXISTS (SELECT 1 FROM public.crm_external_ids x
+                        WHERE x.organization_id = p_organization_id AND x.object = 'deal' AND x.sellton_id = d.id
+                          AND x.connection_id = p_connection_id)
+       AND NOT EXISTS (SELECT 1 FROM public.crm_sync_outbox o
+                        WHERE o.connection_id = p_connection_id AND o.object = 'deal' AND o.sellton_id = d.id
+                          AND (o.status IN ('waiting', 'in_flight')
+                               -- 508: what it waited for is linked since: once more
+                               OR (o.status = 'failed' AND NOT (o.error_code = 'create_not_certain' AND EXISTS (
+                                     SELECT 1 FROM public.crm_external_ids x
+                                      WHERE x.connection_id = p_connection_id AND x.organization_id = p_organization_id
+                                        AND ((x.object = 'person' AND x.sellton_id = d.primary_contact_id)
+                                             OR (x.object = 'company' AND x.sellton_id = d.company_id))
+                                        AND x.tombstoned_at IS NULL AND x.remote_deleted_at IS NULL
+                                        AND x.created_at > o.finished_at)))))
+     ORDER BY d.created_at
+     LIMIT v_limit
+  ), queued AS (
+    SELECT 0 AS part, row_number() OVER (ORDER BY op.at) AS n, 'person'::text AS object, op.sellton_id,
+           'update'::text AS operation
+      FROM opted op
+    UNION ALL
+    SELECT 1, row_number() OVER (ORDER BY ch.updated_at), ch.object, ch.sellton_id, 'update' FROM changed ch
+     WHERE NOT (ch.object = 'person' AND ch.sellton_id IN (SELECT op.sellton_id FROM opted op))
+    UNION ALL
+    SELECT 1, row_number() OVER (ORDER BY u.created_at), u.object, u.sellton_id, 'create' FROM unlinked u
+  )
+  SELECT COALESCE(jsonb_agg(z.row), '[]'::jsonb) INTO v_rows FROM (
+    SELECT jsonb_build_object('object', q.object, 'sellton_id', q.sellton_id, 'operation', q.operation) AS row
+      FROM queued q ORDER BY q.part, q.n, q.operation LIMIT v_limit
+  ) z;
+  IF jsonb_array_length(v_rows) = 0 THEN
+    RETURN jsonb_build_object('added', 0, 'dropped', 0, 'job_queued', false);
+  END IF;
+  RETURN public.crm_outbox_add(p_organization_id, p_connection_id, v_rows);
 END;
 $$;
 

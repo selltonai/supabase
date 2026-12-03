@@ -54,11 +54,11 @@ BEGIN
                      ('Makes things.'::text, '{Software,Retail}'::text, 120, 1999, 'Berlin, Germany'::text)::text);
   PERFORM pg_temp.is('status', c.processing_status, 'imported'::text);
   SELECT count(*) INTO n FROM jsonb_object_keys(c.brought_fields);
-  PERFORM pg_temp.is('marks', n, 7);
+  PERFORM pg_temp.is('marks', n, 5);
   PERFORM pg_temp.is('mark of the description', c.brought_fields->>'description', md5('Makes things.'));
   PERFORM pg_temp.is('mark of the industries', c.brought_fields->>'industries', md5('Software' || chr(31) || 'Retail'));
   PERFORM pg_temp.is('mark of the count', c.brought_fields->>'employee_count', md5('120'));
-  PERFORM pg_temp.is('only the website', (pg_temp.co('Bare')).brought_fields, jsonb_build_object('website', md5('https://bare.example.com')));
+  PERFORM pg_temp.is('a website is no mark', (pg_temp.co('Bare')).brought_fields IS NULL, true);
   PERFORM pg_temp.is('none', (pg_temp.co('Name only')).brought_fields IS NULL, true);
   -- a taken name: the company that is there, nothing of it changed
   PERFORM public.crm_insert_companies('org_data', '[{"key": "x", "name": "Name only", "description": "no"}]');
@@ -93,6 +93,7 @@ BEGIN
   PERFORM public.crm_update_companies('org_data', jsonb_build_array(jsonb_build_object('id', v, 'location', '', 'assigned_to_user_id', 'user_data')));
   c := pg_temp.co('There');
   PERFORM pg_temp.is('as before', c.website || COALESCE(c.location, '-') || c.assigned_to_user_id, 'https://there.example.com-user_data'::text);
+  PERFORM pg_temp.is('and unmarked', c.brought_fields ?| ARRAY['website', 'linkedin_url', 'location'], false);
   -- an owner alone marks nothing
   INSERT INTO public.companies (organization_id, name) VALUES ('org_data', 'Owned') RETURNING id INTO v;
   PERFORM public.crm_update_companies('org_data', jsonb_build_array(jsonb_build_object('id', v, 'assigned_to_user_id', 'user_data')));
@@ -143,8 +144,8 @@ DECLARE i record; v jsonb; n integer;
 BEGIN
   SELECT * INTO i FROM ids;
   v := public.crm_import_company_data('org_data', i.imp);
-  PERFORM pg_temp.is('before', v - ARRAY['companies'], '{"have_data": 4, "queued": 0, "waiting_for_limit": 0, "filled": 0, "cannot_be_looked_up": 7,
-    "no_address": 3, "nothing_found": 1, "same_domain": 3, "lookup_failed": 0}'::jsonb);
+  PERFORM pg_temp.is('before', v - ARRAY['companies'], '{"have_data": 4, "queued": 0, "waiting_for_limit": 0, "filled": 0, "cannot_be_looked_up": 4,
+    "no_address": 3, "nothing_found": 1, "not_asked": 3, "lookup_failed": 0}'::jsonb);
   PERFORM pg_temp.is('companies once', v->>'companies', '11'::text);
 
   -- pages of four records, a page twice, and the whole again: one row per empty company with an address, one per domain
@@ -162,8 +163,8 @@ BEGIN
        WHERE q.source_id = i.imp AND c.name <> 'L2 linkedin') || '/details/crm_import/false/user_data' AS x
        UNION ALL SELECT 'L2 linkedin/details/crm_import/false/user_data') y));
   v := public.crm_import_company_data('org_data', i.imp);
-  PERFORM pg_temp.is('after', v - ARRAY['companies'], '{"have_data": 4, "queued": 2, "waiting_for_limit": 0, "filled": 0, "cannot_be_looked_up": 5,
-    "no_address": 3, "nothing_found": 1, "same_domain": 1, "lookup_failed": 0}'::jsonb);
+  PERFORM pg_temp.is('after', v - ARRAY['companies'], '{"have_data": 4, "queued": 2, "waiting_for_limit": 0, "filled": 0, "cannot_be_looked_up": 4,
+    "no_address": 3, "nothing_found": 1, "not_asked": 1, "lookup_failed": 0}'::jsonb);
   PERFORM pg_temp.is('no status changed', (SELECT count(*) FROM public.companies WHERE organization_id = 'org_data' AND name ~ '^L\d' AND processing_status IS NOT NULL), 0::bigint);
   PERFORM pg_temp.is('the page', (SELECT count(*) FROM public.crm_import_company_page('org_data', i.imp, 'queued')), 2::bigint);
   PERFORM pg_temp.is('the page goes on', (SELECT count(*) FROM public.crm_import_company_page('org_data', i.imp, NULL,
@@ -272,7 +273,32 @@ BEGIN
 END;
 $$;
 
--- 7. Who may call, and the issue kinds --------------------------------------------------------------------------------------
+-- 7. What a lookup filled is no change for the outbox -------------------------------------------------------------------------
+DO $$
+DECLARE conn uuid; nm text; b timestamptz; a timestamptz; n integer := 0;
+BEGIN
+  INSERT INTO public.crm_connections (organization_id, provider, status, settings) VALUES ('org_data', 'hubspot', 'active', '{}') RETURNING id INTO conn;
+  FOREACH nm IN ARRAY ARRAY['S lookup', 'S lookup then person', 'S person then lookup', 'S person', 'S none'] LOOP
+    n := n + 1;
+    INSERT INTO public.companies (organization_id, name, website, updated_at) VALUES ('org_data', nm, 'https://s' || n || '.example.com', now() - interval '3 hours');
+    INSERT INTO public.crm_external_ids (organization_id, connection_id, object, sellton_id, remote_id, created_at, last_pulled_at)
+    SELECT 'org_data', conn, 'company', c.id, 'r' || n, now() - interval '2 hours', now() - interval '2 hours' FROM public.companies c WHERE c.name = nm;
+  END LOOP;
+  UPDATE public.companies SET description = 'A person''s.' WHERE name IN ('S person', 'S person then lookup');
+  FOREACH nm IN ARRAY ARRAY['S lookup', 'S lookup then person', 'S person then lookup'] LOOP
+    SELECT updated_at INTO b FROM public.companies WHERE name = nm;
+    UPDATE public.companies SET employee_count = 7 WHERE name = nm RETURNING updated_at INTO a;
+    INSERT INTO public.company_work_queue (organization_id, company_id, kind, source, source_id, requested_by, status, company_before, company_after)
+    SELECT 'org_data', c.id, 'details', 'crm_sync', gen_random_uuid(), 'u', 'done', b, a FROM public.companies c WHERE c.name = nm;
+  END LOOP;
+  UPDATE public.companies SET description = 'A person''s.' WHERE name = 'S lookup then person';
+  PERFORM public.crm_outbox_sweep('org_data', conn);
+  PERFORM pg_temp.is('swept', (SELECT string_agg(c.name, ', ' ORDER BY c.name) FROM public.crm_sync_outbox o JOIN public.companies c ON c.id = o.sellton_id WHERE o.connection_id = conn),
+                     'S lookup then person, S person, S person then lookup'::text);
+END;
+$$;
+
+-- 8. Who may call, and the issue kinds --------------------------------------------------------------------------------------
 DO $$
 DECLARE f text;
 BEGIN
