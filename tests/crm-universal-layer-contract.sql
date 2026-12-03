@@ -553,6 +553,10 @@ BEGIN
   v := purge_crm_ended(a, now(), 100);
   SELECT count(*) INTO n FROM crm_create_attempts WHERE connection_id = c.id;
   IF (v->>'create_attempts')::int <> 1 OR n <> 2 THEN RAISE EXCEPTION 'attempts: % %', v, n; END IF;
+  -- a batch each call, as everything else
+  INSERT INTO crm_create_attempts (organization_id, connection_id, object, sellton_id, started_at)
+  SELECT a, c.id, 'person', sellton_id, now() - interval '31 days' FROM crm_external_ids WHERE connection_id = c.id AND remote_id IN ('Out 11', 'Out 12', 'Out 13');
+  IF (purge_crm_ended(a, now(), 2)->>'create_attempts')::int <> 2 OR (purge_crm_ended(a, now(), 2)->>'create_attempts')::int <> 1 THEN RAISE EXCEPTION 'attempts, a batch'; END IF;
 END $$;
 
 -- 7c. a raised budget wakes what waits for it, of this connection only (third check 9e)

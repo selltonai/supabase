@@ -30,7 +30,11 @@ EXCEPTION WHEN query_canceled OR OTHERS THEN   -- the person's own write stands,
 END;
 $$;
 
-CREATE OR REPLACE FUNCTION public.crm_carry_opt_out_note(p_id bigint)
+CREATE OR REPLACE FUNCTION public.crm_carry_opt_out_note(
+  p_id      bigint,
+  p_until   timestamptz DEFAULT clock_timestamp() + interval '400 milliseconds',
+  p_wait_ms integer DEFAULT 100
+)
 RETURNS text
 LANGUAGE plpgsql
 SECURITY DEFINER
@@ -47,7 +51,9 @@ DECLARE
   v_live uuid[];
   v_missed uuid[];
   v_failed uuid[] := '{}'::uuid[];
+  v_rest uuid[] := '{}'::uuid[];
   v_one uuid;
+  v_wait integer := LEAST(GREATEST(COALESCE(p_wait_ms, 100), 5), 100);
   v_error text;
   v_result text;
 BEGIN
@@ -68,7 +74,8 @@ BEGIN
      WHERE f.holds AND (f.flag = v.flag OR (v.flag = 'check' AND NOT f.flag = ANY (v.seen) AND NOT EXISTS (
              SELECT 1 FROM public.crm_opt_out_notes n
               WHERE n.contact_id = ANY (v.contact_id || COALESCE(v_all, '{}'::uuid[])) AND n.flag = f.flag AND n.id > v.id)));
-    v_want := ARRAY(SELECT t FROM unnest(COALESCE(v.targets, v_all)) t WHERE t = ANY (v_all) ORDER BY t);
+    v_want := ARRAY(SELECT u.t FROM unnest(COALESCE(v.targets, v_all)) WITH ORDINALITY u(t, n) WHERE u.t = ANY (v_all)
+                     ORDER BY CASE WHEN v.tries > 0 THEN u.n END, u.t);   -- tried before: those that failed are its last
     v_missed := ARRAY(SELECT t FROM unnest(v_want) t WHERE NOT COALESCE(t = ANY (v_live), false));
     IF cardinality(v_flags) = 0 THEN
       v_result := CASE v.flag WHEN 'check' THEN 'nothing' ELSE 'superseded' END;
@@ -76,9 +83,11 @@ BEGIN
     ELSIF cardinality(v_want) = 0 THEN
       v_result := 'not_merged';
     ELSE
-      FOREACH v_one IN ARRAY v_want LOOP
+      FOR i IN 1..cardinality(v_want) LOOP
+        v_one := v_want[i];
         CONTINUE WHEN v_one = ANY (v_missed);
         BEGIN
+          PERFORM set_config('lock_timeout', GREATEST(LEAST(v_wait, ceil(extract(epoch FROM p_until - clock_timestamp()) * 1000)), 5) || 'ms', true);
           UPDATE public.contacts ct
              SET do_not_contact = ct.do_not_contact OR 'do_not_contact' = ANY (v_flags),
                  unsubscribed_at = COALESCE(ct.unsubscribed_at, CASE WHEN 'unsubscribed_at' = ANY (v_flags) THEN v_contact.left_at END),
@@ -89,42 +98,63 @@ BEGIN
         EXCEPTION WHEN query_canceled OR OTHERS THEN   -- the others are carried; the note waits for this one
           v_failed := v_failed || v_one;
           v_error := SQLSTATE;
+          v_wait := CASE WHEN SQLSTATE = '55P03' THEN 5 ELSE v_wait END;
         END;
+        IF clock_timestamp() >= p_until THEN
+          v_rest := ARRAY(SELECT t FROM unnest(v_want[i + 1:]) t WHERE NOT t = ANY (v_missed));
+          EXIT;
+        END IF;
       END LOOP;
-      v_result := CASE WHEN cardinality(v_failed) > 0 THEN NULL
+      v_result := CASE WHEN cardinality(v_failed || v_rest) > 0 THEN NULL
                        WHEN cardinality(v_missed) = cardinality(v_want) THEN 'disconnected' ELSE 'carried' END;
     END IF;
   END IF;
   UPDATE public.crm_opt_out_notes n
      SET done_at = CASE WHEN v_result IS NOT NULL THEN now() END, result = v_result,
-         targets = CASE WHEN v_result IS NULL THEN v_failed ELSE n.targets END,
+         targets = CASE WHEN v_result IS NULL THEN v_rest || v_failed ELSE n.targets END,
          missed = NULLIF(ARRAY(SELECT DISTINCT t FROM unnest(COALESCE(n.missed, '{}'::uuid[]) || COALESCE(v_missed, '{}'::uuid[])) t),
                          '{}'::uuid[])
    WHERE n.id = v.id;
-  IF v_result IS NULL THEN
+  IF cardinality(v_failed) > 0 THEN
     PERFORM public.crm_opt_out_note_failed(v.id, v_error);
   END IF;
-  RETURN COALESCE(v_result, 'waits');
+  RETURN COALESCE(v_result, CASE WHEN cardinality(v_failed) > 0 THEN 'waits' ELSE 'goes_on' END);
 END;
 $$;
 
-CREATE OR REPLACE PROCEDURE public.crm_carry_opt_outs(p_limit integer DEFAULT 500, p_seconds numeric DEFAULT 20)
+CREATE OR REPLACE FUNCTION public.crm_carry_opt_outs(p_limit integer DEFAULT 100, p_seconds numeric DEFAULT 0.4)
+RETURNS integer
 LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = public, pg_temp
+SET lock_timeout = '100ms'
 AS $$
 DECLARE
-  v_until timestamptz := clock_timestamp() + make_interval(secs => LEAST(GREATEST(COALESCE(p_seconds, 20), 1), 50));
+  v_until timestamptz;
   v_id bigint := 0;
-  v_lock bigint := hashtextextended('crm_carry_opt_outs', 0);
+  v_wait integer := 100;
+  v_count integer := 0;
 BEGIN
-  IF NOT pg_try_advisory_lock(v_lock) THEN
-    RETURN;
+  IF NOT pg_try_advisory_xact_lock(hashtextextended('crm_carry_opt_outs', 0)) THEN
+    RETURN 0;
   END IF;
-  FOR i IN 1..LEAST(GREATEST(COALESCE(p_limit, 500), 1), 5000) LOOP
+  BEGIN
+    DELETE FROM public.crm_opt_out_notes d WHERE d.id IN (
+      SELECT n.id FROM public.crm_opt_out_notes n
+       WHERE n.done_at < now() - interval '30 days' AND (n.missed IS NULL OR n.done_at < now() - interval '1 year') LIMIT 1000);
+  EXCEPTION WHEN query_canceled OR OTHERS THEN   -- the next call tries again
+    RAISE WARNING 'crm_carry_opt_outs: the old notes stay: %', SQLSTATE;
+  END;
+  v_until := clock_timestamp() + make_interval(secs => LEAST(GREATEST(COALESCE(p_seconds, 0.4), 0.01), 0.4));
+  FOR i IN 1..LEAST(GREATEST(COALESCE(p_limit, 100), 1), 100) LOOP
     SELECT n.id INTO v_id FROM public.crm_opt_out_notes n
      WHERE n.done_at IS NULL AND n.run_after <= clock_timestamp() AND n.id > v_id ORDER BY n.id LIMIT 1;
     EXIT WHEN v_id IS NULL;
+    v_count := v_count + 1;
     BEGIN
-      PERFORM public.crm_carry_opt_out_note(v_id);
+      IF public.crm_carry_opt_out_note(v_id, v_until, v_wait) = 'waits' THEN
+        v_wait := 5;
+      END IF;
     EXCEPTION WHEN query_canceled OR OTHERS THEN
       RAISE WARNING 'crm_carry_opt_outs: note % not carried: %', v_id, SQLSTATE;
       BEGIN
@@ -133,14 +163,9 @@ BEGIN
         RAISE WARNING 'crm_carry_opt_outs: note % not put back: %', v_id, SQLSTATE;
       END;
     END;
-    COMMIT;
     EXIT WHEN clock_timestamp() >= v_until;
   END LOOP;
-  DELETE FROM public.crm_opt_out_notes d WHERE d.id IN (
-    SELECT n.id FROM public.crm_opt_out_notes n
-     WHERE n.done_at < now() - interval '30 days' AND (n.missed IS NULL OR n.done_at < now() - interval '1 year') LIMIT 1000);
-  COMMIT;
-  PERFORM pg_advisory_unlock(v_lock);
+  RETURN v_count;
 END;
 $$;
 
@@ -283,7 +308,7 @@ CREATE TRIGGER trg_crm_reopen_opt_out_notes
 REVOKE ALL ON FUNCTION public.crm_reopen_opt_out_notes() FROM PUBLIC, anon, authenticated;
 GRANT EXECUTE ON FUNCTION public.crm_reopen_opt_out_notes() TO service_role;
 
-DROP FUNCTION IF EXISTS public.crm_look_for_opt_outs();
+DROP FUNCTION IF EXISTS public.crm_look_for_opt_outs(timestamptz);
 DROP FUNCTION IF EXISTS public.crm_take_opt_outs(text, uuid, jsonb, text[], text[], text);
 DROP FUNCTION IF EXISTS public.crm_opt_out_erase_address(text, text);
 DROP FUNCTION IF EXISTS public.crm_opt_out_erase_workspace(text);

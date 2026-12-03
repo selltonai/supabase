@@ -394,7 +394,7 @@ BEGIN
   -- nobody but the service may run it
   IF has_function_privilege('public', 'public.crm_carry_opt_outs(integer, numeric)', 'EXECUTE') OR has_function_privilege('anon', 'public.crm_carry_opt_outs(integer, numeric)', 'EXECUTE')
      OR has_function_privilege('authenticated', 'public.crm_carry_opt_outs(integer, numeric)', 'EXECUTE') OR NOT has_function_privilege('service_role', 'public.crm_carry_opt_outs(integer, numeric)', 'EXECUTE')
-     THEN RAISE EXCEPTION 'the procedure is open'; END IF;
+     THEN RAISE EXCEPTION 'the carrying is open'; END IF;
   -- deleted or not must be said (second review 13)
   BEGIN
     PERFORM crm_set_links_deleted(a, c.id, v_run, 'deal', ARRAY['m1'], NULL);
@@ -547,7 +547,7 @@ BEGIN
       'crm_stage_records(text, uuid, uuid, text, jsonb)', 'crm_set_links_deleted(text, uuid, uuid, text, text[], boolean)',
       'crm_move_link(text, uuid, uuid, text, text, text)', 'crm_set_webhook_secret(text, uuid, text)',
       'crm_clear_connection_secret(text, uuid)', 'purge_crm_sync(text, timestamptz, integer)',
-      'crm_opt_out_group(text, uuid, boolean)', 'crm_opt_out_note_failed(bigint, text)', 'crm_look_for_opt_outs()', 'crm_carry_opt_out_note(bigint)', 'crm_set_webhook_url(text, uuid, text)', 'purge_crm_ended(text, timestamptz, integer)',
+      'crm_opt_out_group(text, uuid, boolean)', 'crm_opt_out_note_failed(bigint, text)', 'crm_look_for_opt_outs(timestamptz)', 'crm_carry_opt_out_note(bigint, timestamptz, integer)', 'crm_carry_opt_outs(integer, numeric)', 'crm_set_webhook_url(text, uuid, text)', 'purge_crm_ended(text, timestamptz, integer)',
       'purge_crm_ended_all(integer, numeric)', 'crm_note_opt_out()', 'crm_deal_is_synced(text, uuid)',
       'crm_aged_open_deals(text[], timestamptz, integer, uuid, boolean)'] LOOP
     IF has_function_privilege('anon', 'public.' || t, 'EXECUTE') OR has_function_privilege('authenticated', 'public.' || t, 'EXECUTE')
