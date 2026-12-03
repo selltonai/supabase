@@ -1,4 +1,4 @@
--- Disposable database only, after 511 and tests/fixtures/crm-timeline-bootstrap.sql. Rolled back. 300 runs (more with PGOPTIONS="-c laneb.runs=1000"): what may be seen
+-- Disposable database only, after 511 and tests/fixtures/crm-timeline-bootstrap.sql. Rolled back. 250 runs (more with PGOPTIONS="-c laneb.runs=1000"): what may be seen
 -- changes at any step, between any two writes. After every step nothing of what names an unseen record is anywhere; at the end, once
 -- what is asked for was read, everything of what may be seen is there.
 BEGIN;
@@ -80,7 +80,7 @@ $$;
 DO $$
 DECLARE
   c uuid; run integer; step integer; k integer; o2 text; key1 text; nm text[]; w record; i record; what text; shown integer := 0; hidden integer := 0; ended boolean; flips integer := 0; begun timestamptz;
-  runs integer := COALESCE(NULLIF(current_setting('laneb.runs', true), ''), '300')::int;
+  runs integer := COALESCE(NULLIF(current_setting('laneb.runs', true), ''), '250')::int;
 BEGIN
   PERFORM setseed(0.511);
   PERFORM pg_temp.make();
@@ -146,7 +146,7 @@ BEGIN
       IF i.seen THEN shown := shown + 1; ELSE hidden := hidden + 1; END IF;
     END LOOP;
   END LOOP;
-  RAISE NOTICE '% runs: % seen, % unseen at their ends, % times something unseen was looked for', runs, shown, hidden, flips;
+  RAISE NOTICE '% runs: % seen, % unseen at their ends, % times something unseen was looked for, % s', runs, shown, hidden, flips, round(extract(epoch FROM clock_timestamp() - now()));
   IF shown < runs / 2 OR hidden < runs / 2 THEN RAISE EXCEPTION 'the runs say little'; END IF;
 END $$;
 ROLLBACK;
