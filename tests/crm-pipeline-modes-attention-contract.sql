@@ -228,6 +228,27 @@ BEGIN
   PERFORM pg_temp.eq((SELECT COUNT(*)::INTEGER FROM public.crm_followup_starts WHERE finished_at IS NULL), 0, '3 the due read finished the start');
   PERFORM pg_temp.eq((SELECT COUNT(*)::INTEGER FROM public.claim_crm_due_deals('org_md_a', NOW() + INTERVAL '9 days', 500)), 0, '3 and nothing is due early');
   PERFORM pg_temp.eq((SELECT COUNT(*)::INTEGER FROM public.crm_due_nurture_workspaces(NOW() + INTERVAL '300 days') WHERE organization_id = 'org_md_a'), 1, '3 and it is due in time');
+  -- a start whose batch fails never blocks the others: it goes to the back, nothing of it is due, and it is tried again
+  PERFORM public.set_crm_pipeline_mode('org_md_a', pg_temp.p('Upsell'), 'u_md', 'engage');
+  PERFORM public.set_crm_pipeline_mode('org_md_a', pg_temp.p('Upsell'), 'u_md', 'nurture');
+  PERFORM public.set_crm_pipeline_mode('org_md_a', pg_temp.p('Told mode'), 'u_md', 'nurture');
+  UPDATE public.crm_followup_starts SET started_at = NOW() - INTERVAL '1 hour' WHERE pipeline_id = pg_temp.p('Upsell');
+  SET LOCAL session_replication_role = replica;
+  UPDATE public.deals SET next_nurture_at = NOW() - INTERVAL '60 days' WHERE pipeline_id = pg_temp.p('Upsell');
+  SET LOCAL session_replication_role = origin;
+  EXECUTE 'CREATE FUNCTION pg_temp.boom() RETURNS TRIGGER LANGUAGE plpgsql AS $b$ BEGIN RAISE EXCEPTION ''boom''; END $b$';
+  EXECUTE FORMAT('CREATE TRIGGER zz_boom BEFORE UPDATE ON public.deals FOR EACH ROW WHEN (OLD.pipeline_id = %L) EXECUTE FUNCTION pg_temp.boom()', pg_temp.p('Upsell'));
+  r := public.crm_run_followup_starts();
+  PERFORM pg_temp.eq(r->>'pipeline_id', pg_temp.p('Upsell')::TEXT, '3 the oldest first');
+  PERFORM pg_temp.eq((r->>'failed')::BOOLEAN, TRUE, '3 it says it failed');
+  PERFORM pg_temp.eq((SELECT tried_at IS NOT NULL AND finished_at IS NULL FROM public.crm_followup_starts WHERE pipeline_id = pg_temp.p('Upsell')), TRUE, '3 tried, open');
+  PERFORM pg_temp.eq(COALESCE(current_setting('app.crm_keep_updated_at', TRUE), ''), '', '3 the switch is put back after a failure');
+  PERFORM * FROM public.crm_due_nurture_workspaces(NOW());
+  PERFORM pg_temp.eq((SELECT finished_at IS NOT NULL FROM public.crm_followup_starts WHERE pipeline_id = pg_temp.p('Told mode')), TRUE, '3 the other start is finished');
+  PERFORM pg_temp.eq((SELECT COUNT(*)::INTEGER FROM public.claim_crm_due_deals('org_md_a', NOW(), 500)), 0, '3 nothing of the failing one is due');
+  DROP TRIGGER zz_boom ON public.deals;
+  PERFORM * FROM public.crm_due_nurture_workspaces(NOW());
+  PERFORM pg_temp.eq((SELECT COUNT(*)::INTEGER FROM public.crm_followup_starts WHERE finished_at IS NULL), 0, '3 and it is finished once it can be');
   PERFORM public.set_crm_pipeline_mode('org_md_a', pg_temp.p('Upsell'), 'u_md', 'monitor');
   PERFORM pg_temp.refused('SELECT public.crm_run_followup_starts(0)', '22023', 'input_invalid');
   PERFORM pg_temp.refused('SELECT public.crm_run_followup_starts(2001)', '22023', 'input_invalid');

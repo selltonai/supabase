@@ -217,43 +217,27 @@ BEGIN
     RETURN JSONB_BUILD_OBJECT('pipeline_id', NULL, 'looked_at', 0, 'written', 0, 'skipped_locked', 0, 'finished', FALSE, 'waiting', 0);
   END IF;
 
-  -- The days count from the batch that takes the first deal. A start that is still not finished a day later (nobody ran it,
-  -- or a deal stayed locked) begins again from now, else its first days would be past when it is finished and due at once.
-  IF v_start.anchor_at IS NULL OR v_start.anchor_at < p_now - INTERVAL '1 day' THEN
-    v_start.anchor_at := GREATEST(v_start.started_at, p_now);
-    v_start.done := 0;
-    v_start.cursor_activity_at := NULL;
-    v_start.cursor_deal_id := NULL;
-    SELECT COUNT(*) INTO v_total
-    FROM public.deals d
-    WHERE d.organization_id = v_start.organization_id AND d.pipeline_id = v_start.pipeline_id
-      AND d.closed_at IS NULL AND d.nurture_enabled;
-    v_start.per_day := GREATEST(20, CEIL(v_total / 60.0)::BIGINT);
-    v_start.first_at := v_start.anchor_at + MAKE_INTERVAL(days => COALESCE(
-      (SELECT pr.early_days FROM public.pipeline_nurture_prefs pr WHERE pr.pipeline_id = v_start.pipeline_id), 14));
-  END IF;
+  -- A batch that fails takes back its own writes only: the start is marked tried, goes behind the others, and is tried again.
+  BEGIN
+    -- The days count from the batch that takes the first deal. A start that is still not finished a day later (nobody ran it,
+    -- or a deal stayed locked) begins again from now, else its first days would be past when it is finished and due at once.
+    IF v_start.anchor_at IS NULL OR v_start.anchor_at < p_now - INTERVAL '1 day' THEN
+      v_start.anchor_at := GREATEST(v_start.started_at, p_now);
+      v_start.done := 0;
+      v_start.cursor_activity_at := NULL;
+      v_start.cursor_deal_id := NULL;
+      SELECT COUNT(*) INTO v_total
+      FROM public.deals d
+      WHERE d.organization_id = v_start.organization_id AND d.pipeline_id = v_start.pipeline_id
+        AND d.closed_at IS NULL AND d.nurture_enabled;
+      v_start.per_day := GREATEST(20, CEIL(v_total / 60.0)::BIGINT);
+      v_start.first_at := v_start.anchor_at + MAKE_INTERVAL(days => COALESCE(
+        (SELECT pr.early_days FROM public.pipeline_nurture_prefs pr WHERE pr.pipeline_id = v_start.pipeline_id), 14));
+    END IF;
 
-  SELECT COALESCE(ARRAY_AGG(q.id ORDER BY q.last_activity_at, q.id), '{}'),
-         COALESCE(ARRAY_AGG(q.last_activity_at ORDER BY q.last_activity_at, q.id), '{}')
-  INTO v_ids, v_ats
-  FROM (
-    SELECT d.id, d.last_activity_at
-    FROM public.deals d
-    WHERE d.organization_id = v_start.organization_id
-      AND d.pipeline_id = v_start.pipeline_id
-      AND d.closed_at IS NULL
-      AND d.nurture_enabled
-      AND (v_start.cursor_deal_id IS NULL
-           OR (d.last_activity_at, d.id) > (v_start.cursor_activity_at, v_start.cursor_deal_id))
-    ORDER BY d.last_activity_at, d.id
-    LIMIT p_limit
-  ) q;
-
-  -- The order is through: what the cursor went past (switched on, or active again, since) and has no time, or one before the
-  -- first day, comes last. Only when there is none the start is finished.
-  IF CARDINALITY(v_ids) = 0 THEN
-    v_last := TRUE;
-    SELECT COALESCE(ARRAY_AGG(q.id ORDER BY q.last_activity_at, q.id), '{}') INTO v_ids
+    SELECT COALESCE(ARRAY_AGG(q.id ORDER BY q.last_activity_at, q.id), '{}'),
+           COALESCE(ARRAY_AGG(q.last_activity_at ORDER BY q.last_activity_at, q.id), '{}')
+    INTO v_ids, v_ats
     FROM (
       SELECT d.id, d.last_activity_at
       FROM public.deals d
@@ -261,61 +245,86 @@ BEGIN
         AND d.pipeline_id = v_start.pipeline_id
         AND d.closed_at IS NULL
         AND d.nurture_enabled
-        AND (d.next_nurture_at IS NULL OR d.next_nurture_at < v_start.first_at)
+        AND (v_start.cursor_deal_id IS NULL
+             OR (d.last_activity_at, d.id) > (v_start.cursor_activity_at, v_start.cursor_deal_id))
       ORDER BY d.last_activity_at, d.id
       LIMIT p_limit
     ) q;
-  END IF;
-  v_looked := CARDINALITY(v_ids);
 
-  IF v_looked > 0 THEN
-    -- A row that only points at a deal (a foreign key's lock) is no reason to skip it.
-    SELECT COALESCE(ARRAY_AGG(l.id), '{}') INTO v_locked
-    FROM (
-      SELECT d.id FROM public.deals d WHERE d.id = ANY (v_ids) ORDER BY d.id FOR NO KEY UPDATE SKIP LOCKED
-    ) l;
-    v_skipped := v_looked - CARDINALITY(v_locked);
-
-    PERFORM set_config('app.crm_keep_updated_at', 'on', TRUE);
-    UPDATE public.deals d
-    SET next_nurture_at = w.at
-    FROM (
-      SELECT x.id, v_start.first_at + MAKE_INTERVAL(days => ((v_start.done + x.n - 1) / v_start.per_day)::INTEGER) AS at
-      FROM UNNEST(v_ids) WITH ORDINALITY AS x(id, n)
-    ) w
-    WHERE d.id = w.id
-      AND d.id = ANY (v_locked)
-      AND d.pipeline_id = v_start.pipeline_id
-      AND d.closed_at IS NULL
-      AND d.nurture_enabled
-      AND (d.next_nurture_at IS NULL OR d.next_nurture_at < w.at);
-    GET DIAGNOSTICS v_written = ROW_COUNT;
-    PERFORM set_config('app.crm_keep_updated_at', COALESCE(v_keep, ''), TRUE);
-  END IF;
-
-  IF v_skipped = 0 THEN
-    v_start.done := v_start.done + v_looked;
-    v_finished := v_last AND v_looked = 0;
-    IF v_looked > 0 AND NOT v_last THEN
-      v_start.cursor_activity_at := v_ats[v_looked];
-      v_start.cursor_deal_id := v_ids[v_looked];
+    -- The order is through: what the cursor went past (switched on, or active again, since) and has no time, or one before the
+    -- first day, comes last. Only when there is none the start is finished.
+    IF CARDINALITY(v_ids) = 0 THEN
+      v_last := TRUE;
+      SELECT COALESCE(ARRAY_AGG(q.id ORDER BY q.last_activity_at, q.id), '{}') INTO v_ids
+      FROM (
+        SELECT d.id, d.last_activity_at
+        FROM public.deals d
+        WHERE d.organization_id = v_start.organization_id
+          AND d.pipeline_id = v_start.pipeline_id
+          AND d.closed_at IS NULL
+          AND d.nurture_enabled
+          AND (d.next_nurture_at IS NULL OR d.next_nurture_at < v_start.first_at)
+        ORDER BY d.last_activity_at, d.id
+        LIMIT p_limit
+      ) q;
     END IF;
-  END IF;
+    v_looked := CARDINALITY(v_ids);
 
-  UPDATE public.crm_followup_starts s
-  SET anchor_at = v_start.anchor_at,
-      first_at = v_start.first_at,
-      per_day = v_start.per_day,
-      done = v_start.done,
-      cursor_activity_at = v_start.cursor_activity_at,
-      cursor_deal_id = v_start.cursor_deal_id,
-      finished_at = CASE WHEN v_finished THEN p_now END,
-      tried_at = CLOCK_TIMESTAMP()
-  WHERE s.pipeline_id = v_start.pipeline_id;
+    IF v_looked > 0 THEN
+      -- A row that only points at a deal (a foreign key's lock) is no reason to skip it.
+      SELECT COALESCE(ARRAY_AGG(l.id), '{}') INTO v_locked
+      FROM (
+        SELECT d.id FROM public.deals d WHERE d.id = ANY (v_ids) ORDER BY d.id FOR NO KEY UPDATE SKIP LOCKED
+      ) l;
+      v_skipped := v_looked - CARDINALITY(v_locked);
+
+      PERFORM set_config('app.crm_keep_updated_at', 'on', TRUE);
+      UPDATE public.deals d
+      SET next_nurture_at = w.at
+      FROM (
+        SELECT x.id, v_start.first_at + MAKE_INTERVAL(days => ((v_start.done + x.n - 1) / v_start.per_day)::INTEGER) AS at
+        FROM UNNEST(v_ids) WITH ORDINALITY AS x(id, n)
+      ) w
+      WHERE d.id = w.id
+        AND d.id = ANY (v_locked)
+        AND d.pipeline_id = v_start.pipeline_id
+        AND d.closed_at IS NULL
+        AND d.nurture_enabled
+        AND (d.next_nurture_at IS NULL OR d.next_nurture_at < w.at);
+      GET DIAGNOSTICS v_written = ROW_COUNT;
+      PERFORM set_config('app.crm_keep_updated_at', COALESCE(v_keep, ''), TRUE);
+    END IF;
+
+    IF v_skipped = 0 THEN
+      v_start.done := v_start.done + v_looked;
+      v_finished := v_last AND v_looked = 0;
+      IF v_looked > 0 AND NOT v_last THEN
+        v_start.cursor_activity_at := v_ats[v_looked];
+        v_start.cursor_deal_id := v_ids[v_looked];
+      END IF;
+    END IF;
+
+    UPDATE public.crm_followup_starts s
+    SET anchor_at = v_start.anchor_at,
+        first_at = v_start.first_at,
+        per_day = v_start.per_day,
+        done = v_start.done,
+        cursor_activity_at = v_start.cursor_activity_at,
+        cursor_deal_id = v_start.cursor_deal_id,
+        finished_at = CASE WHEN v_finished THEN p_now END,
+        tried_at = CLOCK_TIMESTAMP()
+    WHERE s.pipeline_id = v_start.pipeline_id;
+  EXCEPTION WHEN OTHERS THEN
+    RAISE WARNING 'crm_run_followup_starts(%): % %', v_start.pipeline_id, SQLSTATE, SQLERRM;
+    UPDATE public.crm_followup_starts s SET tried_at = CLOCK_TIMESTAMP() WHERE s.pipeline_id = v_start.pipeline_id;
+    RETURN JSONB_BUILD_OBJECT(
+      'pipeline_id', v_start.pipeline_id, 'looked_at', 0, 'written', 0, 'skipped_locked', 0, 'finished', FALSE, 'failed', TRUE,
+      'waiting', (SELECT COUNT(*) FROM public.crm_followup_starts s WHERE s.finished_at IS NULL));
+  END;
 
   RETURN JSONB_BUILD_OBJECT(
     'pipeline_id', v_start.pipeline_id, 'looked_at', v_looked, 'written', v_written, 'skipped_locked', v_skipped,
-    'finished', v_finished,
+    'finished', v_finished, 'failed', FALSE,
     'waiting', (SELECT COUNT(*) FROM public.crm_followup_starts s WHERE s.finished_at IS NULL));
 END;
 $$;
