@@ -759,14 +759,14 @@ PLAN_CRM_IMPORT_DATA_OFFERS_REPORTS_2026_12_03, E1, E2, E6 to E13. Service role 
 - **Issue kinds** `value_kept` and `value_not_read` (reason: `field: value; ...`, values cut at 60 characters). A connector lists `value_not_read` at the first reading of a record only and `value_kept` never.
 - **Locks** at 1,000,000 rows (one PostgreSQL, fsync off): `companies` 0.5 ms (a column without a default, added last); `crm_sync_issues` 0.7 s (its check is read once); no index. Backwards: the rollback drops the marks, the waiting lookups of the two sources and the lines of the two kinds.
 
-### 9.20 A deal moved in Sellton and a change in the CRM (Borce 2026-12-04, Modal only, no migration)
+### 9.20 A stage or pipeline move made in Sellton and a change in the CRM (Borce 2026-12-04, Modal only, no migration)
 
-A push compares the remote record with the last pull (D6: when the remote changed since, the remote wins the fields Sellton wants to send). For a deal a person moved to another pipeline (5.9, 512) since the last sync, stage and pipeline are an exception:
+A push compares the remote record with the last pull (D6: when the remote changed since, the remote wins the fields Sellton wants to send). Stage and pipeline are an exception, for a move to another pipeline (5.9, 512) and for a stage move inside one pipeline (a board drag or a stage change):
 
-- **The CRM changed the stage or the pipeline** (its stage or pipeline is no longer where the deal was before its first move since the last sync, read from the `pipeline_move` row's `from_stage_id` and `from_pipeline_id`, mapped through the links): the remote wins, as before. Nothing of the move is sent, one `conflict` issue `overwritten_by_remote`, the timeline row "Overwritten by {CRM}", and the next pull writes the CRM's stage and pipeline.
+- **The CRM changed the stage or the pipeline**, compared with where Sellton last had them from there: the newest staged payload of the deal (`crm_sync_records`) when its hash is the link's, else where the person's oldest `stage_change` or `pipeline_move` since the last sync started (`from_stage_id`, `from_pipeline_id` of 473 and 512, mapped through the links). The remote wins, as before: nothing of the move is sent, one `conflict` issue `overwritten_by_remote`, the timeline row "Overwritten by {CRM}", and the next pull writes the CRM's stage and pipeline.
 - **Any other change there** (a name, an amount, an owner): stage and pipeline are sent; the changed fields stay the CRM's (D6 as before for them) and the next pull writes them (the link's hash is left old).
-- A move row without its origin, or an origin without a link: the remote wins, as before.
-- `deal_edits_since` reads `metadata` of the change rows. No signature, table or function of the database changes. Modal `crm_connect/push.py` (`_update_deal`, `_stage_changed_there`), vendor neutral.
+- Anything not known (no pulled payload and no origin, metadata that is not an object, an origin without a link): the remote wins, as before.
+- `deal_edits_since` reads `metadata` of the change rows. No signature, table or function of the database changes. Modal `crm_connect/push.py` (`_update_deal`, `_pulled`, `_stage_changed_there`), vendor neutral.
 
 ## 10. Hooks between lanes (plan 10.1)
 | Hook | From | To | Shape |
