@@ -200,3 +200,5 @@ migrations/next-release/547_outreach-email-unsubscribes.sql
 migrations/next-release/533_engine-limits-add-and-play-lock.sql
 migrations/next-release/534_play-members.sql
 migrations/next-release/535_engine-providers.sql
+migrations/next-release/536_engine-dedup-key-and-inbound-events.sql
+migrations/next-release/537_tasks-extended-for-the-engine.sql
