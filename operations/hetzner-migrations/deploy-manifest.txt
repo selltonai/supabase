@@ -197,3 +197,4 @@ migrations/next-release/544_linkedin-queue-counts-linkedin-plays-only.sql
 migrations/next-release/545_outreach-email-suppressions.sql
 migrations/next-release/546_crm-app-level-connectors.sql
 migrations/next-release/547_outreach-email-unsubscribes.sql
+migrations/next-release/533_engine-limits-add-and-play-lock.sql

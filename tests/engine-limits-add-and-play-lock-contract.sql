@@ -26,17 +26,17 @@ DO $$
 DECLARE got jsonb;
 BEGIN
   got := public.engine_limits_add('org_c533_a', '', 'month', '2026-12', '{"llm_in": 100, "llm_out": 7}');
-  PERFORM contract_fixture.check(got = '{"llm_in": 100, "llm_out": 7}', 'L1 the first add makes the row: ' || got);
+  PERFORM contract_fixture.check(got = '{"llm_in": 100, "llm_out": 7}', 'L1 the first add makes the row: ' || got::text);
   got := public.engine_limits_add('org_c533_a', '', 'month', '2026-12', '{"llm_in": 5, "search": 1}');
   PERFORM contract_fixture.check(got = '{"llm_in": 105, "llm_out": 7, "search": 1}',
-                                 'L1 the second add sums key by key and keeps the others: ' || got);
+                                 'L1 the second add sums key by key and keeps the others: ' || got::text);
   PERFORM contract_fixture.check((SELECT counts FROM public.engine_limits WHERE organization_id = 'org_c533_a'
                                     AND user_id = '' AND kind = 'month' AND period = '2026-12') = got,
                                  'L1 the answer is the row''s counts');
   got := public.engine_limits_add('org_c533_a', '', 'month', '2026-12', '{}');
   PERFORM contract_fixture.check(got = '{"llm_in": 105, "llm_out": 7, "search": 1}', 'L1 an empty add changes nothing');
   got := public.engine_limits_add('org_c533_a', '', 'month', '2026-12', '{"llm_in": 0.5}');
-  PERFORM contract_fixture.check((got ->> 'llm_in')::numeric = 105.5, 'L1 a fraction adds: ' || got);
+  PERFORM contract_fixture.check((got ->> 'llm_in')::numeric = 105.5, 'L1 a fraction adds: ' || got::text);
 
   -- L2. each row on its own: a person's month, the workspace's day, another workspace, a NULL person is ''.
   got := public.engine_limits_add('org_c533_a', 'user_1', 'month', '2026-12', '{"llm_in": 3}');

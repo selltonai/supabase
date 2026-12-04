@@ -27,14 +27,18 @@ run() {
   echo "Checking $1"
   psql_ --single-transaction -f "$1"
 }
+runq() {  # a migration: its verify query's rows are not shown
+  echo "Checking $1"
+  psql_ --single-transaction -f "$1" >/dev/null
+}
 M533=migrations/next-release/533_engine-limits-add-and-play-lock.sql
 R533=migrations/next-release/rollback/533_engine-limits-add-and-play-lock.rollback.sql
 
 run tests/fixtures/engine-limits-add-and-play-lock-bootstrap.sql
-run migrations/next-release/444_engine-state-tables.sql >/dev/null
+runq migrations/next-release/444_engine-state-tables.sql
 psql_ -c 'CREATE TABLE contract_fixture.schema_before AS SELECT * FROM contract_fixture.schema_items'
-run "$M533" >/dev/null
-run "$M533" >/dev/null
+runq "$M533"
+runq "$M533"
 echo 'Checking tests/engine-limits-add-and-play-lock-contract.sql'
 psql_ -At -f tests/engine-limits-add-and-play-lock-contract.sql
 
@@ -95,8 +99,8 @@ test "$(psql_ -At -c "SELECT count(*) FROM public.engine_limits WHERE organizati
   || { echo 'the rollback took engine_limits rows'; exit 1; }
 echo 'Checking the rollback: passed (444 and its rows as they were)'
 run "$R533"
-run "$M533" >/dev/null
-run "$M533" >/dev/null
+runq "$M533"
+runq "$M533"
 psql_ -At -c 'SET ROLE service_role' \
   -c "SELECT public.engine_limits_add('org_race', '', 'month', '2026-12', '{\"llm_in\": 1}')->>'llm_in'" \
   -c "SELECT public.engine_play_lock('org_race', 'play_race', 'again', 60)"
