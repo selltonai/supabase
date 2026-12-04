@@ -768,6 +768,15 @@ A push compares the remote record with the last pull (D6: when the remote change
 - Anything not known (no pulled payload and no origin, metadata that is not an object, an origin without a link): the remote wins, as before.
 - `deal_edits_since` reads `metadata` of the change rows. No signature, table or function of the database changes. Modal `crm_connect/push.py` (`_update_deal`, `_pulled`, `_stage_changed_there`), vendor neutral.
 
+### 9.21 Sellton's own copy of a company's logo (522, 2026-12-04)
+PLAN_CRM_LOGO_COPY_2026_12_04, decisions 1 to 8 (confirmed by Borce 2026-12-04).
+
+- **Bucket `company-logos`**: public, at most 204,800 bytes, `image/png`, `image/jpeg`, `image/webp`, `image/gif`. Path `<organization_id>/<company_id>.<ext>`. Written only by the service role; read through its public URL (`<storage host>/storage/v1/object/public/company-logos/<path>`); no policy on `storage.objects`, so no member writes or lists it.
+- **Who fills it**: Modal's lookup of CRM imports and syncs (sources `crm_import`, `crm_sync` of 521), right after AI Ark's answer, only into an empty `companies.logo`. The type is read from the file's first bytes. A download that fails leaves `logo` empty (the first letter shows). No other writer changes (decision 5).
+- **No backfill** (decision 6).
+- **Rollback**: Modal first; then the bucket's objects and the bucket go, and every `logo` that points into it becomes NULL.
+- **Production**: the bucket rides the supabase release; before it, check that the production storage host serves a public object URL. The app's `next.config.js` must list that host.
+
 ## 10. Hooks between lanes (plan 10.1)
 | Hook | From | To | Shape |
 |---|---|---|---|
@@ -839,6 +848,7 @@ Customer words (COPY.md), the model prompts (template files), secrets (server en
 | 511 | lane B | the sync schedule, the id list of a reconcile, pulled notes and activities, kept fields (9.18) |
 | 514 | lane B | the cron of the sync schedule, after the Modal code (9.18) |
 | 521 | import data, E1 to E13 | `companies.brought_fields`, the two company write functions, the lookups of empty companies, an import's numbers, the undo beside a lookup (9.19) |
+| 522 | logo copy | public bucket `company-logos` (9.21) |
 
 Merge order per phase: supabase (DB, then I), Modal (M, then I), app (W, then I).
 
