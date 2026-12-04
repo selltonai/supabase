@@ -26,7 +26,7 @@ for sql in tests/fixtures/engine-dedup-inbound-bootstrap.sql \
            $M/536_engine-dedup-key-and-inbound-events.sql; do
   echo "Applying $sql"
   # One transaction per file, as the migration runner applies them (SET LOCAL needs it).
-  run -1 -f "$sql" >/dev/null
+  run -1 -f "$sql" | { grep -E "^D1-1[03]" || true; }
 done
 echo "Checking tests/engine-dedup-inbound-contract.sql"
 run -f tests/engine-dedup-inbound-contract.sql
