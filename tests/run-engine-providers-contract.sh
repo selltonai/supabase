@@ -2,10 +2,10 @@
 # D1-12 (migration 535): a disposable Docker Postgres only; never connects to any deployed environment.
 # Applies the engine bootstrap, 442, 443 and 444 (what 535 stands on), then 535 twice (it must be re-runnable), its
 # contract, the rollback against the schema before 535, then 535 again and the contract again.
-# Each file runs as stage's runner runs it: one transaction, as supabase_admin. IMAGE may be set (stage is Postgres 17).
+# Each file runs as stage's runner runs it: one transaction, as supabase_admin. IMAGE may be set (stage runs supabase/postgres 15.8; the engine pg suite uses 17.6).
 set -euo pipefail
 cd "$(dirname "$0")/.."
-IMAGE="${IMAGE:-public.ecr.aws/supabase/postgres:17.6.1.106}"
+IMAGE="${IMAGE:-public.ecr.aws/supabase/postgres:15.8.1.100}"
 container="sellton-engine-providers-$$"
 trap 'docker rm -f "$container" >/dev/null 2>&1 || true' EXIT
 docker run --rm -d --name "$container" -e POSTGRES_PASSWORD=postgres -e PGPASSWORD=postgres "$IMAGE" >/dev/null
