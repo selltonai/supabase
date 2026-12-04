@@ -39,6 +39,8 @@ run migrations/next-release/454_package-activation-functions.sql
 psql_ -c 'CREATE TABLE contract_fixture.schema_before AS SELECT * FROM contract_fixture.schema_items'
 run migrations/next-release/530_payment-lock-and-grants.sql
 run migrations/next-release/530_payment-lock-and-grants.sql
+run migrations/next-release/532_free-workspaces-and-staff-domains.sql
+run migrations/next-release/532_free-workspaces-and-staff-domains.sql
 echo 'Checking tests/payment-lock-contract.sql'
 psql_ -f tests/payment-lock-contract.sql >/dev/null
 
@@ -61,6 +63,7 @@ psql_ -At -c "SELECT public.end_workspace_grant((SELECT id FROM public.workspace
 wait "$pid"
 test "$(psql_ -At -c "SELECT coalesce(payment_lock, 'open') FROM public.organization WHERE id = 'r_3'" | tr -d '\r')" = open || { echo 'a card and the end at once left a lock'; exit 1; }
 
+run migrations/next-release/rollback/532_free-workspaces-and-staff-domains.rollback.sql
 run migrations/next-release/rollback/530_payment-lock-and-grants.rollback.sql
 run migrations/next-release/454_package-activation-functions.sql
 psql_ <<'SQL'
@@ -77,6 +80,7 @@ END $$;
 SQL
 echo 'Checking the rollback: passed'
 run migrations/next-release/530_payment-lock-and-grants.sql
+run migrations/next-release/532_free-workspaces-and-staff-domains.sql
 echo 'Checking 531: every new sign-up is locked, with no setting'
 run migrations/next-release/531_lock-new-workspaces-always.sql
 run migrations/next-release/531_lock-new-workspaces-always.sql
