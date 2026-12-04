@@ -1,11 +1,38 @@
 <!-- Copy of sellton-planning lanes/CONTRACT_CONVERSATION_V1.md (D1-4). The planning repo is the source; change both in one go. -->
 
-# The conversation contract, v1.2
+# The conversation contract, v1.3
 
-**Current version: 1.2 (2026-11-16, D1-4), additive over 1.0.** Everything marked **new 1.2** is what the engine already
+**Current version: 1.3 (2026-12-04, D1-11), additive over 1.2.** Read against `sellton-new-engine` `stage` `5db7c96`;
+every served fact cites the engine as `file:line` under `service/app/`. Everything marked **new 1.3** is either served
+there already and fixed here, or marked **not served yet** with the lane that builds it. Nothing in 1.2 is removed: where
+1.2 named something the engine never served (`status: done`, `too_big`, `say` with `words`), the old name stays accepted
+and goes at major 2.
+
+**Changes in 1.3:**
+
+- **Settings** (W2-8; W2's INFO 2026-11-23): the `Settings`, `SettingsIn`, `AwayIn`, `Learned` shapes; `PUT` and
+  `DELETE /settings/away`, `GET /settings/learned`, `DELETE /settings/learned/{note_id}`; their codes (section 3.5).
+  `PATCH /settings` answers `away` as `GET` does (GAP-1043, the engine fixes it).
+- **`limits` in `Settings`** (lane E's ANSWER 2026-11-25), not served yet, lane E builds it: the send cap's 1 to 80 by
+  1, warned above 50; Autonomous at 5 approved; the away picker's 7, 1 to 90 days. **The engine refuses an Away end more
+  than 90 days out**: 422 `until_too_far` (Zoran's decision).
+- **Language:** `Settings` has no language field at 1.3; the engine's language is `Accept-Language` (section 1). The
+  per-member field comes with 1.4 (D1-22).
+- **W1's six points** (W1's INFO 2026-11-17): the 413 is `too_large` (`too_big` accepted, gone at major 2); the codes
+  `plays_unavailable` (503), `too_late` (409), `too_large` (413) listed; a `say` sends its `text` back (`words` accepted,
+  gone at major 2); the alternative kinds `open_play` and `one_reminder`; the `text` card; `status` is `draft | active
+  | canceled` (`done` never sent, gone at major 2); a POST reply's `after: null` and its lines; `retry_after_seconds:
+  null` polls at 10 seconds; the headers in and out (section 1).
+- **`database_unavailable`** (E-R2b), not served yet, lane E builds it: `retry_after_seconds: 30` in the body and
+  `Retry-After: 30`.
+- **`GET /next`, its actions, `GET /dashboard`** with the `Task`, `Tile`, `Next`, `Dashboard` shapes (section 3.6),
+  not served yet: lane E builds them in E-T1, lane W builds W2-3 and W2-4 on a mock of them. Section 8 keeps only what
+  is still proposed.
+- Also found at `5db7c96` and fixed: the wait kind `grow`; the `voice_unavailable` (503) and `note_not_found` (404) codes.
+
+**Version 1.2 (2026-11-16, D1-4), additive over 1.0.** Everything marked **new 1.2** is what the engine already
 serves at `sellton-new-engine` `stage` `e64fea74`, fixed as the contract (GAP-1002, GAP-1008, GAP-1010, GAP-1022; web
-G-W37, G-W39, G-W41, G-W49, G-W50). Nothing in 1.0 is renamed or removed. The proposed `/next` and `/dashboard` stay
-proposed (section 8) until lane E builds them.
+G-W37, G-W39, G-W41, G-W49, G-W50). Nothing in 1.0 is renamed or removed.
 
 **Date:** 2026-10-24. **Owner:** lane D (Zoran). **Tested by:** lane E (the engine serves it) and lane W (the door renders it); lane A already consumes it. **Source:** the engine's `api/plays.py` models at a9d0d81e (`PlayReply`, `MessageOut`, `QuestionOut`, `WaitingOut`, `LookingOut`, `SummaryOut`, `FeedItem`, `PlayInputIn`), fixed as a contract, plus the additions of the architecture document section 6 (marked **new**). Additive changes bump the minor (1.1, 1.2); a removal or a changed meaning bumps the major and waits for E and W.
 
@@ -15,9 +42,24 @@ proposed (section 8) until lane E builds them.
 - A choice is an `alternative`, not a tap: `say` carries the words the user would have said; the door shows a button or a chip and sends the words back.
 - The question id travels back with the answer; a stale answer is `409 question_changed`.
 - Language comes from the person's settings (`member_settings.language`), not from a header. Until the phone build that reads settings is out, the engine honours `Accept-Language` when it is present (transition, removed at major 2).
+  **1.3, what the engine serves:** no setting carries a language yet (`Settings` has no language field,
+  `api/settings.py:69`); every line is in the language of `Accept-Language`: `de` for a `de` or `de-*` tag of the highest
+  weight, else `en` (`i18n/__init__.py:38`, `:41`). A door sends `Accept-Language` on every call. The per-member field
+  comes with 1.4 (D1-22); the header stays read until major 2.
 - Reads carry `ETag`; the same read with `If-None-Match` answers `304`. A thread read with `?after=<message id>` returns only the newer lines and says so.
+  **1.3, what the engine serves:** the ETag is on `GET /plays` and `GET /plays/{id}/messages` (`main.py:38`), with
+  `Cache-Control: no-cache`; a 304 has no body (`main.py:183` to `:193`). `GET /next` and `GET /dashboard` carry it too
+  when lane E builds them (section 3.6). Other reads have none yet.
 
 **Who is calling (added 2026-10-27, Q-W01).** Every route takes Clerk's JWT as `Authorization: Bearer`; the engine resolves the organisation, the user, the switch row and the roles from it, and every query is scoped by the organisation at the store layer. The phone calls the engine's hostname directly. The web door calls through its own origin: a Next.js route `src/app/api/engine/[...path]` forwards the method, the path, the query, the body and the `Authorization` header unchanged, and returns the status, `ETag`, `Retry-After` and the body unchanged; it has no logic, no cache and no retry, and it is the door's only API route for the engine. The engine's hostname is never in a browser.
+
+**The headers, in and out (new 1.3, W1's G-W14).** In, besides `Authorization`: `If-None-Match` (the reads with an
+ETag, above), `Accept-Language` (the language, above), and `Content-Type: application/json` on a body (multipart on the
+photo and file uploads). Out: `Content-Type: application/json` on every body (a 204 has none); `X-Request-Id` on every response, the id a 500's line
+asks the person to give support (`main.py:221`; the 500 also carries it as `request_id` in its body, `main.py:218`); `ETag` and `Cache-Control` on the reads above; `Retry-After`
+(seconds) on every 429 (`main.py:264`), on `GET /me`'s 503 `org_not_ready` (`api/auth.py:65`, `:66`), and on the 503
+`database_unavailable` once lane E builds E-R2b (section 2). The web's route forwards `If-None-Match` and
+`Accept-Language` in, and `Content-Type` and `X-Request-Id` out, as it forwards the rest: unchanged.
 
 ## 2. Routes
 
@@ -28,7 +70,7 @@ proposed (section 8) until lane E builds them.
 | `POST /plays/{id}/input` with multipart | `photos[]`, `text?` | `PlayReply` | business cards (today's `/cards` folds into `input` at 1.1) |
 | `POST /plays/{id}/input` **new 1.1** | `people[]` (pasted or dropped: name, email, company, linkedin), `files[]` | `PlayReply` | E-28; same screening and batch readback as cards |
 | `GET /plays` | | `Feed` | ETag |
-| `GET /plays/{id}/messages?after=` | | `PlayReply` | ETag; `after` null means the whole thread |
+| `GET /plays/{id}/messages?after=` | | `PlayReply` | ETag; `after` null means the whole thread (on this route; a POST's `after`: section 3) |
 | `POST /plays/{id}/delete` | `{keep: bool}` | `Deleted` | a second delete answers the same |
 | `POST /plays/{id}/rename` | `{name}` | `PlayReply` | |
 | `POST /plays/{id}/undo` | | `PlayReply` | within the undo window after a confirm |
@@ -37,7 +79,19 @@ proposed (section 8) until lane E builds them.
 | `GET /today` | | `Today {line, items[], older[], feedback?}` | no model call |
 | `GET /plays/{id}/stats` | | `Stats` | |
 | `GET /people`, `/people/{id}`, `/companies`, `/companies/{id}` | | directory models | unchanged from `api/directory.py` |
-| `GET /me`, `/settings`, `PATCH /settings` | | | language lives here from 1.1 |
+| `GET /me`, `/settings`, `PATCH /settings` | | | language lives here from 1.1 (1.3: not yet, section 1); the settings' shapes: section 3.5 |
+| `GET /settings` **1.3: shape fixed** | | `Settings` | the caller's own switches (`api/settings.py:116`) |
+| `PATCH /settings` **1.3: shape fixed** | `SettingsIn` (unknown keys refused) | `Settings` | nothing is written unless the whole body is valid (`api/settings.py:170`); its `away` as `GET` says it (GAP-1043) |
+| `PUT /settings/away` **new 1.3** | `AwayIn` | `Settings` | away until a day, as Home's tap keeps it (S697; `api/settings.py:130`) |
+| `DELETE /settings/away` **new 1.3** | | `Settings` | "I'm back"; quiet when not away (`api/settings.py:155`) |
+| `GET /settings/learned` **new 1.3** | | `Learned` | what Sellton learned from the caller's edits (S140; `api/settings.py:231`) |
+| `DELETE /settings/learned/{note_id}` **new 1.3** | | `Learned` | the note stops counting and never comes back (`api/settings.py:239`) |
+| `GET /next?play=&kind=&overdue=` **new 1.3, not served yet** | | `Next` | ETag; the Next screen in one call (A8, W2-3); lane E builds it in E-T1 (section 3.6) |
+| `POST /next/{id}/do` **new 1.3, not served yet** | | `TaskAction` | the prepared action (section 3.6) |
+| `POST /next/{id}/snooze` **new 1.3, not served yet** | `{until: tomorrow \| next_week \| <ISO day>}` | `Task` | 422 `bad_until` for a day not ahead |
+| `POST /next/{id}/done`, `/dismiss`, `/accept` **new 1.3, not served yet** | | `Task` | a second call answers the same; `accept` turns a proposal into a task, `dismiss` drops it (the engine keeps the proposal's own reason, spec 7.9); either on a task that isn't a proposal: 409 `not_a_proposal` |
+| `POST /next/bulk` **new 1.3, not served yet** | `{ids: [string], action: snooze \| done, until?}` (max 100) | `{changed: int}` | several at once ("snooze everything to Monday") |
+| `GET /dashboard` **new 1.3, not served yet** | | `Dashboard` | ETag; the dashboard's rows 1 and 2 in one call (A13, W2-4), no model call (section 3.6) |
 | `PATCH /plays/{id}/settings` **new 1.2** | `PlaySettingsIn {autonomous?: bool \| null, followups?: {on?: bool, count?: int, approved?: cancel \| send}}` (unknown keys refused) | `PlayReply` (with `settings`) | the play's own Autonomous and follow-ups (S450); `autonomous: null` follows the user's switch; a key left out is unchanged; follow-ups switched off while approved ones wait answer 409 `approved_waiting` until `approved` says cancel or send (S451). `angles` stays off (B-1029) until a later version names it |
 | `GET /plays/overview` **new 1.2** | | `Overview` | the week and every play's numbers in one call (S229) |
 | `GET /stats` **new 1.2** | | `WeekStats` | the week's line |
@@ -60,6 +114,24 @@ Errors, every route: `{detail: <code>, line: <sentence in the person's language>
 
 **New 1.2, the onboarding, mailbox and sample codes:** `no_active_org` (409), `start_with_the_website` (409), `no_card_yet` (409), `no_sample_yet` (409), `no_voice_line` (409), `sample_off` (404), `not_paused` (404), `bad_domain`, `empty_intro`, `empty_answer`, `bad_address`, `approve_or_correction`, `bad_edit`, `return_url_not_an_app_link` (422), `onboarding_unavailable`, `writer_unavailable`, `card_unavailable`, `mailbox_unavailable`, `mailbox_store_unavailable` (503). A code a door doesn't know is shown by its `line` (when the body has one) or as the generic error; never retried on its own.
 
+**New 1.3, codes the engine already sends** (W1's G-W12): `plays_unavailable` (503: a play store or the engine isn't
+connected, e.g. `api/conversations.py:93`, `api/plays.py:267`), `too_late` (409: the never-write Undo after its window,
+`api/never_write.py:97`), `too_large` (413: a share, a photo, an attachment or a file over its limit,
+`api/plays.py:556`, `:841`, `:1398`, `:1444`). **`too_large` is the code; 1.2's `too_big` was never sent** (only a
+docstring says it, `plays/sharing.py:77`): a door that also matches `too_big` keeps working; `too_big` leaves the
+contract at major 2.
+
+**New 1.3, the settings codes** (section 3.5): `settings_unavailable` (503), `voice_unavailable` (503),
+`devices_unavailable` (503), `send_cap_out_of_range` (422), `bad_notify` (422), `bad_until` (422), `until_too_far` (422,
+not served yet), `confirm_above_50` (409), `autonomous_after_five_approved` (409), `note_not_found` (404); and
+`no_active_org` (409) as on onboarding. **New 1.3, the Next codes** (section 3.6, not served yet): `task_not_found` (404),
+`not_a_proposal` (409), `bad_until` (422). A body the route's model refuses (an unknown key where unknown keys are
+refused, a wrong type) is FastAPI's own 422, whose `detail` is a list, not a code: a door shows the generic error.
+
+**New 1.3, `database_unavailable` says when to try again** (E-R2b; not served yet, lane E builds it): the 503's body is
+`{detail: "database_unavailable", line, retry_after_seconds: 30}` with the header `Retry-After: 30` (today: `{detail,
+line}`, `main.py:156`). A door may offer Retry after that many seconds; it never retries on its own.
+
 ## 3. Shapes
 
 ```yaml
@@ -67,6 +139,8 @@ PlayReply:
   play_id: string
   name: string
   status: draft | active | canceled | done
+                                    # 1.3: the engine sends draft (nothing sent), active (sent) or canceled (discarded),
+                                    # api/plays.py:286; `done` was never sent: accepted, removed at major 2
   turn: string                      # engine-internal; a door never branches on it
   pending_question: Question | null
   messages: [Message]
@@ -75,6 +149,11 @@ PlayReply:
   paused: bool
   looking: Looking | null
   after: string | null              # the message id these come after; null = whole thread
+                                    # 1.3, fixed to the engine (W1's G-W17): that reading holds on GET /plays/{id}/messages
+                                    # (api/plays.py:1679 to :1685). On a POST `after` is null and `messages` are the lines
+                                    # that call added, the person's and Sellton's (api/plays.py:1068 to :1074), not the
+                                    # thread; a few POSTs (the same new play asked twice, a person's chat) answer the
+                                    # whole thread. A door merges `messages` into what it has by `id`, either way.
   # new 1.2 (all additive; a door that doesn't draw one ignores it):
   event: {name, start?, end?, city?, booths: bool} | null    # an event play's event and its booth list (S194)
   understood: {line, parts: {roles, companies, kind, where, size, goal}} | null   # what the play read in the ask (S424); each part string or null
@@ -111,9 +190,18 @@ Question:
 Alternative:                        # the door renders text; sends back what the kind says
   kind: say | start | cards | wait | reply | roles | draft | signal | connect_mailbox | add_card
         | raise_cap | suggestion | send_in_a_week | reply_draft | list    # list: new 1.1
+        | one_reminder | open_play                                       # new 1.3
   text: string
   words: string | null              # say, start: the words to send back
   payload: object | null            # the rest: sent back as `choice`
+  # 1.3, fixed to the engine (W1's G-W20): a `say` carries `text` and no `words` in every recording and in the code
+  # (e.g. plays/tidy.py:99, plays/hold.py:78): the door sends `text` back as the words. A `say` that carries `words`
+  # (1.0's reading) sends `words`; `words` on a `say` is accepted until major 2. `start` keeps its `words`
+  # (plays/grow.py:566). Other keys on a `say` (`contact_id`, plays/texting.py:360) are the engine's; the door ignores them.
+  # one_reminder (new 1.3): {kind, text: "One reminder"}, the follow-ups' Change; sent back as words, its `text`, as a
+  #   `say` is (plays/machine.py:96; tests/test_s19c_brief_and_one_reminder.py:300).
+  # open_play (new 1.3): {kind, text, play_id}, a share that belongs in another play (api/plays.py:770): the door opens
+  #   that play (GET /plays/{play_id}/messages); nothing is sent back.
 
 PlayInputIn:
   text: string | null
@@ -126,7 +214,9 @@ PlayInputIn:
 
 Waiting:
   kind: person | companies | people | people_first | more | drafts | people_at
-  retry_after_seconds: int | null
+        | grow                      # new 1.3: a running play's "10 more", Brain still looking (S695; model/state.py:408)
+  retry_after_seconds: int | null   # 1.3 (W1's G-W18): null when Brain named no interval; the door polls at 10 seconds,
+                                    # the engine's own floor (plays/machine.py:148, plays/wait_clock.py:22)
 
 Looking:
   kind: people | people_first
@@ -152,6 +242,7 @@ Deleted:                            # new 1.2 fields: people, undo_until
 PlayInputIn, new 1.2:
   draft_id: string | null           # the draft card a tap came from (its message id); a replaced draft is refused (S320)
   shared: {kind: url | contact | text, ...} | null   # one thing shared into Sellton (S188); too big 413 `too_big`, another kind 422
+                                                     # 1.3: the 413's code is `too_large` (api/plays.py:556, :841; section 2)
 ```
 
 ### 3.1 New 1.2: the play's numbers (`GET /plays/{id}/stats`, GAP-1010)
@@ -265,6 +356,137 @@ ConversationThread:
 Draft: {id: string | null, subject, body, files: [{id, name, size: int}], fact: Fact | null}
 ```
 
+### 3.5 New 1.3: settings (W2-8; `api/settings.py`)
+
+```yaml
+Settings:                           # GET /settings, PATCH /settings, PUT and DELETE /settings/away (api/settings.py:69)
+  send_cap: int                     # emails a day from the mailbox
+  autonomous: bool | null           # follow-ups go without asking; null until the person answers
+  timezone: string | null           # the person's day; read-only (no key in SettingsIn)
+  followups_approved: int           # Autonomous may be switched on at limits.autonomous_at
+  company_address: string | null    # the workspace's postal address in a first email's footer; null while the footer is off
+  notify: Notify | null             # the caller's own; null where the phones' store can't be read
+  price: string | null              # the workspace's price, as said
+  remind_day_before: bool | null    # the meeting reminder goes without asking; null until offered
+  reminders_approved: int           # reminders sent on a yes; "Always remind the day before" is offered at 3
+  away: Away | null                 # while the caller is away, else null (api/settings.py:93; domain/person/away.py:154)
+                                    # on PATCH too: the engine answers null there today (GAP-1043, api/settings.py:206)
+                                    # and fixes it to answer as GET does
+  limits: Limits                    # new 1.3, not served yet: lane E builds it; on every route that answers Settings
+
+Notify:  {quiet: {from, to} | null, off: [group]}      # api/settings.py:44; from, to: HH:MM in the person's own time
+         # group: replies | waiting | finds | meetings | signals | warm | other (model/mobile/notify.py:8);
+         # the mailbox's pushes are never off. Default: quiet 21:00 to 08:00, nothing off (domain/person/quiet.py:15)
+
+Away:    {from: string | null, until: string, hold: all | followups, note: string | null}   # ISO days (api/settings.py:51)
+         # all: first emails, follow-ups and reminders wait; followups: follow-ups and reminders wait, first emails go
+         # (domain/person/away.py:27, :28)
+
+Limits:                             # new 1.3, not served yet (lane E's ANSWER 2026-11-25); the engine's own numbers,
+                                    # so a door draws its pickers from them and never keeps its own
+  send_cap:   {min: 1, max: 80, step: 1, warn_above: 50}
+              # validate_cap (adapters/mail/cap.py:48), get_send_cap_max (platform/config.py:13, :646),
+              # get_send_cap_warn (platform/config.py:14, :738): above warn_above, PATCH needs confirmed: true
+  autonomous_at: 5                  # get_autopilot_ask_at (platform/config.py:17, :662)
+  away_days:  {start: 7, min: 1, max: 90}
+              # the away picker: it opens at today + start; the end is min to max days after the person's today.
+              # The engine refuses an end past max (until_too_far, below): a new refusal, Zoran's decision 2026-12-04
+
+SettingsIn:                         # PATCH /settings; unknown keys refused (api/settings.py:82)
+  send_cap: int | null              # limits.send_cap.min to max, else 422 send_cap_out_of_range;
+                                    # above warn_above without confirmed: 409 confirm_above_50
+  autonomous: bool | null           # true before followups_approved reaches autonomous_at (and not on already):
+                                    # 409 autonomous_after_five_approved; false any time
+  confirmed: bool                   # default false: the person saw the warning above 50
+  notify: Notify | null             # checked whole, else 422 bad_notify; 503 devices_unavailable where it can't be kept
+  remind_day_before: bool | null
+  # a key left out (or null) is unchanged; nothing is written unless the whole body is valid (api/settings.py:170 to :206)
+
+AwayIn:                             # PUT /settings/away; unknown keys refused (api/settings.py:60)
+  until: string                     # ISO day, after the person's today; else 422 bad_until (api/settings.py:146, :148)
+                                    # new 1.3, not served yet: more than limits.away_days.max (90) days after the
+                                    # person's today, 422 until_too_far
+  from: string | null               # ISO day, today when none; after `until`: 422 bad_until
+  hold: all | followups             # default all
+  note: string | null               # max 200
+
+Learned:     {notes: [{id, said, edits: int}]}   # api/settings.py:212; said: in the person's language, as the play said
+             # it; edits: how many of their edits are behind it. DELETE of an unknown or removed id: 404 note_not_found
+```
+
+The codes: `GET`, `PATCH` and both `/settings/away` routes answer 409 `no_active_org` without a workspace and 503
+`settings_unavailable` while the settings can't be read (`api/settings.py:109`, `:112`, `:150`); the learned routes the
+same with 503 `voice_unavailable` (`api/settings.py:227`). `DELETE /settings/away` when not away answers `Settings` as it
+is, never an error (`api/settings.py:165`).
+
+**Away elsewhere.** Home's words set the same entry ("Hold everything until Mon 9 Nov", `POST /ask`, `api/ask.py:3356`
+to `:3360`). The 90-day refusal holds there too: `POST /ask` answers with a line saying the end is too far and keeps
+nothing (not served yet; lane E writes the line), never an error code.
+
+### 3.6 New 1.3, not served yet: Next and the dashboard (A8, A13; spec 7.9; E-T1, W2-3, W2-4)
+
+Lane E builds these in E-T1 (`GET /next` and the task actions) and with it `GET /dashboard`; lane W builds W2-3 and
+W2-4 on a mock of them. Both reads carry an ETag and make no model call; the door renders, never computes, never reorders.
+
+```yaml
+Next:                               # GET /next?play=&kind=&overdue=
+  line: string | null               # Sellton's one line above the list ("Nothing needs you. 2 proposals below.")
+  one: Task | null                  # the one thing: the first task, its action ready
+  groups: [{key: needs_me | today | this_week | later | waiting_on_them, label: string, tasks: [Task]}]
+                                    # in the engine's order (spec 7.9); label in the person's language; an empty group is left out
+  proposals: [Task]                 # proposed: true; Accept or Dismiss
+  counts: {needs_me: int, overdue: int}   # the nav badge is needs_me, never the whole list
+
+Task:
+  id: string
+  kind: reply | call | email | meeting | deal | signal | reminder | lead | hygiene    # an unknown kind: a plain icon
+  action: string                    # the one action, about five words, in the person's language ("Answer Jonas")
+  why: string                       # why now, one grey line ("replied 2 h ago", "from Marek's note")
+  person: {id, name} | null
+  company: {id, name} | null
+  play_id: string | null
+  deal_id: string | null            # null until deals (stage 4)
+  due_at: string | null             # ISO
+  best_hour: string | null          # HH:MM in the person's time; call tasks
+  overdue: bool
+  status: open | snoozed | done | dismissed
+  snoozed_until: string | null      # ISO day
+  owner: {id, initials, mine: bool}
+  proposed: bool                    # a proposal: Accept or Dismiss in place of Do and Done
+  source: {kind: string, id: string}   # the row that caused it (spec 7.9: a task is a row with a source)
+  prepared: {kind: draft | number | brief | thread | fix, id: string | null, line: string | null} | null
+                                    # what Do opens; line: the draft's first line, the number, the fix in words.
+                                    # An unknown kind renders as "Open"
+
+TaskAction:                         # POST /next/{id}/do
+  kind: open_thread | open_play | call | open_brief | done
+  path: string | null               # the engine read the door opens: /conversations/{play_id}/{contact_id} or
+                                    # /plays/{id}/messages; a send still goes through that play's own yes
+  number: string | null             # call: the number to dial
+  task: Task | null                 # done: the task as it is now (a hygiene fix applied in one tap)
+
+Dashboard:                          # GET /dashboard: rows 1 and 2 of A13
+  line: string | null
+  tiles: [Tile]                     # in the engine's order
+  next: [Task]                      # the first five of Next, in its order: the same tasks, not a second list
+
+Tile:
+  key: replies | leads | meetings | next | waiting | signals     # an unknown key: drawn as its label and counts
+  label: string                     # in the person's language
+  counts: [{key: string, label: string, n: int, href: string | null}]
+            # replies: new, waiting_for_me, answered_by_sellton · leads: new_today, untouched, routed_to_me ·
+            # meetings: today, this_week, to_prepare · next: needs_me, overdue ·
+            # waiting: drafts, first_emails, answers, posts · signals: this_week
+            # href: the engine's list route with its filter (/conversations?tab=received, /next?overdue=true): the
+            # door maps it to its own screen; null: the count is text
+  change: string | null             # one line, the change since yesterday
+  ready: bool                       # false: drawn greyed with no links (leads until wave 4)
+```
+
+Rendering rules added: a `Task.prepared` of unknown kind renders as "Open"; a count with no `href` is text; the door
+never reorders groups, tasks, tiles or counts. The team view (`view=team`), assignment and the dashboard's rows 3 and 4
+are not in 1.3 (section 8).
+
 ## 4. Cards (by `card.kind`)
 
 Existing: `company`, `person`, `draft`, `followup_draft`, `reply_draft`, `readback`, `signal`, `offer`, `wait`, `roles`, `connect_mailbox`, `add_card`, `raise_cap`, `reminder`, `missed`, `start`, `one_reminder`, `sent`. Each card's fields are the engine's today (`checked` with `line` and `sources_line` on the three draft cards; `photo_url`, `mobile`, `mobile_status` on a person; `event` on a signal; `employees`, `match_reason`, `logo` on a company).
@@ -279,6 +501,17 @@ Existing: `company`, `person`, `draft`, `followup_draft`, `reply_draft`, `readba
 - `draft`, `followup_draft`, `reply_draft`: `fact: Fact | null`, the fact the draft is built on, as a span of its own body (S440).
 - `draft`, `readback`: `left_out: [{name, why}]`, whom the draft queue left out and why (S440), in the person's language.
 
+**New 1.3, `text`** (W1's G-W19; `plays/texting.py:304` to `:314`): a text or a WhatsApp the person taps to send
+(S202); Sellton sends nothing, the person's own app does.
+
+```yaml
+text:   {kind: "text", contact_id, name, number: string, intl: string | null, words: string,
+         sms_url: string, wa_url: string | null}
+        # number: as kept; intl: the international number, digits only, null when it can't be made;
+        # sms_url: "sms:<number>&body=<words>"; wa_url: "https://wa.me/<intl>?text=<words>", null without intl.
+        # The door shows the words and two taps, Messages (sms_url) and WhatsApp (wa_url, left out when null)
+```
+
 ```yaml
 Fact:   {text, start: int, end: int, source: {kind, name, url: string | null, date: string | null}}
         # always literally in the body: body[start:end] == text; null when no fact is kept or its sentence was edited out
@@ -287,9 +520,11 @@ Fact:   {text, start: int, end: int, source: {kind, name, url: string | null, da
 ## 5. Rendering rules a door keeps
 
 1. Alternatives in the engine's order; never add, drop or reorder; `say` as the words; others as `choice`.
+   1.3: a `say` and a `one_reminder` send their `text` as the words (a `say` with `words` sends `words`); an
+   `open_play` opens its play and sends nothing.
 2. One open question at a time; its id on the answer.
 3. `quiet` lines are shown, never spoken (voice doors).
-4. `waiting` shows a wait state and polls with `after=` at `retry_after_seconds`; `looking` is a quiet header line.
+4. `waiting` shows a wait state and polls with `after=` at `retry_after_seconds` (1.3: at 10 seconds when it is null); `looking` is a quiet header line.
 5. A card's unknown `kind` renders as text, never crashes; a test in each door pins that every kind the engine writes is known.
 6. `line` on an error is shown as the engine wrote it.
 
@@ -304,47 +539,31 @@ The door never reads tables. The engine's stores are the contract between E and 
 | 1.0 | 2026-10-24 | today's `PlayReply` and routes fixed as the contract |
 | 1.1 | with migration step 6 | `list` card and alternative; `people[]` and `files[]` on input; language from settings; `/cards` folded into `input` |
 | 1.2 | 2026-11-16 (D1-4) | what the engine serves at `e64fea74`, fixed: the `PlayReply` fields `event`, `understood`, `delete`, `undo`, `signals`, `target_count`, `stopped_because`, `stopped_at`, `settings`; `refs.decided`; the card kinds `reply`, `add_link`, `called`, `cards`, `edit`, `skip_followup`, `attach`, `suggestion`; the card keys `close`, `fact`, `left_out`; `PATCH /plays/{id}/settings`; the play's `Stats` with `conversion.replies_by_kind`; `/plays/overview`, `/stats`; the onboarding routes and the sample; the mailbox routes; `/conversations` as built. All additive |
-| 1.2+ (proposed, D1-11) | when lane E builds them | `/next`, `/dashboard` and the `Task`, `Tile` shapes (section 8); `retry_after_seconds` on the `database_unavailable` error; `POST /conversations/{thread_id}/match`. Lane D fixes them with E and W before W2 builds Next and the dashboard tiles (W2-3, W2-4) |
-| 1.3 | wave 2 (D1-22) | the interpretation card's chips, the autonomy scope (with "yours to send" as the fourth sending answer, and the draft's "yours to send" state on the play), the per-member language field, the interviewer card, the takeover question kind, the batch digest line (spec 7.6.10) |
-| 1.4 | wave 3 (D1-26) | the LinkedIn cards, the network list card, the extension's shapes |
+| 1.3 | 2026-12-04 (D1-11) | read against `5db7c96`: the settings' shapes and routes (`Settings`, `SettingsIn`, `AwayIn`, `Learned`; `PUT`/`DELETE /settings/away`, `GET`/`DELETE /settings/learned`) and their codes; `limits` in `Settings` and the 422 `until_too_far` (not served yet, lane E); `too_large` as the 413 (`too_big` accepted to major 2); the codes `plays_unavailable`, `too_late`; a `say` sends its `text` (`words` accepted to major 2); the alternatives `one_reminder`, `open_play`; the `text` card; `status` without `done` (accepted to major 2); a POST's `after` and lines; `retry_after_seconds: null` at 10 seconds; the wait kind `grow`; the headers in and out; `retry_after_seconds` 30 and `Retry-After` on `database_unavailable` (not served yet, E-R2b); `/next`, its actions, `/dashboard` and the `Next`, `Task`, `TaskAction`, `Dashboard`, `Tile` shapes (not served yet, E-T1). All additive |
+| 1.4 | wave 2 (D1-22) | was "1.3" until 2026-12-04: the interpretation card's chips, the autonomy scope (with "yours to send" as the fourth sending answer, and the draft's "yours to send" state on the play), the per-member language field, the interviewer card, the takeover question kind, the batch digest line (spec 7.6.10) |
+| 1.5 | wave 3 (D1-26) | was "1.4": the LinkedIn cards, the network list card, the extension's shapes |
 
-## 8. Proposed 1.2 (planning session, 2026-10-26; lane D decides the shapes with E and W)
+## 8. Still proposed (planning session 2026-10-26; status 2026-12-04)
 
-The screens Next (A8), the dashboard (A13) and Conversations (A14) need routes the contract doesn't have. All read-only routes return ETag and carry no model call; the door renders, never computes.
+Section 8 of 1.2 proposed `/next`, `/dashboard`, `/conversations` and the `Task`, `Tile`, `Thread` shapes. `/conversations`
+was fixed in 1.2 with the engine's own shape (section 3.4), which replaced `Thread`; `/next`, its actions and the
+dashboard's rows 1 and 2 are fixed in 1.3 (section 3.6), whose shapes replace the ones proposed here. What is left,
+for a later version, with E and W:
 
 | Method, path | Takes | Returns | Note |
 |---|---|---|---|
-| `GET /next?view=mine\|team&play=&deal=&kind=&overdue=` | | `Next {line, one: Task \| null, groups: [{key, label, tasks[]}], proposals: Task[], counts: {needs_me, overdue}}` | the whole screen in one call; groups in the engine's order (Part 7.9) |
-| `POST /next/{id}/do` | | `TaskAction {kind: send\|call\|open_thread\|open_brief\|open_play, payload}` | the prepared action; `send` takes the draft id and goes through the normal yes |
-| `POST /next/{id}/snooze` | `{until: date \| "tomorrow" \| "next_week"}` | `Task` | |
-| `POST /next/{id}/done`, `/dismiss`, `/accept` | | `Task` | `accept` turns a proposal into a task; `dismiss` records the reason key |
-| `POST /next/{id}/assign` | `{user_id}` | `Task` | admin, or the owner handing over |
-| `POST /next/bulk` | `{ids[], action, until?}` | `{changed}` | snooze or assign several |
-| `GET /dashboard?period=&rep=&pipeline=&play=` | | `Dashboard {tiles: Tile[], next: Task[], pipeline, week, plays, team, network}` | one call; every number with `href` to its list |
-| `GET /conversations?filter=needs_me\|waiting\|channel=\|play=\|owner=\|unmatched&after=` | | `Conversations {threads: Thread[], counts}` | A14's list; a thread is messages across channels with the draft and the person's memory line |
-| `POST /conversations/{thread_id}/match` | `{person_id}` | `Thread` | an unmatched reply placed by the user |
-
-```
-Task:
-  id, kind: reply|call|email|meeting|deal|signal|reminder|lead|proposal, action: string (five words), why: string,
-  person: {id, name} | null, company: {id, name} | null, play_id: string | null, deal_id: string | null,
-  due_at: string | null, best_hour: string | null, owner: {id, initials}, proposed: bool, source: {kind, id},
-  prepared: {kind: draft|number|brief|thread, id} | null
-
-Tile:
-  key: replies|leads|meetings|next|waiting|signals, counts: [{label, n, href}], change: string | null
-```
-
-Rendering rules added: a `Task.prepared` of unknown kind renders as "open"; a tile with no `href` is text; the door never reorders groups or tiles.
-
-**Status 2026-11-16:** `/conversations` is built and fixed in 1.2 with the engine's own shape (section 3.4), which
-replaces the `Thread` row above; `/next` and `/dashboard` are not on the engine yet and stay proposed.
+| `GET /next?view=team` | | `Next` | the team's tasks, admin only (stage 5) |
+| `POST /next/{id}/assign`; `assign` in `POST /next/bulk` | `{user_id}` | `Task` | admin, or the owner handing over (stage 5) |
+| `GET /dashboard?period=&rep=&pipeline=&play=` with `pipeline`, `week`, `plays`, `team`, `network` | | `Dashboard` | rows 3 and 4 of A13 (stage 3); `/plays/overview` and `/stats` serve the week and the plays meanwhile |
+| `GET /conversations?filter=unmatched`, `POST /conversations/{thread_id}/match` | `{person_id}` | `ConversationThread` | an unmatched reply placed by the person (W2-5's unmatched filter) |
 
 ## 9. Open points (2026-11-16, lane D)
 
 1. **A kindless alternative** (GAP-1002 (3)): the reply's `offer` question carries one alternative `{"email_id": ...}`
    with neither `kind` nor `text`, against section 3. Either the engine gives it a kind and text, or the contract
    names it. Asked of lane E; until then a door skips an alternative with no `text` rather than draw an empty chip.
+   Found again at 1.3: "the other Anna" question puts one `{contact_id}` alternative per person before its Yes and No
+   (`plays/hold.py:78`); the same rule applies.
 2. **Routes that differ from section 2** (found at 1.2): the engine renames with `PATCH /plays/{id}` `{name}`, not
    `POST /plays/{id}/rename`; `POST /plays/{id}/cards` is still its own route (1.1 folds it into `input` with step 6);
    and it serves `POST /plays/{id}/restore`, `/discard`, `/attachments` and `POST /people/{contact_id}/chat`, which no
