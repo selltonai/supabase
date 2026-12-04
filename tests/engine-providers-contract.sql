@@ -66,7 +66,7 @@ END $$;
 
 -- ---- 4. Keys, checks, the switch, the resolution ---------------------------------------------------------------
 DO $$
-DECLARE r record; n integer;
+DECLARE r public.engine_providers; n integer;
 BEGIN
   -- One row per scope, role and provider; the global scope (NULL) counts as one scope.
   BEGIN
@@ -181,16 +181,15 @@ BEGIN
   INSERT INTO public.organization (id, name) VALUES ('org_a', 'A');
 END $$;
 
--- ---- 5. A signed-in user can neither read the rows nor switch ------------------------------------------------------
+-- ---- 5. A signed-in user cannot read the rows ------------------------------------------------------------------
+-- That they cannot switch is section 2's has_function_privilege check. Not called here: on the Supabase image
+-- postgres:17.6.1.106 a call to a function the caller may not execute ends the backend with signal 11 (seen
+-- 2026-12-04 on a clean container with a one-line SQL function; 15.8.1.100 answers "permission denied").
 SET ROLE authenticated;
 DO $$ BEGIN
   BEGIN
     PERFORM 1 FROM public.engine_providers LIMIT 1;
     RAISE EXCEPTION 'authenticated read engine_providers';
-  EXCEPTION WHEN insufficient_privilege THEN NULL; END;
-  BEGIN
-    PERFORM public.engine_switch_provider(NULL, 'writer', 'gemini', true, 'x');
-    RAISE EXCEPTION 'authenticated switched a provider';
   EXCEPTION WHEN insufficient_privilege THEN NULL; END;
 END $$;
 RESET ROLE;
