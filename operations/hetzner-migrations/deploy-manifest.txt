@@ -172,3 +172,4 @@ migrations/next-release/520_companies-by-hand-queue-and-watch.sql
 migrations/next-release/516_crm-sync-deals-waiting-move.sql
 migrations/next-release/514_crm-schedule-cron.sql
 migrations/next-release/521_crm-import-company-data.sql
+migrations/next-release/531_lock-new-workspaces-always.sql

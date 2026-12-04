@@ -77,4 +77,21 @@ END $$;
 SQL
 echo 'Checking the rollback: passed'
 run migrations/next-release/530_payment-lock-and-grants.sql
+echo 'Checking 531: every new sign-up is locked, with no setting'
+run migrations/next-release/531_lock-new-workspaces-always.sql
+run migrations/next-release/531_lock-new-workspaces-always.sql
+psql_ <<'SQL'
+DO $$ BEGIN
+  INSERT INTO public.billing_settings (key, value, unit) VALUES ('lock_new_workspaces', 0, 'count') ON CONFLICT (key) DO UPDATE SET value = 0;
+  INSERT INTO public.organization (id, name) VALUES ('org_531xxxxxxxxxxxxxxxxxxxxxA', 'Locked anyway'), ('org_sim_531', 'Test id');
+  INSERT INTO public.organization (id, name, signup_source) VALUES ('org_531xxxxxxxxxxxxxxxxxxxxxB', 'Phone', 'mobile');
+  IF (SELECT payment_lock FROM public.organization WHERE id = 'org_531xxxxxxxxxxxxxxxxxxxxxA') IS DISTINCT FROM 'not_paid'
+     OR (SELECT payment_lock FROM public.organization WHERE id = 'org_531xxxxxxxxxxxxxxxxxxxxxB') IS DISTINCT FROM 'not_paid'
+     OR (SELECT payment_lock FROM public.organization WHERE id = 'org_sim_531') IS NOT NULL THEN
+    RAISE EXCEPTION '531: a new sign-up was not locked, or a test id was';
+  END IF;
+END $$;
+SQL
+run migrations/next-release/rollback/531_lock-new-workspaces-always.rollback.sql
+run migrations/next-release/531_lock-new-workspaces-always.sql
 echo 'Payment lock contract passed.'
