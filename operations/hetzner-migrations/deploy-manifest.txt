@@ -115,6 +115,7 @@ migrations/next-release/452_deal-hold-and-aged-close.sql
 migrations/next-release/453_billing-packages-and-codes.sql
 migrations/next-release/454_package-activation-functions.sql
 migrations/next-release/455_billing-customers-invoice-run-claim.sql
+migrations/next-release/PRODUCTION_companies-by-hand-queue-and-watch.sql
 migrations/next-release/530_payment-lock-and-grants.sql
 migrations/next-release/531_lock-new-workspaces-always.sql
 migrations/next-release/532_free-workspaces-and-staff-domains.sql
