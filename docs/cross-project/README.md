@@ -444,6 +444,20 @@ Contract: `docs/contracts/PAYMENT_LOCK_V1.md` (columns, triggers, every function
 | **mobile service** | Reads nothing here. The lock closes the web, not the phone app |
 
 Order of reading: a running work-access override (`force_allow`, not ended) beats the lock. Without the column, or with NULL, a workspace is open. Which lock reasons the app and the engine show and how they gate each route lives in their own repositories.
+
+### The new engine's rows (533 to 537, lane D1 for `sellton-new-engine`)
+
+All are service role only (RLS on, no policies; anon and authenticated have no rights), called by `sellton-new-engine`
+through PostgREST. Each migration has a contract test in `tests/` (`bash tests/run-<name>-contract.sh`).
+
+| Table or function | Migration | Owner of the rows | Other readers | What it is |
+|---|---|---|---|---|
+| `engine_limits_add(p_org_id, p_user_id, p_kind, p_period, p_counts jsonb) -> jsonb` | 533 (D1-6) | sellton-new-engine | none | atomic key-by-key add to a 444 `engine_limits` month or day row; answers the row's counts (E-M1, GAP-1044) |
+| `engine_play_leases`, `engine_play_lock(p_org_id, p_play_id, p_holder, p_seconds) -> boolean`, `engine_play_unlock(...)` | 533 (D1-6) | sellton-new-engine | none | one lease row per held play, on the database's clock. A lease row, not an advisory lock: each PostgREST RPC is its own transaction on a pooled connection, so a transaction lock ends with the call and a session lock stays on the wrong connection |
+| `play_members`, view `play_members_json` | 534 (D1-8) | sellton-new-engine | none | a play's companies and people, one row each, replacing the JSON lists in `campaigns.metadata.mobile` (E-M2); the view gives the old lists for one release of dual reads |
+| `engine_providers`, `engine_switch_provider(...)` | 535 (D1-12) | sellton-new-engine; the judge and an operator switch | none | writer, reader and voice provider per workspace or global, with the judge's last run; a switch needs `judge_passed` unless forced (E-R3). No keys are stored |
+| `engine_actions.dedup_key` (unique since 442), `inbound_events` | 536 (D1-10) | sellton-new-engine | none | the dedup key documented (`{kind}:{play}:{person}:{step}:{version}`, E-R4); every inbound event written before parsing, `dropped` rows with their reason, pruned at 30 days by the engine (E-R1) |
+| `tasks` + `snoozed_until`, `source_kind`, `source_id`, `proposed`, `prepared_kind`, `prepared_id` | 537 (D1-13) | selltonai, selltonai-modal (as before); sellton-new-engine for its own tasks | selltonai-gmail-api | six nullable columns for the engine's tasks (E-T1); nothing existing changes. Due, priority and owner reuse `due_date`, `priority` and `assigned_to_user_id`. Tasks the engine writes show in the web's task lists and counts (`source_kind IS NOT NULL` marks them) |
 ---
 
 ## Schema Contracts
