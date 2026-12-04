@@ -178,8 +178,11 @@ BEGIN
   -- Parsed and queued: the ledger row it became, the play and the person it matched; updated_at moves.
   INSERT INTO public.engine_actions (organization_id, kind, due_at, dedup_key)
   VALUES ('org_a', 'inbound', now(), 'unipile:mail_received:em_1') RETURNING id INTO v_action;
+  -- now() is fixed inside one transaction: start the row an hour back, so the trigger's now() is a move.
+  ALTER TABLE public.inbound_events DISABLE TRIGGER inbound_events_updated_at;
+  UPDATE public.inbound_events SET updated_at = now() - interval '1 hour' WHERE id = v_id;
+  ALTER TABLE public.inbound_events ENABLE TRIGGER inbound_events_updated_at;
   v_before := (SELECT updated_at FROM public.inbound_events WHERE id = v_id);
-  PERFORM pg_sleep(0.01);
   UPDATE public.inbound_events
      SET status = 'queued', kind = 'reply', action_id = v_action,
          play_id = '11111111-1111-1111-1111-111111111111', contact_id = 'aaaaaaaa-0000-0000-0000-000000000001'
