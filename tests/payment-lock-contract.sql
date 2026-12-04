@@ -567,3 +567,43 @@ BEGIN
   PERFORM public.redeem_package_code('G-WEB', 'p_web', 'a@web.io', 'u6');
   PERFORM contract_fixture.check((SELECT seat_kind_changed_at IS NULL FROM public.org_seats WHERE clerk_user_id = 'u6'), 'D13 a web workspace keeps its seats');
 END $$;
+
+-- D14. Free (532) -----------------------------------------------------------------------------------------
+INSERT INTO public.organization (id, name) VALUES ('org_532xxxxxxxxxxxxxxxxxxxxxA', 'Ours'), ('org_532xxxxxxxxxxxxxxxxxxxxxB', 'Customer'),
+  ('org_532xxxxxxxxxxxxxxxxxxxxxC', 'Ours, IMA');
+INSERT INTO public.organization (id, name) VALUES ('f_card', 'Free with card'), ('f_none', 'Free no card'), ('f_grant', 'Grant');
+DO $$
+DECLARE r jsonb;
+BEGIN
+  r := public.free_new_workspace_if_staff('org_532xxxxxxxxxxxxxxxxxxxxxA', ' Borce@Sellton.ai ');
+  PERFORM contract_fixture.check((r->>'freed')::boolean AND contract_fixture.is_open('org_532xxxxxxxxxxxxxxxxxxxxxA')
+    AND (SELECT work_access_reason = 'Free: created by borce@sellton.ai' AND work_access_until IS NULL FROM public.organization WHERE id = 'org_532xxxxxxxxxxxxxxxxxxxxxA')
+    AND (SELECT NOT auto_charge_enabled FROM public.billing_customers WHERE organization_id = 'org_532xxxxxxxxxxxxxxxxxxxxxA'), 'D14 ours opens as Free: ' || r::text);
+  r := public.free_new_workspace_if_staff('org_532xxxxxxxxxxxxxxxxxxxxxC', 'nasko@internationalmarketingagency.com');
+  PERFORM contract_fixture.check((r->>'freed')::boolean, 'D14 IMA too');
+  r := public.free_new_workspace_if_staff('org_532xxxxxxxxxxxxxxxxxxxxxB', 'toms@flowvex.lv');
+  PERFORM contract_fixture.check(NOT (r->>'freed')::boolean AND NOT contract_fixture.is_open('org_532xxxxxxxxxxxxxxxxxxxxxB'), 'D14 a customer stays locked');
+  r := public.free_new_workspace_if_staff('org_532xxxxxxxxxxxxxxxxxxxxxB', 'evil@notsellton.ai');
+  PERFORM contract_fixture.check(NOT (r->>'freed')::boolean, 'D14 only the exact domain');
+  UPDATE public.organization SET payment_lock = 'grant_ended', payment_lock_by = 'x' WHERE id = 'org_532xxxxxxxxxxxxxxxxxxxxxB';
+  r := public.free_new_workspace_if_staff('org_532xxxxxxxxxxxxxxxxxxxxxB', 'a@sellton.ai');
+  PERFORM contract_fixture.check(NOT (r->>'freed')::boolean, 'D14 only a workspace the sign-up just locked');
+
+  -- Free with a card: never billed, also when the card turns auto charge on.
+  PERFORM contract_fixture.add_card('f_card');
+  r := public.set_workspace_free('f_card', 'partner', 'borce@sellton.ai');
+  UPDATE public.billing_customers SET auto_charge_enabled = true WHERE organization_id = 'f_card';
+  PERFORM contract_fixture.check(r->>'status' = 'free' AND (SELECT NOT auto_charge_enabled FROM public.billing_customers WHERE organization_id = 'f_card'), 'D14 Free stays unbilled');
+  r := public.end_workspace_free('f_card', 'borce@sellton.ai');
+  PERFORM contract_fixture.check(r->>'status' = 'paying' AND contract_fixture.is_open('f_card')
+    AND (SELECT auto_charge_enabled FROM public.billing_customers WHERE organization_id = 'f_card'), 'D14 end Free with a card: billed from now');
+  PERFORM public.set_workspace_free('f_none', 'ours', 'b');
+  r := public.end_workspace_free('f_none', 'b');
+  PERFORM contract_fixture.check(r->>'payment_lock' = 'not_paid' AND NOT contract_fixture.is_open('f_none'), 'D14 end Free without a card: locked');
+  PERFORM contract_fixture.check((public.end_workspace_free('f_none', 'b'))->>'status' = 'not_free', 'D14 not free any more');
+  PERFORM public.start_workspace_grant('f_grant', 5, 5, 'x', 'a', NULL, true);
+  PERFORM contract_fixture.check((public.set_workspace_free('f_grant', 'x', 'b'))->>'status' = 'grant_running'
+    AND (public.set_workspace_free('f_none', ' ', 'b'))->>'status' = 'invalid_request', 'D14 refusals');
+  PERFORM contract_fixture.check(NOT has_table_privilege('anon', 'public.free_signup_domains', 'SELECT')
+    AND NOT has_function_privilege('authenticated', 'public.set_workspace_free(text, text, text)', 'EXECUTE'), 'D14 server only');
+END $$;
