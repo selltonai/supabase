@@ -139,7 +139,7 @@ DECLARE conn UUID; run UUID; imp UUID;
 BEGIN
   SELECT id INTO conn FROM public.crm_ensure_csv_connection('org_und_a');
   INSERT INTO public.crm_sync_runs (organization_id, connection_id, mode, objects) VALUES ('org_und_a', conn, 'first_import', ARRAY['deal']) RETURNING id INTO run;
-  INSERT INTO public.crm_imports (organization_id, kind, object, status, run_id) VALUES ('org_und_a', 'import', 'deal', 'running', run) RETURNING id INTO imp;
+  INSERT INTO public.crm_imports (organization_id, kind, object, status, run_id, created_by) VALUES ('org_und_a', 'import', 'deal', 'running', run, 'user_und_a') RETURNING id INTO imp;
   RETURN QUERY SELECT x.created, x.skip_reason, x.existing_deal_id FROM public.crm_import_deals('org_und_a', imp,
     jsonb_build_array(p_row || jsonb_build_object('key', imp || ':' || (p_row->>'row')))) x;
 END;
@@ -256,7 +256,7 @@ BEGIN
   -- the same page twice in one import answers the same deals
   INSERT INTO public.crm_sync_runs (organization_id, connection_id, mode, objects)
   SELECT 'org_und_a', id, 'first_import', ARRAY['deal'] FROM public.crm_ensure_csv_connection('org_und_a') RETURNING id INTO d;
-  INSERT INTO public.crm_imports (organization_id, kind, object, status, run_id) VALUES ('org_und_a', 'import', 'deal', 'running', d) RETURNING id INTO up;
+  INSERT INTO public.crm_imports (organization_id, kind, object, status, run_id, created_by) VALUES ('org_und_a', 'import', 'deal', 'running', d, 'user_und_a') RETURNING id INTO up;
   SELECT deal_id INTO x FROM public.crm_import_deals('org_und_a', up, jsonb_build_array(jan || '{"key": "k1", "name": "Again"}')) WHERE created;
   SELECT deal_id INTO y FROM public.crm_import_deals('org_und_a', up, jsonb_build_array(jan || '{"key": "k1", "name": "Again"}')) WHERE created;
   PERFORM pg_temp.is(x.deal_id IS NOT NULL AND x.deal_id = y.deal_id, 'a page whose answer was lost');
