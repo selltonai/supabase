@@ -271,7 +271,7 @@ BEGIN
   INSERT INTO public.contacts (organization_id, name) VALUES (a, 'Tess') RETURNING id INTO ct;
   INSERT INTO public.deals (organization_id, company_id, name, stage, owner_user_id, currency, pipeline_id, source_kind, closed_at, closed_by,
                             last_activity_at)
-  VALUES (a, co, 'Closed deal', 'LOST', 'c2_bo', 'EUR', public.ensure_crm_default_pipeline(a), 'manual', now() - interval '30 days', 'user',
+  VALUES (a, co, 'Closed deal', 'LOST', 'c2_bo', 'EUR', public.ensure_crm_default_pipeline(a), 'manual', now() - interval '30 days', 'owner',
           now() - interval '30 days') RETURNING id INTO d;
   INSERT INTO public.crm_mailboxes (organization_id, user_id, provider, unipile_account_id, address)
   VALUES (a, 'c2_bo', 'GOOGLE', 'acc-closed', 'bo@example.com') RETURNING id INTO mb;
@@ -463,7 +463,7 @@ BEGIN
   END;
   PERFORM pg_temp.is(public.crm_holder_of(a, co, vic) = 'c2_ivy', 'F1 still Ivy''s');
   -- Ada's deal closes: now Bo owns every open deal that holds Vic, and may take him back
-  UPDATE public.deals SET stage = 'WON', closed_at = now(), closed_by = 'user' WHERE id = d_ada;
+  UPDATE public.deals SET stage = 'WON', closed_at = now(), closed_by = 'owner' WHERE id = d_ada;
   r := public.crm_take_person_back(a, co, vic, 'c2_bo');
   PERFORM pg_temp.is(public.crm_holder_of(a, co, vic) = 'c2_bo', 'F1 the owner of every open deal takes back');
   -- the system (no actor) is not refused
