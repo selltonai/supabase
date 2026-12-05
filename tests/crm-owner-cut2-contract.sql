@@ -255,6 +255,35 @@ BEGIN
 END;
 $$;
 
+-- 13. Lane M's closed-deal reply log: crm_mailbox_record_reply (487) takes a closed deal and writes the reply row only;
+--     no deal column moves. Runs where 484 and 487 are applied (stage); the shared runner leaves them out.
+DO $$
+DECLARE
+  a TEXT := 'org_c2_a';
+  co UUID; ct UUID; d UUID; mb UUID; v UUID; before public.deals; after public.deals;
+BEGIN
+  IF to_regclass('public.crm_mailboxes') IS NULL OR to_regprocedure(
+       'public.crm_mailbox_record_reply(uuid, uuid, uuid, text, text, text, text, text, text, timestamptz)') IS NULL THEN
+    RAISE NOTICE '13 skipped: 484 and 487 are not applied here';
+    RETURN;
+  END IF;
+  INSERT INTO public.companies (organization_id, name) VALUES (a, 'Closed Co') RETURNING id INTO co;
+  INSERT INTO public.contacts (organization_id, name) VALUES (a, 'Tess') RETURNING id INTO ct;
+  INSERT INTO public.deals (organization_id, company_id, name, stage, owner_user_id, currency, pipeline_id, source_kind, closed_at, closed_by,
+                            last_activity_at)
+  VALUES (a, co, 'Closed deal', 'LOST', 'c2_bo', 'EUR', public.ensure_crm_default_pipeline(a), 'manual', now() - interval '30 days', 'user',
+          now() - interval '30 days') RETURNING id INTO d;
+  INSERT INTO public.crm_mailboxes (organization_id, user_id, provider, unipile_account_id, address)
+  VALUES (a, 'c2_bo', 'GOOGLE', 'acc-closed', 'bo@example.com') RETURNING id INTO mb;
+  SELECT * INTO before FROM public.deals WHERE id = d;
+  v := public.crm_mailbox_record_reply(mb, d, ct, 'em-closed-1', 'pv-1', '<m1@x>', '<m0@x>', 'tess@example.com', 'Re: hello');
+  SELECT * INTO after FROM public.deals WHERE id = d;
+  PERFORM pg_temp.is(v IS NOT NULL AND EXISTS (SELECT 1 FROM public.crm_mailbox_messages WHERE id = v AND deal_id = d AND kind = 'reply'),
+                     '13 a closed deal takes the reply row');
+  PERFORM pg_temp.is(to_jsonb(after) = to_jsonb(before), '13 no deal column moves');
+END;
+$$;
+
 -- 11. Service role only
 DO $$
 DECLARE f TEXT;
