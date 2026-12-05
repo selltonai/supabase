@@ -7,9 +7,9 @@
 --                 Checked where they are read (crm_member_or_null): a value that is not a member counts as none.
 --              2. crm_import_deals (518) and crm_sync_deals (516), same signatures. The owner of a deal, in this order: the row's
 --                 owner when a member; the import's default owner; the connection's default owner; the person who ran the
---                 import when a member (a sync: who ran the import of its run, else who connected). None: the row is skipped,
+--                 import when a member; who made the connection when a member. None: the row is skipped,
 --                 skip_reason 'owner_missing'. A sync row that writes an unpaired owner on a deal that is there takes the two
---                 defaults; without one it empties the owner as before (U6).
+--                 defaults; without one it keeps its owner (503's U6 emptied it).
 --              3. A row that took a default owner (the import's or the connection's) writes one crm_sync_issues row of the new
 --                 kind 'owner_defaulted' on its run: reason = {"code","from","owner_remote_id","user_id"}. The row's
 --                 `owner_remote_id` is read when the caller sends it (Modal M-1), else its unpaired `owner_user_id`.
@@ -125,6 +125,7 @@ DECLARE
   v_own_id TEXT;
   v_like UUID;
   v_conn_default TEXT;   -- 523
+  v_conn_creator TEXT;   -- 523
   v_from TEXT;           -- 523: 'import' or 'connection' when a default owner was taken
   v_row_owner TEXT;      -- 523
   v_old_suppress TEXT := current_setting('app.crm_suppress_notifications', TRUE);
@@ -144,7 +145,7 @@ BEGIN
   SELECT sr.connection_id INTO v_connection FROM public.crm_sync_runs sr
   WHERE sr.id = v_import.run_id AND sr.organization_id = p_organization_id;
   -- 523 (B1): the connection's default owner, the third in the owner order
-  SELECT c.default_owner_user_id INTO v_conn_default FROM public.crm_connections c
+  SELECT c.default_owner_user_id, c.created_by INTO v_conn_default, v_conn_creator FROM public.crm_connections c
   WHERE c.id = v_connection AND c.organization_id = p_organization_id;
 
   -- 518: the imports of the same file (the same bytes) before this one
@@ -286,7 +287,7 @@ BEGIN
     END IF;
 
     -- 523 (B1): the owner, in this order: the row's owner when a member; the import's default owner; the connection's default
-    -- owner; the importing user when a member. None of them: the row is skipped (owner_missing), below, after the repeat checks.
+    -- owner; the importing user when a member; who made the connection when a member. None of them: the row is skipped (owner_missing), below, after the repeat checks.
     v_row_owner := NULLIF(BTRIM(r->>'owner_user_id'), '');
     v_from := NULL;
     v_owner := public.crm_member_or_null(p_organization_id, v_row_owner);
@@ -299,7 +300,8 @@ BEGIN
       IF v_owner IS NOT NULL THEN v_from := 'connection'; END IF;
     END IF;
     IF v_owner IS NULL THEN
-      v_owner := public.crm_member_or_null(p_organization_id, v_import.created_by);
+      v_owner := COALESCE(public.crm_member_or_null(p_organization_id, v_import.created_by),
+                          public.crm_member_or_null(p_organization_id, v_conn_creator));
     END IF;
 
     -- the main person: the first of the row's people who is linked to the company
@@ -503,7 +505,8 @@ DECLARE
   v_won         uuid[] := '{}'::uuid[];
   v_state text; v_detail text;
   v_conn_default text;            -- 523
-  v_runner      text;             -- 523: who ran the import of this run, else who connected
+  v_runner      text;             -- 523: who ran the import of this run when a member, else who connected when a member
+  v_imp_creator text;             -- 523
   v_import_default text;          -- 523
   v_from        text;             -- 523: 'import' or 'connection' when a default owner was taken
   v_writes_owner boolean;         -- 523
@@ -520,14 +523,13 @@ BEGIN
   SELECT c.default_owner_user_id, c.created_by INTO v_conn_default, v_runner
     FROM public.crm_connections c WHERE c.id = p_connection_id;
   IF p_run_id IS NOT NULL THEN
-    SELECT i.default_owner_user_id, COALESCE(i.created_by, v_runner) INTO v_import_default, v_runner
+    SELECT i.default_owner_user_id, i.created_by INTO v_import_default, v_imp_creator
       FROM public.crm_imports i
      WHERE i.run_id = p_run_id AND i.organization_id = p_organization_id AND i.kind = 'import'
      ORDER BY i.created_at DESC LIMIT 1;
-    IF NOT FOUND THEN
-      SELECT c.created_by INTO v_runner FROM public.crm_connections c WHERE c.id = p_connection_id;
-    END IF;
   END IF;
+  v_runner := COALESCE(public.crm_member_or_null(p_organization_id, v_imp_creator),
+                       public.crm_member_or_null(p_organization_id, v_runner));
 
   SELECT os.default_deal_currency INTO v_default_currency
   FROM public.organization_settings os WHERE os.organization_id = p_organization_id LIMIT 1;
@@ -662,9 +664,9 @@ BEGIN
       END IF;
 
       -- 523 (B2): the owner, in this order: the row's owner when a member; the import's default owner; the connection's
-      -- default owner; for a new deal, who ran the import (else who connected) when a member. A new deal with none of them is
-      -- skipped (owner_missing). A deal that is there and whose row writes an owner nobody is paired with takes the defaults;
-      -- without one it is emptied as before (U6).
+      -- default owner; for a new deal, who ran the import when a member, else who connected when a member. A new deal with
+      -- none of them is skipped (owner_missing). A deal that is there and whose row writes an owner nobody is paired with takes
+      -- the defaults; without one it keeps its owner (a deal never lands without an owner; 503's U6 emptied it).
       v_from := NULL;
       v_owner := public.crm_member_or_null(p_organization_id, r->>'owner_user_id');
       v_writes_owner := v_id IS NULL OR (r ? 'owner_user_id' AND COALESCE((r->>'write_owner')::boolean, false));
@@ -677,6 +679,9 @@ BEGIN
         END IF;
         IF v_owner IS NULL AND v_id IS NULL THEN
           v_owner := public.crm_member_or_null(p_organization_id, v_runner);
+        END IF;
+        IF v_owner IS NULL AND v_id IS NOT NULL THEN
+          v_owner := v_deal.owner_user_id;
         END IF;
         IF v_owner IS NULL AND v_id IS NULL THEN
           key := r->>'key'; deal_id := NULL; created := false; updated := false; skip_reason := 'owner_missing';

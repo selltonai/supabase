@@ -27,7 +27,7 @@ DECLARE
 BEGIN
   SELECT id INTO conn FROM public.crm_ensure_csv_connection(a);
   pipe := public.ensure_crm_default_pipeline(a);
-  FOR i IN 1..8 LOOP
+  FOR i IN 1..9 LOOP
     INSERT INTO public.companies (organization_id, name) VALUES (a, 'Owner Co ' || i) RETURNING id INTO c;
     co := co || c;
   END LOOP;
@@ -85,6 +85,11 @@ BEGIN
   SELECT * INTO r FROM public.crm_import_deals(a, imp, jsonb_build_array(jsonb_build_object('key', 'r8', 'company_id', co[8])));
   PERFORM pg_temp.is((SELECT owner_user_id FROM public.deals WHERE id = r.deal_id) = 'u_ada', 'the importer');
   PERFORM pg_temp.is(NOT EXISTS (SELECT 1 FROM public.crm_sync_issues WHERE run_id = run), 'the importer writes no issue');
+  -- an importer who is not a member: who made the connection, when a member
+  UPDATE public.crm_connections SET created_by = 'u_cy' WHERE id = conn;
+  UPDATE public.crm_imports SET created_by = 'u_out' WHERE id = imp;
+  SELECT * INTO r FROM public.crm_import_deals(a, imp, jsonb_build_array(jsonb_build_object('key', 'r9', 'company_id', co[9])));
+  PERFORM pg_temp.is(r.created AND (SELECT owner_user_id FROM public.deals WHERE id = r.deal_id) = 'u_cy', 'a non-member importer: the connection''s maker');
 
   -- the setter's refusals
   BEGIN
@@ -106,7 +111,7 @@ $$;
 DO $$
 DECLARE
   a TEXT := 'org_own_a';
-  c public.crm_connections; bare UUID; run UUID; pipe UUID; co1 UUID; co2 UUID; co3 UUID; co4 UUID; r RECORD; d UUID;
+  c public.crm_connections; bare UUID; run UUID; pipe UUID; co1 UUID; co2 UUID; co3 UUID; co4 UUID; co5 UUID; run2 UUID; r RECORD; d UUID;
 BEGIN
   c := public.crm_connect(a, 'pipedrive', '7001', 'api_token', '{}', 'u_ada');
   UPDATE public.crm_connections SET status = 'active' WHERE id = c.id;
@@ -142,13 +147,21 @@ BEGIN
   PERFORM public.crm_sync_deals(a, c.id, run, jsonb_build_array(jsonb_build_object('key', 's2', 'deal_id', d, 'name', 'Renamed')));
   PERFORM pg_temp.is((SELECT owner_user_id FROM public.deals WHERE id = d) = 'u_bo', 'owner kept');
   PERFORM pg_temp.is((SELECT count(*) FROM public.crm_sync_issues WHERE run_id = run AND kind = 'owner_defaulted') = 2, 'no issue without an owner write');
-  -- no default: a new deal takes who connected; a deal that is there is emptied as before (U6)
+  -- no default: a new deal takes who connected; a deal that is there keeps its owner
   PERFORM public.set_crm_connection_default_owner(a, c.id, NULL);
   SELECT * INTO r FROM public.crm_sync_deals(a, c.id, run, jsonb_build_array(jsonb_build_object(
     'key', 's3', 'company_id', co3, 'pipeline_id', pipe, 'status', 'open', 'owner_user_id', 'u_out', 'write_owner', true)));
   PERFORM pg_temp.is(r.created AND (SELECT owner_user_id FROM public.deals WHERE id = r.deal_id) = 'u_ada', 'sync: who connected');
   PERFORM public.crm_sync_deals(a, c.id, run, jsonb_build_array(jsonb_build_object('key', 's2', 'deal_id', d, 'owner_user_id', 'u_out', 'write_owner', true)));
-  PERFORM pg_temp.is((SELECT owner_user_id FROM public.deals WHERE id = d) IS NULL, 'U6 kept without a default');
+  PERFORM pg_temp.is((SELECT owner_user_id FROM public.deals WHERE id = d) = 'u_bo', 'kept without a default, never emptied');
+  -- a run of an import whose maker is not a member: who connected
+  INSERT INTO public.companies (organization_id, name) VALUES (a, 'Sync 5') RETURNING id INTO co5;
+  INSERT INTO public.crm_sync_runs (organization_id, connection_id, mode, objects) VALUES (a, c.id, 'first_import', ARRAY['deal'])
+  RETURNING id INTO run2;
+  INSERT INTO public.crm_imports (organization_id, kind, object, status, run_id, created_by) VALUES (a, 'import', 'deal', 'running', run2, 'u_out');
+  SELECT * INTO r FROM public.crm_sync_deals(a, c.id, run2, jsonb_build_array(jsonb_build_object(
+    'key', 's5', 'company_id', co5, 'pipeline_id', pipe, 'status', 'open')));
+  PERFORM pg_temp.is(r.created AND (SELECT owner_user_id FROM public.deals WHERE id = r.deal_id) = 'u_ada', 'sync: a non-member importer, who connected');
   -- a connection nobody made and no default: owner_missing
   SELECT * INTO r FROM public.crm_sync_deals(a, bare, NULL, jsonb_build_array(jsonb_build_object(
     'key', 's4', 'company_id', co4, 'pipeline_id', pipe, 'status', 'open')));
@@ -174,7 +187,7 @@ BEGIN
   VALUES (a, 'Ben Map', 'APPOINTMENT_SCHEDULED', now() - interval '20 days', now() - interval '2 days', 'positive') RETURNING id INTO p2;
   INSERT INTO public.contacts (organization_id, name, pipeline_stage, created_at)
   VALUES (a, 'Cat Map', 'NOT_INTERESTED', now() - interval '40 days') RETURNING id INTO p3;
-  INSERT INTO public.company_contacts (organization_id, company_id, contact_id) VALUES (a, co, p1), (a, co, p2), (a, co, p3), (a, co, p2);
+  INSERT INTO public.company_contacts (organization_id, company_id, contact_id) VALUES (a, co, p1), (a, co, p2), (a, co, p3);
 
   INSERT INTO public.deals (organization_id, company_id, name, stage, owner_user_id, currency, pipeline_id, source_kind,
                             primary_contact_id, nurture_enabled, created_at)
@@ -269,7 +282,7 @@ DECLARE
   p1 UUID := (SELECT id FROM own_ids WHERE k = 'p1');
   p2 UUID := (SELECT id FROM own_ids WHERE k = 'p2');
   p3 UUID := (SELECT id FROM own_ids WHERE k = 'p3');
-  acc_cy UUID; acc_b UUID; theirs UUID; t JSONB; x JSONB; mem JSONB; v_at TEXT := '2026-12-01T10:00:00Z';
+  acc_cy UUID; acc_b UUID; theirs UUID; hint TEXT; t JSONB; x JSONB; mem JSONB; v_at TEXT := '2026-12-01T10:00:00Z';
 BEGIN
   INSERT INTO public.linkedin_accounts (organization_id, user_id) VALUES (a, 'u_cy') RETURNING id INTO acc_cy;
   INSERT INTO public.linkedin_accounts (organization_id, user_id) VALUES ('org_own_b', 'u_b1') RETURNING id INTO acc_b;
@@ -328,6 +341,27 @@ BEGIN
   PERFORM pg_temp.is(t->'people' = '[]'::jsonb, 'another workspace: ' || t::text);
   t := public.crm_person_touches('org_own_b', NULL, ARRAY[theirs], 7);
   PERFORM pg_temp.is(t->'people'->0->'members' = '[]'::jsonb, 'their own person has no member of ours');
+  -- the caps
+  BEGIN
+    PERFORM public.crm_person_touches(a, co, (SELECT array_agg(gen_random_uuid()) FROM generate_series(1, 201)), 7);
+    RAISE EXCEPTION '201 people must be refused';
+  EXCEPTION WHEN SQLSTATE '22023' THEN
+    GET STACKED DIAGNOSTICS hint = PG_EXCEPTION_DETAIL;
+    PERFORM pg_temp.is(hint = 'too_many_contacts', 'refusal ' || hint);
+  END;
+  PERFORM public.crm_person_touches(a, co, (SELECT array_agg(gen_random_uuid()) FROM generate_series(1, 200)), 90);
+  BEGIN
+    PERFORM public.crm_person_touches(a, co, ARRAY[p1], 91);
+    RAISE EXCEPTION '91 days must be refused';
+  EXCEPTION WHEN SQLSTATE '22023' THEN
+    GET STACKED DIAGNOSTICS hint = PG_EXCEPTION_DETAIL;
+    PERFORM pg_temp.is(hint = 'days_out_of_range', 'refusal ' || hint);
+  END;
+  BEGIN
+    PERFORM public.crm_person_touches(a, co, ARRAY[p1], 0);
+    RAISE EXCEPTION '0 days must be refused';
+  EXCEPTION WHEN SQLSTATE '22023' THEN NULL;
+  END;
   BEGIN
     PERFORM public.crm_person_touches('org_own_b', co, ARRAY[theirs], 7);
     RAISE EXCEPTION 'another workspace''s company must be refused';

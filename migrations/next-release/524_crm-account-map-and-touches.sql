@@ -188,8 +188,9 @@ $$;
 --    account (linkedin_threads), or a first-degree mark read from the member's seat (contacts.linkedin_signals: network_distance
 --    1 with network_distance_account_id of one of the member's linkedin_accounts, both of one read, as
 --    linkedin-enrichment-merge.ts networkDistanceAppliesToAccount; an untagged mark names no seat and counts for nobody).
---    company_recent: per member and person of the company, the last touch within p_days (1 to 365, default 7) that the member
---    sent, or a conversation's last message.
+--    company_recent: per member and person of the company, the last touch within p_days (1 to 90, default 7) that the member
+--    sent, or a conversation's last message. At most 200 people (22023 too_many_contacts); days outside 1 to 90: 22023
+--    days_out_of_range.
 CREATE OR REPLACE FUNCTION public.crm_person_touches(
   p_organization_id text,
   p_company_id      uuid,
@@ -202,12 +203,18 @@ SECURITY DEFINER
 SET search_path = public, pg_temp
 AS $$
 DECLARE
-  v_days integer := LEAST(GREATEST(COALESCE(p_days, 7), 1), 365);
+  v_days integer := COALESCE(p_days, 7);
   v_ids uuid[];
   v_company_people uuid[] := '{}';
   v_people jsonb;
   v_recent jsonb;
 BEGIN
+  IF COALESCE(cardinality(p_contact_ids), 0) > 200 THEN
+    RAISE EXCEPTION 'crm_person_touches: at most 200 people' USING ERRCODE = '22023', DETAIL = 'too_many_contacts';
+  END IF;
+  IF v_days < 1 OR v_days > 90 THEN
+    RAISE EXCEPTION 'crm_person_touches: days from 1 to 90' USING ERRCODE = '22023', DETAIL = 'days_out_of_range';
+  END IF;
   IF p_company_id IS NOT NULL THEN
     IF NOT EXISTS (SELECT 1 FROM public.companies c WHERE c.id = p_company_id AND c.organization_id = p_organization_id) THEN
       RAISE EXCEPTION 'crm_person_touches: no such company in this workspace' USING ERRCODE = 'P0002', DETAIL = 'company_not_found';
