@@ -189,7 +189,7 @@ $$;
 --    1 with network_distance_account_id of one of the member's linkedin_accounts, both of one read, as
 --    linkedin-enrichment-merge.ts networkDistanceAppliesToAccount; an untagged mark names no seat and counts for nobody).
 --    company_recent: per member and person of the company, the last touch within p_days (1 to 90, default 7) that the member
---    sent, or a conversation's last message. At most 200 people (22023 too_many_contacts); days outside 1 to 90: 22023
+--    sent, or a conversation's last message; the newest 200, each source read from its (workspace, date) index. At most 200 people (22023 too_many_contacts); days outside 1 to 90: 22023
 --    days_out_of_range.
 CREATE OR REPLACE FUNCTION public.crm_person_touches(
   p_organization_id text,
@@ -205,7 +205,7 @@ AS $$
 DECLARE
   v_days integer := COALESCE(p_days, 7);
   v_ids uuid[];
-  v_company_people uuid[] := '{}';
+  v_since timestamptz;
   v_people jsonb;
   v_recent jsonb;
 BEGIN
@@ -219,11 +219,8 @@ BEGIN
     IF NOT EXISTS (SELECT 1 FROM public.companies c WHERE c.id = p_company_id AND c.organization_id = p_organization_id) THEN
       RAISE EXCEPTION 'crm_person_touches: no such company in this workspace' USING ERRCODE = 'P0002', DETAIL = 'company_not_found';
     END IF;
-    SELECT COALESCE(array_agg(DISTINCT cc.contact_id), '{}') INTO v_company_people
-      FROM public.company_contacts cc
-      JOIN public.contacts ct ON ct.id = cc.contact_id AND ct.organization_id = p_organization_id
-     WHERE cc.company_id = p_company_id AND cc.organization_id = p_organization_id;
   END IF;
+  v_since := now() - make_interval(days => v_days);
   -- the asked people of this workspace, in the order asked, each once
   SELECT COALESCE(array_agg(x.id ORDER BY x.n), '{}') INTO v_ids
     FROM (SELECT DISTINCT ON (u.id) u.id, u.n FROM unnest(COALESCE(p_contact_ids, '{}')) WITH ORDINALITY AS u(id, n)
@@ -272,15 +269,55 @@ BEGIN
     INTO v_people
     FROM unnest(v_ids) WITH ORDINALITY AS i(id, n);
 
+  -- company_recent: bounded by the days and by 200 rows a source, each read from its (workspace, date) index:
+  -- deal_activities (organization_id, created_at), linkedin_messages (organization_id, occurred_at), linkedin_threads
+  -- (organization_id, last_message_at), conversations (last_message_at); the person must be of the company.
+  WITH touches AS (
+    (SELECT a.contact_id, COALESCE(a.actor_user_id, d.owner_user_id) AS user_id,
+            CASE WHEN a.activity_type LIKE 'email%' THEN 'email' WHEN a.activity_type LIKE 'linkedin%' THEN 'linkedin' ELSE 'call' END AS channel,
+            a.created_at AS at
+       FROM public.deal_activities a
+       JOIN public.deals d ON d.id = a.deal_id AND d.organization_id = p_organization_id
+      WHERE p_company_id IS NOT NULL AND a.organization_id = p_organization_id AND a.created_at >= v_since
+        AND a.activity_type IN ('email_out', 'linkedin_out', 'call_connected')
+        AND EXISTS (SELECT 1 FROM public.company_contacts cc WHERE cc.company_id = p_company_id
+                      AND cc.contact_id = a.contact_id AND cc.organization_id = p_organization_id)
+      ORDER BY a.created_at DESC LIMIT 200)
+    UNION ALL
+    (SELECT t.contact_id, t.owner_user_id, 'linkedin', m.occurred_at
+       FROM public.linkedin_messages m
+       JOIN public.linkedin_threads t ON t.unipile_chat_id = m.unipile_chat_id AND t.organization_id = p_organization_id
+      WHERE p_company_id IS NOT NULL AND m.organization_id = p_organization_id AND m.occurred_at >= v_since
+        AND m.direction = 'outbound'
+        AND EXISTS (SELECT 1 FROM public.company_contacts cc WHERE cc.company_id = p_company_id
+                      AND cc.contact_id = t.contact_id AND cc.organization_id = p_organization_id)
+      ORDER BY m.occurred_at DESC LIMIT 200)
+    UNION ALL
+    (SELECT t.contact_id, t.owner_user_id, 'linkedin', t.last_message_at
+       FROM public.linkedin_threads t
+      WHERE p_company_id IS NOT NULL AND t.organization_id = p_organization_id AND t.last_message_at >= v_since
+        AND t.last_direction = 'outbound'
+        AND EXISTS (SELECT 1 FROM public.company_contacts cc WHERE cc.company_id = p_company_id
+                      AND cc.contact_id = t.contact_id AND cc.organization_id = p_organization_id)
+      ORDER BY t.last_message_at DESC LIMIT 200)
+    UNION ALL
+    (SELECT cv.contact_id, cv.user_id, COALESCE(cv.channel_type::text, 'email'), cv.last_message_at
+       FROM public.conversations cv
+      WHERE p_company_id IS NOT NULL AND cv.organization_id = p_organization_id AND cv.last_message_at >= v_since
+        AND EXISTS (SELECT 1 FROM public.company_contacts cc WHERE cc.company_id = p_company_id
+                      AND cc.contact_id = cv.contact_id AND cc.organization_id = p_organization_id)
+      ORDER BY cv.last_message_at DESC LIMIT 200)
+  ), latest AS (
+    SELECT DISTINCT ON (x.user_id, x.contact_id) x.user_id, x.contact_id, x.at, x.channel
+      FROM touches x
+     WHERE x.at <= now() + interval '1 minute'
+       AND EXISTS (SELECT 1 FROM public.user_organizations uo WHERE uo.organization_id = p_organization_id AND uo.user_id = x.user_id)
+     ORDER BY x.user_id, x.contact_id, x.at DESC
+  )
   SELECT COALESCE(jsonb_agg(jsonb_build_object('user_id', r.user_id, 'contact_id', r.contact_id, 'at', r.at, 'channel', r.channel)
                             ORDER BY r.at DESC, r.user_id, r.contact_id), '[]'::jsonb)
     INTO v_recent
-    FROM (SELECT DISTINCT ON (t.user_id, t.contact_id) t.user_id, t.contact_id, t.at, t.channel
-            FROM public.crm_member_touches(p_organization_id, v_company_people) t
-            JOIN public.user_organizations uo ON uo.organization_id = p_organization_id AND uo.user_id = t.user_id
-           WHERE t.at >= now() - make_interval(days => v_days) AND t.at <= now() + interval '1 minute'
-             AND (t.direction = 'outbound' OR t.direction IS NULL)
-           ORDER BY t.user_id, t.contact_id, t.at DESC) r;
+    FROM (SELECT * FROM latest ORDER BY latest.at DESC LIMIT 200) r;
 
   RETURN jsonb_build_object('people', v_people, 'company_recent', v_recent);
 END;

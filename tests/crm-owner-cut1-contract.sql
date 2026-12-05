@@ -181,6 +181,9 @@ BEGIN
   pipe := public.ensure_crm_default_pipeline(a);
   INSERT INTO public.pipelines (organization_id, name, kind) VALUES (a, 'Upsell map', 'upsell') RETURNING id INTO p_up;
   INSERT INTO public.companies (organization_id, name) VALUES (a, 'Map GmbH') RETURNING id INTO co;
+  -- 350's projection makes deals from people's stages; this map's deals are made by hand below
+  ALTER TABLE public.contacts DISABLE TRIGGER trg_sync_crm_deal_from_contact_stage;
+  ALTER TABLE public.company_contacts DISABLE TRIGGER trg_sync_crm_deal_from_company_contact;
   INSERT INTO public.contacts (organization_id, name, pipeline_stage, headline, linkedin_url, created_at)
   VALUES (a, 'Ann Map', 'LEAD', 'CFO', 'https://linkedin.com/in/ann', now() - interval '30 days') RETURNING id INTO p1;
   INSERT INTO public.contacts (organization_id, name, pipeline_stage, created_at, last_reply_at, last_reply_sentiment)
@@ -220,6 +223,9 @@ BEGIN
   VALUES (a, 'Call Ann', 'pending', p1, d1, 'u_bo', 'call', now() + interval '1 day') RETURNING id INTO tk;
   INSERT INTO public.tasks (organization_id, title, status, contact_id, assigned_to_user_id, task_type, due_date)
   VALUES (a, 'Done', 'completed', p1, 'u_bo', 'call', now() - interval '3 days');
+
+  ALTER TABLE public.contacts ENABLE TRIGGER trg_sync_crm_deal_from_contact_stage;
+  ALTER TABLE public.company_contacts ENABLE TRIGGER trg_sync_crm_deal_from_company_contact;
 
   -- the person nurture follows (Modal _resolve_contact)
   PERFORM pg_temp.is(public.crm_nurture_contact_of(a, co, p1) = p1, 'a live main person');
