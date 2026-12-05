@@ -494,9 +494,9 @@ BEGIN
   END LOOP;
   -- R1: the user is nobody's default owner any more; the connections cleared are returned (Modal tells the admins)
   WITH cleared AS (
-    UPDATE public.crm_connections c SET default_owner_user_id = NULL, updated_at = now()
-     WHERE c.organization_id = p_organization_id AND c.default_owner_user_id = p_user_id
-    RETURNING c.id)
+    UPDATE public.crm_connections cn SET default_owner_user_id = NULL, updated_at = now()
+     WHERE cn.organization_id = p_organization_id AND cn.default_owner_user_id = p_user_id
+    RETURNING cn.id)
   SELECT COALESCE(array_agg(cleared.id ORDER BY cleared.id), '{}') INTO v_conns FROM cleared;
   UPDATE public.crm_imports i SET default_owner_user_id = NULL, updated_at = now()
    WHERE i.organization_id = p_organization_id AND i.default_owner_user_id = p_user_id AND i.status IN ('waiting', 'running');
