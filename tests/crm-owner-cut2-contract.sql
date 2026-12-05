@@ -74,7 +74,7 @@ BEGIN
   -- 2. give: the holder, the collaborator, the old holder's open task cancelled for the new one; a queued send stays
   t1 := pg_temp.task(p1, dA, 'c2_bo');
   t1s := pg_temp.task(p1, dA, 'c2_bo', 'scheduled');
-  r := public.crm_give_person(a, co, p1, 'c2_cy', 'c2_ada');
+  r := public.crm_give_person(a, co, p1, 'c2_cy', 'c2_ada', NULL, true);
   PERFORM pg_temp.is(public.crm_holder_of(a, co, p1) = 'c2_cy' AND r->>'holder' = 'c2_cy', 'given: ' || r::text);
   PERFORM pg_temp.is(EXISTS (SELECT 1 FROM public.deal_collaborators WHERE deal_id = dA AND user_id = 'c2_cy' AND added_by = 'c2_ada'),
                      'giving adds the collaborator');
@@ -87,11 +87,11 @@ BEGIN
 
   -- 3. take back: the owner again; the receiver's task cancelled for the owner
   t2 := pg_temp.task(p1, dA, 'c2_cy');
-  r := public.crm_take_person_back(a, co, p1, 'c2_ada');
+  r := public.crm_take_person_back(a, co, p1, 'c2_ada', true);
   PERFORM pg_temp.is(public.crm_holder_of(a, co, p1) = 'c2_bo' AND r->>'holder' = 'c2_bo', 'taken back: ' || r::text);
   PERFORM pg_temp.is(pg_temp.cancelled_for(t2) = 'c2_bo', 'cy''s task goes back to bo');
   PERFORM pg_temp.is(EXISTS (SELECT 1 FROM public.deal_activities WHERE deal_id = dA AND activity_type = 'person_taken_back'), 'taken back activity');
-  r := public.crm_take_person_back(a, co, p1, 'c2_ada');
+  r := public.crm_take_person_back(a, co, p1, 'c2_ada', true);
   PERFORM pg_temp.is(r->'people' = '[]'::jsonb AND r->'cancelled_task_ids' = '[]'::jsonb, 'nothing to take back twice');
 
   -- 4. a give for one task; several open deals hold the person: the receiver helps on both
@@ -114,7 +114,7 @@ BEGIN
   PERFORM public.crm_give_person(a, co, p2, 'c2_cy', 'c2_bo', t6);
   t7 := pg_temp.task(p2, dA, 'c2_cy');   -- the task made again for cy, still open
   UPDATE public.person_holders SET task_only_id = t7 WHERE task_only_id = t6;
-  PERFORM public.crm_give_person(a, co, p1, 'c2_cy', 'c2_ada');
+  PERFORM public.crm_give_person(a, co, p1, 'c2_cy', 'c2_ada', NULL, true);
   r := public.crm_account_map(a, co);
   PERFORM pg_temp.is((SELECT e->>'holder_user_id' FROM jsonb_array_elements(r->'people') e WHERE e->>'contact_id' = p1::text) = 'c2_cy',
                      'map holder of Pia: ' || r::text);
@@ -165,7 +165,7 @@ BEGIN
 
   -- 9. members only, workspace only
   BEGIN
-    PERFORM public.crm_give_person(a, co, p1, 'c2_out', 'c2_ada');
+    PERFORM public.crm_give_person(a, co, p1, 'c2_out', 'c2_ada', NULL, true);
     RAISE EXCEPTION 'a non-member must be refused';
   EXCEPTION WHEN SQLSTATE '22023' THEN
     GET STACKED DIAGNOSTICS hint = PG_EXCEPTION_DETAIL;
@@ -421,13 +421,64 @@ BEGIN
 END;
 $$;
 
+-- 17. F1: a member gives or takes back only a person whose every open deal at the company is theirs; an admin any
+INSERT INTO public."user" (id, email) VALUES ('c2_ivy', 'ivy@example.com');
+INSERT INTO public.user_organizations (user_id, organization_id, role) VALUES ('c2_ivy', 'org_c2_a', 'org:member');
+DO $$
+DECLARE
+  a TEXT := 'org_c2_a';
+  co UUID; pn UUID; pq UUID; vic UUID; d_bo UUID; d_ada UUID; r JSONB; hint TEXT;
+BEGIN
+  pn := public.ensure_crm_default_pipeline(a);
+  INSERT INTO public.pipelines (organization_id, name, kind) VALUES (a, 'Rights c2', 'upsell') RETURNING id INTO pq;
+  INSERT INTO public.companies (organization_id, name) VALUES (a, 'Rights Co') RETURNING id INTO co;
+  ALTER TABLE public.contacts DISABLE TRIGGER trg_sync_crm_deal_from_contact_stage;
+  ALTER TABLE public.company_contacts DISABLE TRIGGER trg_sync_crm_deal_from_company_contact;
+  INSERT INTO public.contacts (organization_id, name) VALUES (a, 'Vic') RETURNING id INTO vic;
+  INSERT INTO public.company_contacts (organization_id, company_id, contact_id) VALUES (a, co, vic);
+  INSERT INTO public.deals (organization_id, company_id, name, stage, owner_user_id, currency, pipeline_id, source_kind, primary_contact_id)
+  VALUES (a, co, 'Rights Bo', 'LEAD', 'c2_bo', 'EUR', pn, 'manual', vic) RETURNING id INTO d_bo;
+  INSERT INTO public.deals (organization_id, company_id, name, stage, owner_user_id, currency, pipeline_id, source_kind, primary_contact_id)
+  VALUES (a, co, 'Rights Ada', 'LEAD', 'c2_ada', 'EUR', pq, 'manual', vic) RETURNING id INTO d_ada;
+  ALTER TABLE public.contacts ENABLE TRIGGER trg_sync_crm_deal_from_contact_stage;
+  ALTER TABLE public.company_contacts ENABLE TRIGGER trg_sync_crm_deal_from_company_contact;
+
+  BEGIN
+    PERFORM public.crm_give_person(a, co, vic, 'c2_ivy', 'c2_bo');
+    RAISE EXCEPTION 'Vic is also on Ada''s deal: Bo must be refused';
+  EXCEPTION WHEN SQLSTATE '42501' THEN
+    GET STACKED DIAGNOSTICS hint = PG_EXCEPTION_DETAIL;
+    PERFORM pg_temp.is(hint = 'not_your_person', 'F1 refusal ' || hint);
+  END;
+  PERFORM pg_temp.is(NOT EXISTS (SELECT 1 FROM public.person_holders WHERE contact_id = vic)
+                     AND NOT EXISTS (SELECT 1 FROM public.deal_collaborators WHERE user_id = 'c2_ivy'), 'F1 nothing changed');
+  -- an admin may; the receiver helps on both deals
+  r := public.crm_give_person(a, co, vic, 'c2_ivy', 'c2_ada', NULL, true);
+  PERFORM pg_temp.is(public.crm_holder_of(a, co, vic) = 'c2_ivy'
+                     AND (SELECT count(*) FROM public.deal_collaborators WHERE user_id = 'c2_ivy' AND deal_id IN (d_bo, d_ada)) = 2, 'F1 admin gives');
+  BEGIN
+    PERFORM public.crm_take_person_back(a, co, vic, 'c2_bo');
+    RAISE EXCEPTION 'Bo must not take Vic back from Ada''s deal';
+  EXCEPTION WHEN SQLSTATE '42501' THEN NULL;
+  END;
+  PERFORM pg_temp.is(public.crm_holder_of(a, co, vic) = 'c2_ivy', 'F1 still Ivy''s');
+  -- Ada's deal closes: now Bo owns every open deal that holds Vic, and may take him back
+  UPDATE public.deals SET stage = 'WON', closed_at = now(), closed_by = 'user' WHERE id = d_ada;
+  r := public.crm_take_person_back(a, co, vic, 'c2_bo');
+  PERFORM pg_temp.is(public.crm_holder_of(a, co, vic) = 'c2_bo', 'F1 the owner of every open deal takes back');
+  -- the system (no actor) is not refused
+  PERFORM public.crm_give_person(a, co, vic, 'c2_ivy', NULL);
+  PERFORM pg_temp.is(public.crm_holder_of(a, co, vic) = 'c2_ivy', 'F1 the system gives');
+END;
+$$;
+
 -- 11. Service role only
 DO $$
 DECLARE f TEXT;
 BEGIN
   FOREACH f IN ARRAY ARRAY['public.crm_holder_of(text, uuid, uuid)', 'public.crm_holder_for_task(text, uuid)',
     'public.crm_add_collaborator(text, uuid, text, text)', 'public.crm_remove_collaborator(text, uuid, text, text)',
-    'public.crm_give_person(text, uuid, uuid, text, text, uuid)', 'public.crm_take_person_back(text, uuid, uuid, text)',
+    'public.crm_give_person(text, uuid, uuid, text, text, uuid, boolean)', 'public.crm_take_person_back(text, uuid, uuid, text, boolean)',
     'public.crm_member_left(text, text)', 'public.crm_deals_for_user(text, text)', 'public.crm_member_display_name(text, text)',
     'public.crm_cancel_for_holder_change(text, uuid, text, uuid[], uuid)', 'public.crm_account_map(text, uuid)',
     'public.crm_stale_default_issues(text, uuid, uuid, text, uuid, text, text, text)', 'public.crm_import_deals(text, uuid, jsonb)',

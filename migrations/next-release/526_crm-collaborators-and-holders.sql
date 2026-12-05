@@ -341,8 +341,12 @@ END;
 $$;
 
 -- 7. Give and take back (contract 2).
+DROP FUNCTION IF EXISTS public.crm_give_person(text, uuid, uuid, text, text, uuid);
+-- F1: a member who is not an admin (p_actor_is_admin false) gives or takes back only a person whose every open deal at the
+-- company is theirs; else 42501 not_your_person. A NULL actor is the system (Modal) and is not refused.
 CREATE OR REPLACE FUNCTION public.crm_give_person(
-  p_organization_id text, p_company_id uuid, p_contact_id uuid, p_user_id text, p_actor_user_id text, p_task_id uuid DEFAULT NULL
+  p_organization_id text, p_company_id uuid, p_contact_id uuid, p_user_id text, p_actor_user_id text, p_task_id uuid DEFAULT NULL,
+  p_actor_is_admin boolean DEFAULT false
 ) RETURNS jsonb
 LANGUAGE plpgsql
 SECURITY DEFINER
@@ -365,6 +369,15 @@ BEGIN
   END IF;
   IF p_actor_user_id IS NOT NULL AND public.crm_member_or_null(p_organization_id, p_actor_user_id) IS NULL THEN
     RAISE EXCEPTION 'crm_give_person: the actor is not a member' USING ERRCODE = '22023', DETAIL = 'actor_not_a_member';
+  END IF;
+  IF NOT COALESCE(p_actor_is_admin, false) AND p_actor_user_id IS NOT NULL AND EXISTS (
+       SELECT 1 FROM public.deals x
+        WHERE x.organization_id = p_organization_id AND x.company_id = p_company_id AND x.closed_at IS NULL
+          AND (x.primary_contact_id = p_contact_id
+               OR EXISTS (SELECT 1 FROM public.deal_people dp WHERE dp.deal_id = x.id AND dp.contact_id = p_contact_id))
+          AND x.owner_user_id IS DISTINCT FROM p_actor_user_id) THEN
+    RAISE EXCEPTION '%: the person is also on a deal the actor does not own', 'crm_give_person'
+      USING ERRCODE = '42501', DETAIL = 'not_your_person';
   END IF;
   -- one give at a time per person
   PERFORM pg_advisory_xact_lock(hashtext('crm_person_holder:' || p_organization_id || ':' || p_company_id || ':' || p_contact_id));
@@ -400,6 +413,7 @@ BEGIN
      WHERE x.organization_id = p_organization_id AND x.company_id = p_company_id AND x.closed_at IS NULL
        AND (x.primary_contact_id = p_contact_id
             OR EXISTS (SELECT 1 FROM public.deal_people dp WHERE dp.deal_id = x.id AND dp.contact_id = p_contact_id))
+       AND (COALESCE(p_actor_is_admin, false) OR p_actor_user_id IS NULL OR x.owner_user_id = p_actor_user_id)   -- F1
      ORDER BY x.created_at, x.id
   LOOP
     IF d.owner_user_id IS DISTINCT FROM v_user AND public.crm_add_collaborator(p_organization_id, d.id, v_user, p_actor_user_id) THEN
@@ -413,8 +427,9 @@ BEGIN
 END;
 $$;
 
+DROP FUNCTION IF EXISTS public.crm_take_person_back(text, uuid, uuid, text);
 CREATE OR REPLACE FUNCTION public.crm_take_person_back(
-  p_organization_id text, p_company_id uuid, p_contact_id uuid, p_actor_user_id text
+  p_organization_id text, p_company_id uuid, p_contact_id uuid, p_actor_user_id text, p_actor_is_admin boolean DEFAULT false
 ) RETURNS jsonb
 LANGUAGE plpgsql
 SECURITY DEFINER
@@ -430,6 +445,15 @@ BEGIN
   END IF;
   IF p_actor_user_id IS NOT NULL AND public.crm_member_or_null(p_organization_id, p_actor_user_id) IS NULL THEN
     RAISE EXCEPTION 'crm_take_person_back: the actor is not a member' USING ERRCODE = '22023', DETAIL = 'actor_not_a_member';
+  END IF;
+  IF NOT COALESCE(p_actor_is_admin, false) AND p_actor_user_id IS NOT NULL AND EXISTS (
+       SELECT 1 FROM public.deals x
+        WHERE x.organization_id = p_organization_id AND x.company_id = p_company_id AND x.closed_at IS NULL
+          AND (x.primary_contact_id = p_contact_id
+               OR EXISTS (SELECT 1 FROM public.deal_people dp WHERE dp.deal_id = x.id AND dp.contact_id = p_contact_id))
+          AND x.owner_user_id IS DISTINCT FROM p_actor_user_id) THEN
+    RAISE EXCEPTION '%: the person is also on a deal the actor does not own', 'crm_take_person_back'
+      USING ERRCODE = '42501', DETAIL = 'not_your_person';
   END IF;
   PERFORM pg_advisory_xact_lock(hashtext('crm_person_holder:' || p_organization_id || ':' || p_company_id || ':' || p_contact_id));
   DELETE FROM public.person_holders h
@@ -1041,10 +1065,10 @@ REVOKE ALL ON FUNCTION public.crm_remove_collaborator_one(text, public.deals, te
 GRANT EXECUTE ON FUNCTION public.crm_remove_collaborator_one(text, public.deals, text, text, boolean) TO service_role;
 REVOKE ALL ON FUNCTION public.crm_remove_collaborator(text, uuid, text, text) FROM PUBLIC, anon, authenticated;
 GRANT EXECUTE ON FUNCTION public.crm_remove_collaborator(text, uuid, text, text) TO service_role;
-REVOKE ALL ON FUNCTION public.crm_give_person(text, uuid, uuid, text, text, uuid) FROM PUBLIC, anon, authenticated;
-GRANT EXECUTE ON FUNCTION public.crm_give_person(text, uuid, uuid, text, text, uuid) TO service_role;
-REVOKE ALL ON FUNCTION public.crm_take_person_back(text, uuid, uuid, text) FROM PUBLIC, anon, authenticated;
-GRANT EXECUTE ON FUNCTION public.crm_take_person_back(text, uuid, uuid, text) TO service_role;
+REVOKE ALL ON FUNCTION public.crm_give_person(text, uuid, uuid, text, text, uuid, boolean) FROM PUBLIC, anon, authenticated;
+GRANT EXECUTE ON FUNCTION public.crm_give_person(text, uuid, uuid, text, text, uuid, boolean) TO service_role;
+REVOKE ALL ON FUNCTION public.crm_take_person_back(text, uuid, uuid, text, boolean) FROM PUBLIC, anon, authenticated;
+GRANT EXECUTE ON FUNCTION public.crm_take_person_back(text, uuid, uuid, text, boolean) TO service_role;
 REVOKE ALL ON FUNCTION public.crm_member_left(text, text) FROM PUBLIC, anon, authenticated;
 GRANT EXECUTE ON FUNCTION public.crm_member_left(text, text) TO service_role;
 REVOKE ALL ON FUNCTION public.crm_deals_for_user(text, text) FROM PUBLIC, anon, authenticated;

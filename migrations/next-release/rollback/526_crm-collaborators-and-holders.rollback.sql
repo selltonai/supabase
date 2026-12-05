@@ -1270,8 +1270,8 @@ GRANT EXECUTE ON FUNCTION public.project_contact_to_crm_deal(uuid) TO service_ro
 
 DROP FUNCTION IF EXISTS public.crm_deals_for_user(text, text);
 DROP FUNCTION IF EXISTS public.crm_member_left(text, text);
-DROP FUNCTION IF EXISTS public.crm_take_person_back(text, uuid, uuid, text);
-DROP FUNCTION IF EXISTS public.crm_give_person(text, uuid, uuid, text, text, uuid);
+DROP FUNCTION IF EXISTS public.crm_take_person_back(text, uuid, uuid, text, boolean);
+DROP FUNCTION IF EXISTS public.crm_give_person(text, uuid, uuid, text, text, uuid, boolean);
 DROP FUNCTION IF EXISTS public.crm_remove_collaborator(text, uuid, text, text);
 DROP FUNCTION IF EXISTS public.crm_remove_collaborator_one(text, public.deals, text, text, boolean);
 DROP FUNCTION IF EXISTS public.crm_add_collaborator(text, uuid, text, text);
