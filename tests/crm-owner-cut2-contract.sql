@@ -196,7 +196,7 @@ BEGIN
   PERFORM pg_temp.is(public.crm_holder_of('org_c2_b', co, p1) IS NULL AND public.crm_holder_for_task('org_c2_b', t8) IS NULL
                      AND NOT EXISTS (SELECT public.crm_deals_for_user('org_c2_b', 'c2_bo')), 'nothing across workspaces');
   r := public.crm_member_left('org_c2_b', 'c2_cy');
-  PERFORM pg_temp.is(r = '{"cancelled_task_ids": [], "people": []}'::jsonb, 'leaving another workspace touches nothing here');
+  PERFORM pg_temp.is(r = '{"cancelled_task_ids": [], "people": [], "cleared_connection_ids": []}'::jsonb, 'leaving another workspace touches nothing here: ' || r::text);
 
   -- 10. the guard's owner name (504's projection): the workspace's display name, else the email's local part
   INSERT INTO public.user_profiles (user_id, organization_id, display_name) VALUES ('c2_ada', a, 'Ada L.'), ('c2_ada', 'org_c2_b', 'Other name');
@@ -209,6 +209,52 @@ BEGIN
 END;
 $$;
 
+-- 12. R1: a default owner who left is told; a member leaving is nobody's default owner any more
+DO $$
+DECLARE
+  a TEXT := 'org_c2_a';
+  conn UUID; pd public.crm_connections; run UUID; imp UUID; imp_done UUID; pipe UUID; co UUID; co2 UUID; co3 UUID; r RECORD; j JSONB;
+BEGIN
+  pipe := public.ensure_crm_default_pipeline(a);
+  INSERT INTO public.companies (organization_id, name) VALUES (a, 'R1 one') RETURNING id INTO co;
+  INSERT INTO public.companies (organization_id, name) VALUES (a, 'R1 two') RETURNING id INTO co2;
+  INSERT INTO public.companies (organization_id, name) VALUES (a, 'R1 three') RETURNING id INTO co3;
+  -- a file import whose default owner is no longer a member: the importer, and the issue
+  SELECT id INTO conn FROM public.crm_ensure_csv_connection(a);
+  INSERT INTO public.crm_sync_runs (organization_id, connection_id, mode, objects) VALUES (a, conn, 'first_import', ARRAY['deal']) RETURNING id INTO run;
+  INSERT INTO public.crm_imports (organization_id, kind, object, status, run_id, created_by, default_owner_user_id)
+  VALUES (a, 'import', 'deal', 'running', run, 'c2_ada', 'c2_out') RETURNING id INTO imp;
+  SELECT * INTO r FROM public.crm_import_deals(a, imp, jsonb_build_array(jsonb_build_object('key', 'r1', 'company_id', co)));
+  PERFORM pg_temp.is(r.created AND (SELECT owner_user_id FROM public.deals WHERE id = r.deal_id) = 'c2_ada', 'R1 import: the importer');
+  PERFORM pg_temp.is((SELECT reason::jsonb FROM public.crm_sync_issues WHERE run_id = run AND remote_id = 'r1')
+                     = '{"code": "default_owner_not_member", "from": "import", "default_user_id": "c2_out", "user_id": "c2_ada"}'::jsonb
+                     AND (SELECT sellton_id FROM public.crm_sync_issues WHERE run_id = run AND remote_id = 'r1') = r.deal_id, 'R1 import issue');
+  -- a sync whose connection's default owner is no longer a member: who connected, and the issue
+  pd := public.crm_connect(a, 'pipedrive', 'r1-77', 'api_token', '{}', 'c2_bo');
+  UPDATE public.crm_connections SET status = 'active', default_owner_user_id = 'c2_out' WHERE id = pd.id;
+  INSERT INTO public.crm_sync_runs (organization_id, connection_id, mode, objects) VALUES (a, pd.id, 'poll', ARRAY['deal']) RETURNING id INTO run;
+  SELECT * INTO r FROM public.crm_sync_deals(a, pd.id, run, jsonb_build_array(jsonb_build_object(
+    'key', 's1', 'company_id', co2, 'pipeline_id', pipe, 'status', 'open')));
+  PERFORM pg_temp.is(r.created AND (SELECT owner_user_id FROM public.deals WHERE id = r.deal_id) = 'c2_bo', 'R1 sync: who connected');
+  PERFORM pg_temp.is((SELECT reason::jsonb FROM public.crm_sync_issues WHERE run_id = run AND remote_id = 's1')
+                     = '{"code": "default_owner_not_member", "from": "connection", "default_user_id": "c2_out", "user_id": "c2_bo"}'::jsonb, 'R1 sync issue');
+  -- a member who leaves is nobody's default owner: the connection and the open import are cleared, a finished import kept
+  PERFORM public.set_crm_connection_default_owner(a, pd.id, 'c2_dan');
+  UPDATE public.crm_imports SET default_owner_user_id = 'c2_dan' WHERE id = imp;
+  INSERT INTO public.crm_imports (organization_id, kind, object, status, run_id, created_by, default_owner_user_id)
+  VALUES (a, 'import', 'deal', 'done', NULL, 'c2_ada', 'c2_dan') RETURNING id INTO imp_done;
+  j := public.crm_member_left(a, 'c2_dan');
+  PERFORM pg_temp.is(j->'cleared_connection_ids' = jsonb_build_array(pd.id), 'R1 cleared connection: ' || j::text);
+  PERFORM pg_temp.is((SELECT default_owner_user_id FROM public.crm_connections WHERE id = pd.id) IS NULL
+                     AND (SELECT default_owner_user_id FROM public.crm_imports WHERE id = imp) IS NULL
+                     AND (SELECT default_owner_user_id FROM public.crm_imports WHERE id = imp_done) = 'c2_dan', 'R1 defaults cleared');
+  -- the owner order then takes who connected, with no stale issue
+  SELECT * INTO r FROM public.crm_sync_deals(a, pd.id, run, jsonb_build_array(jsonb_build_object(
+    'key', 's2', 'company_id', co3, 'pipeline_id', pipe, 'status', 'open')));
+  PERFORM pg_temp.is(r.created AND NOT EXISTS (SELECT 1 FROM public.crm_sync_issues WHERE run_id = run AND remote_id = 's2'), 'R1 nothing stale after');
+END;
+$$;
+
 -- 11. Service role only
 DO $$
 DECLARE f TEXT;
@@ -218,6 +264,7 @@ BEGIN
     'public.crm_give_person(text, uuid, uuid, text, text, uuid)', 'public.crm_take_person_back(text, uuid, uuid, text)',
     'public.crm_member_left(text, text)', 'public.crm_deals_for_user(text, text)', 'public.crm_member_display_name(text, text)',
     'public.crm_cancel_for_holder_change(text, uuid, text, uuid[], uuid)', 'public.crm_account_map(text, uuid)',
+    'public.crm_stale_default_issues(text, uuid, uuid, text, uuid, text, text, text)', 'public.crm_import_deals(text, uuid, jsonb)',
     'public.project_contact_to_crm_deal(uuid)'] LOOP
     PERFORM pg_temp.is(NOT has_function_privilege('anon', f, 'EXECUTE') AND NOT has_function_privilege('authenticated', f, 'EXECUTE')
                        AND has_function_privilege('service_role', f, 'EXECUTE'), 'grants of ' || f);
