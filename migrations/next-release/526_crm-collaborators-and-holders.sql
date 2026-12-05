@@ -67,7 +67,7 @@ DO $$
 DECLARE
   v_types text[];
 BEGIN
-  SELECT array_agg(m.t ORDER BY m.n) INTO v_types
+  SELECT array_agg(m.t[1] ORDER BY m.n) INTO v_types
     FROM pg_constraint c, regexp_matches(pg_get_constraintdef(c.oid), '''([a-z_0-9]+)''', 'g') WITH ORDINALITY AS m(t, n)
    WHERE c.conrelid = 'public.deal_activities'::regclass AND c.conname = 'deal_activities_type_check';
   IF v_types IS NULL THEN

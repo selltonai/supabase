@@ -1289,10 +1289,10 @@ DO $$
 DECLARE
   v_types text[];
 BEGIN
-  SELECT array_agg(m.t ORDER BY m.n) INTO v_types
+  SELECT array_agg(m.t[1] ORDER BY m.n) INTO v_types
     FROM pg_constraint c, regexp_matches(pg_get_constraintdef(c.oid), '''([a-z_0-9]+)''', 'g') WITH ORDINALITY AS m(t, n)
    WHERE c.conrelid = 'public.deal_activities'::regclass AND c.conname = 'deal_activities_type_check'
-     AND NOT m.t = ANY (ARRAY['collaborator_added', 'collaborator_removed', 'person_given', 'person_taken_back']);
+     AND NOT m.t[1] = ANY (ARRAY['collaborator_added', 'collaborator_removed', 'person_given', 'person_taken_back']);
   ALTER TABLE public.deal_activities DROP CONSTRAINT IF EXISTS deal_activities_type_check_back;
   EXECUTE format('ALTER TABLE public.deal_activities ADD CONSTRAINT deal_activities_type_check_back CHECK (activity_type IN (%s)) NOT VALID',
                  (SELECT string_agg(quote_literal(t), ', ' ORDER BY n) FROM unnest(v_types) WITH ORDINALITY AS u(t, n)));
