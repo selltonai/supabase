@@ -58,22 +58,29 @@ GRANT ALL ON TABLE public.deal_collaborators, public.person_holders TO service_r
 ALTER TABLE public.deal_collaborators ENABLE ROW LEVEL SECURITY;
 ALTER TABLE public.person_holders ENABLE ROW LEVEL SECURITY;
 
--- 2. Activity types (486's list and four more).
-ALTER TABLE public.deal_activities DROP CONSTRAINT IF EXISTS deal_activities_type_check_v9_next;
-ALTER TABLE public.deal_activities
-  ADD CONSTRAINT deal_activities_type_check_v9_next CHECK (
-    activity_type IN (
-      'deal_created', 'stage_change', 'amount_change', 'owner_change',
-      'nurture_change', 'snooze_change', 'note', 'email_in', 'email_out',
-      'linkedin_in', 'linkedin_out', 'task_created', 'task_completed',
-      'sequence_stopped', 'linkedin_connected', 'decision', 'signal',
-      'aged_close', 'call_connected', 'reply_no', 'pipeline_move', 'file_added',
-      'collaborator_added', 'collaborator_removed', 'person_given', 'person_taken_back'
-    )
-  ) NOT VALID;
-ALTER TABLE public.deal_activities VALIDATE CONSTRAINT deal_activities_type_check_v9_next;
-ALTER TABLE public.deal_activities DROP CONSTRAINT IF EXISTS deal_activities_type_check;
-ALTER TABLE public.deal_activities RENAME CONSTRAINT deal_activities_type_check_v9_next TO deal_activities_type_check;
+-- 2. Activity types: the list the deal_activities check holds now (484's on stage), and four more. Read from the
+--    constraint so that no type of another migration is lost; the rollback takes the four out the same way.
+DO $$
+DECLARE
+  v_types text[];
+BEGIN
+  SELECT array_agg(m.t ORDER BY m.n) INTO v_types
+    FROM pg_constraint c, regexp_matches(pg_get_constraintdef(c.oid), '''([a-z_0-9]+)''', 'g') WITH ORDINALITY AS m(t, n)
+   WHERE c.conrelid = 'public.deal_activities'::regclass AND c.conname = 'deal_activities_type_check';
+  IF v_types IS NULL THEN
+    RAISE EXCEPTION '526: deal_activities_type_check not found';
+  END IF;
+  SELECT v_types || array_agg(x.t ORDER BY x.n) INTO v_types
+    FROM unnest(ARRAY['collaborator_added', 'collaborator_removed', 'person_given', 'person_taken_back']) WITH ORDINALITY AS x(t, n)
+   WHERE NOT x.t = ANY (v_types);
+  ALTER TABLE public.deal_activities DROP CONSTRAINT IF EXISTS deal_activities_type_check_v11_next;
+  EXECUTE format('ALTER TABLE public.deal_activities ADD CONSTRAINT deal_activities_type_check_v11_next CHECK (activity_type IN (%s)) NOT VALID',
+                 (SELECT string_agg(quote_literal(t), ', ' ORDER BY n) FROM unnest(v_types) WITH ORDINALITY AS u(t, n)));
+  ALTER TABLE public.deal_activities VALIDATE CONSTRAINT deal_activities_type_check_v11_next;
+  ALTER TABLE public.deal_activities DROP CONSTRAINT deal_activities_type_check;
+  ALTER TABLE public.deal_activities RENAME CONSTRAINT deal_activities_type_check_v11_next TO deal_activities_type_check;
+END;
+$$;
 
 -- 3. Helpers.
 -- A member's name for words a person reads: user_profiles.display_name of this workspace, else the email's local part.
@@ -84,11 +91,17 @@ STABLE
 SECURITY DEFINER
 SET search_path = public, pg_temp
 AS $$
+DECLARE
+  v_name text;
 BEGIN
-  RETURN COALESCE(
-    (SELECT NULLIF(btrim(up.display_name), '') FROM public.user_profiles up
-      WHERE up.user_id = p_user_id AND up.organization_id = p_organization_id
-      ORDER BY NULLIF(btrim(up.display_name), '') NULLS LAST LIMIT 1),
+  BEGIN
+    SELECT NULLIF(btrim(up.display_name), '') INTO v_name FROM public.user_profiles up
+     WHERE up.user_id = p_user_id AND up.organization_id = p_organization_id
+     ORDER BY NULLIF(btrim(up.display_name), '') NULLS LAST LIMIT 1;
+  EXCEPTION WHEN undefined_table OR undefined_column THEN
+    v_name := NULL;   -- a database without user_profiles.display_name: the email's local part; a name never fails the caller
+  END;
+  RETURN COALESCE(v_name,
     (SELECT NULLIF(btrim(split_part(u.email, '@', 1)), '') FROM public."user" u WHERE u.id = p_user_id));
 END;
 $$;
