@@ -180,3 +180,4 @@ migrations/next-release/524_crm-account-map-and-touches.sql
 migrations/next-release/525_crm-account-map-main-person.sql
 migrations/next-release/526_crm-collaborators-and-holders.sql
 migrations/next-release/527_crm-account-map-holders.sql
+migrations/next-release/528_crm-mine-and-helping-scope.sql

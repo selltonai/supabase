@@ -284,6 +284,57 @@ BEGIN
 END;
 $$;
 
+-- 14. 528: "mine and helping" on the board (crm_board_columns_mine) and the attention list (a member's own view); an admin's
+--     owner filter stays the owner
+INSERT INTO public."user" (id, email) VALUES ('c2_eve', 'eve@example.com'), ('c2_fay', 'fay@example.com'), ('c2_gus', 'gus@example.com');
+INSERT INTO public.user_organizations (user_id, organization_id, role) VALUES
+  ('c2_eve', 'org_c2_a', 'org:member'), ('c2_fay', 'org_c2_a', 'org:member'), ('c2_gus', 'org_c2_a', 'org:member');
+DO $$
+DECLARE
+  a TEXT := 'org_c2_a';
+  pe UUID; co UUID; d UUID; n INTEGER; hint TEXT;
+BEGIN
+  INSERT INTO public.pipelines (organization_id, name, kind) VALUES (a, 'Scope c2', 'upsell') RETURNING id INTO pe;
+  UPDATE public.pipelines SET mode = 'suggest' WHERE id = pe;
+  INSERT INTO public.companies (organization_id, name) VALUES (a, 'Scope Co') RETURNING id INTO co;
+  INSERT INTO public.deals (organization_id, company_id, name, stage, owner_user_id, currency, pipeline_id, source_kind)
+  VALUES (a, co, 'Scope deal', 'LEAD', 'c2_bo', 'EUR', pe, 'manual') RETURNING id INTO d;   -- no main person: needs attention
+  PERFORM public.crm_add_collaborator(a, d, 'c2_eve', 'c2_bo');
+  INSERT INTO public.pipeline_nurture_prefs (pipeline_id, organization_id, sender_mode, sender_user_id) VALUES (pe, a, 'named_user', 'c2_fay')
+  ON CONFLICT (pipeline_id) DO UPDATE SET sender_mode = 'named_user', sender_user_id = 'c2_fay';
+
+  -- the board
+  SELECT COALESCE(sum(deal_count), 0) INTO n FROM public.crm_board_columns_mine(a, pe, 'c2_eve');
+  PERFORM pg_temp.is(n = 1, '528 board: the collaborator sees the deal: ' || n);
+  SELECT COALESCE(sum(deal_count), 0) INTO n FROM public.crm_board_columns_mine(a, pe, 'c2_fay', NULL, NULL, 'open');
+  PERFORM pg_temp.is(n = 1, '528 board: the named sender sees the deal');
+  SELECT COALESCE(sum(deal_count), 0) INTO n FROM public.crm_board_columns(a, pe, 'c2_eve', NULL, NULL, 'all');
+  PERFORM pg_temp.is(n = 0, '528 board: crm_board_columns''s owner filter stays the owner');
+  SELECT COALESCE(sum(deal_count), 0) INTO n FROM public.crm_board_columns_mine(a, pe, 'c2_gus');
+  PERFORM pg_temp.is(n = 0, '528 board: a member who does not help sees nothing');
+  SELECT COALESCE(sum(deal_count), 0) INTO n FROM public.crm_board_columns(a, pe);
+  PERFORM pg_temp.is(n = 1, '528 board: no owner (admin) unchanged');
+
+  -- the attention list and its counts
+  PERFORM pg_temp.is(EXISTS (SELECT 1 FROM public.crm_pipeline_attention(a, pe, 'c2_eve', 'c2_eve') x WHERE x.deal_id = d),
+                     '528 attention: the collaborator''s own view');
+  PERFORM pg_temp.is(NOT EXISTS (SELECT 1 FROM public.crm_pipeline_attention(a, pe, 'c2_ada', 'c2_eve')), '528 attention: an admin''s filter on eve: owner only');
+  PERFORM pg_temp.is(NOT EXISTS (SELECT 1 FROM public.crm_pipeline_attention(a, pe, 'c2_gus', 'c2_gus')),
+                     '528 attention: not a helper');
+  PERFORM pg_temp.is((SELECT deal_count FROM public.crm_attention_counts(a, 'c2_fay', 'c2_fay', pe)) = 1
+                     AND (SELECT deal_count FROM public.crm_attention_counts(a, 'c2_ada', 'c2_fay', pe)) = 0, '528 counts: own view and an admin''s filter');
+  PERFORM pg_temp.is((SELECT deal_count FROM public.crm_attention_counts(a, 'c2_ada', NULL, pe)) = 1, '528 counts: admin unchanged');
+
+  -- setting a deal aside: own or helping
+  PERFORM pg_temp.is(public.dismiss_crm_attention(a, d, 'c2_eve') IS NOT NULL, '528 the collaborator sets it aside');
+  BEGIN
+    PERFORM public.dismiss_crm_attention(a, d, 'c2_gus');
+    RAISE EXCEPTION 'a member who does not help must be refused';
+  EXCEPTION WHEN SQLSTATE 'P0002' THEN NULL;
+  END;
+END;
+$$;
+
 -- 11. Service role only
 DO $$
 DECLARE f TEXT;
@@ -294,6 +345,8 @@ BEGIN
     'public.crm_member_left(text, text)', 'public.crm_deals_for_user(text, text)', 'public.crm_member_display_name(text, text)',
     'public.crm_cancel_for_holder_change(text, uuid, text, uuid[], uuid)', 'public.crm_account_map(text, uuid)',
     'public.crm_stale_default_issues(text, uuid, uuid, text, uuid, text, text, text)', 'public.crm_import_deals(text, uuid, jsonb)',
+    'public.crm_board_columns_mine(text, uuid, text, uuid, text, text)', 'public.crm_pipeline_attention(text, uuid, text, text, text, timestamptz, uuid, integer)',
+    'public.crm_attention_counts(text, text, text, uuid)', 'public.dismiss_crm_attention(text, uuid, text, boolean, boolean)',
     'public.project_contact_to_crm_deal(uuid)'] LOOP
     PERFORM pg_temp.is(NOT has_function_privilege('anon', f, 'EXECUTE') AND NOT has_function_privilege('authenticated', f, 'EXECUTE')
                        AND has_function_privilege('service_role', f, 'EXECUTE'), 'grants of ' || f);
