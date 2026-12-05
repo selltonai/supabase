@@ -18,7 +18,7 @@ CREATE FUNCTION pg_temp.of(p_kind text, p_n integer) RETURNS uuid LANGUAGE sql S
 CREATE FUNCTION pg_temp.make() RETURNS void LANGUAGE plpgsql AS $$
 DECLARE c uuid; pl uuid; st uuid; co uuid; ct uuid; d uuid; i integer;
 BEGIN
-  INSERT INTO crm_connections (organization_id, provider, status, auth_type) VALUES ('tp-a', 'acme_crm', 'active', 'oauth') RETURNING id INTO c;
+  INSERT INTO crm_connections (organization_id, provider, status, auth_type, created_by) VALUES ('tp-a', 'acme_crm', 'active', 'oauth', 'tp-u1') RETURNING id INTO c;
   INSERT INTO pg_temp.ids VALUES ('c', c);
   FOR i IN 1..2 LOOP
     SELECT p.pipeline_id INTO pl FROM crm_sync_pipelines('tp-a', jsonb_build_array(jsonb_build_object('key', i::text, 'name', 'Sales ' || i)), c) p;

@@ -9,7 +9,7 @@
   \set worlds 100
 \endif
 SELECT set_config('rnd.worlds', :'worlds', false);
-INSERT INTO organization (id, name) VALUES ('rnd', 'Random');
+INSERT INTO organization (id, name) VALUES ('rnd', 'Random'); INSERT INTO "user" (id) VALUES ('u_rnd'); INSERT INTO user_organizations (user_id, organization_id) VALUES ('u_rnd', 'rnd');
 CREATE TABLE rnd_total (scheme text, files bigint, rows bigint, made bigint, lost bigint, twice bigint, repeats bigint, again_made bigint);
 
 CREATE PROCEDURE rnd_run(p_worlds integer) LANGUAGE plpgsql AS $$
@@ -62,7 +62,7 @@ BEGIN
       END LOOP;
       FOR c IN 1..2 LOOP   -- the file, and the same bytes again
         INSERT INTO crm_sync_runs (organization_id, connection_id, mode, objects) VALUES ('rnd', conn, 'first_import', ARRAY['deal']) RETURNING id INTO run;
-        INSERT INTO crm_imports (organization_id, kind, object, status, run_id, file_sha256) VALUES ('rnd', 'import', 'deal', 'running', run, sha) RETURNING id INTO imp;
+        INSERT INTO crm_imports (organization_id, kind, object, status, run_id, file_sha256, created_by) VALUES ('rnd', 'import', 'deal', 'running', run, sha, 'u_rnd') RETURNING id INTO imp;
         CREATE TEMP TABLE rnd_answer ON COMMIT DROP AS
           SELECT q.r, (q.r->>'row')::int AS nr, a.created, a.skip_reason,
                  -- what the row says, in the words of the rule; NULL: too little to be anybody's repeat

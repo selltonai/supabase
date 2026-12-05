@@ -175,3 +175,5 @@ migrations/next-release/521_crm-import-company-data.sql
 migrations/next-release/531_lock-new-workspaces-always.sql
 migrations/next-release/532_free-workspaces-and-staff-domains.sql
 migrations/next-release/522_company-logos-bucket.sql
+migrations/next-release/523_crm-default-owner.sql
+migrations/next-release/524_crm-account-map-and-touches.sql

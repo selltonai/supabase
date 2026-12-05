@@ -201,7 +201,7 @@ BEGIN
   SELECT count(*) INTO n FROM deal_label_links WHERE deal_id = d1;
   IF n <> 1 THEN RAISE EXCEPTION 'd1 labels (b''s label must not pass): %', n; END IF;
   SELECT * INTO d FROM deals WHERE id = d2;
-  IF d.stage <> 'WON' OR d.closed_at <> '2026-03-01T12:00:00Z' OR d.closed_by <> 'crm_sync' OR d.owner_user_id IS NOT NULL OR d.name <> 'Beta Pull'
+  IF d.stage <> 'WON' OR d.closed_at <> '2026-03-01T12:00:00Z' OR d.closed_by <> 'crm_sync' OR d.owner_user_id IS DISTINCT FROM 'pd3-u1' OR d.name <> 'Beta Pull'
      OR d.pipeline_stage_id <> s3 OR d.currency <> 'USD' THEN RAISE EXCEPTION 'd2: %', to_jsonb(d); END IF;
   IF NOT EXISTS (SELECT 1 FROM companies WHERE id = co2 AND is_customer AND customer_source = 'crm_sync' AND customer_since = '2026-03-01') THEN RAISE EXCEPTION 'd2 did not make a customer'; END IF;
   SELECT * INTO d FROM deals WHERE id = d3;
@@ -245,7 +245,7 @@ BEGIN
   PERFORM crm_sync_deals(a, c.id, v_run, jsonb_build_array(base || jsonb_build_object('amount', '2000', 'owner_user_id', 'pd3-u2', 'write_owner', true)));
   IF (SELECT owner_user_id FROM deals WHERE id = d1) <> 'pd3-u2' OR NOT EXISTS (SELECT 1 FROM pd3_fired WHERE what = 'zz_pd3_owner' AND deal_id = d1) THEN RAISE EXCEPTION 'owner not moved'; END IF;
   PERFORM crm_sync_deals(a, c.id, v_run, jsonb_build_array(base || jsonb_build_object('amount', '2000', 'owner_user_id', 'pd3-out', 'write_owner', true)));
-  IF (SELECT owner_user_id FROM deals WHERE id = d1) IS NOT NULL THEN RAISE EXCEPTION 'a foreign owner'; END IF;
+  IF (SELECT owner_user_id FROM deals WHERE id = d1) IS DISTINCT FROM 'pd3-u2' THEN RAISE EXCEPTION 'a foreign owner'; END IF;
 
   -- another open deal in the pipeline refuses the move; then close, with the remote's time; then reopen
   SELECT x.deal_id INTO d5 FROM crm_sync_deals(a, c.id, v_run, jsonb_build_array(
@@ -487,7 +487,7 @@ BEGIN
   d1 := (v->'k1'->>'deal_id')::uuid;
   IF v->'n1'->>'skip_reason' IS DISTINCT FROM 'company_not_found' OR v->'n2'->>'skip_reason' IS DISTINCT FROM 'pipeline_not_found' OR v->'n3'->>'skip_reason' IS DISTINCT FROM 'pipeline_not_found' THEN RAISE EXCEPTION 'k new deals: %', v; END IF;
   SELECT * INTO d FROM deals WHERE id = d1;
-  IF d.name IS DISTINCT FROM 'K Acme' OR d.stage IS DISTINCT FROM 'LEAD' OR d.amount IS NOT NULL OR d.currency IS DISTINCT FROM 'USD' OR d.owner_user_id IS NOT NULL OR d.expected_close_date IS NOT NULL THEN
+  IF d.name IS DISTINCT FROM 'K Acme' OR d.stage IS DISTINCT FROM 'LEAD' OR d.amount IS NOT NULL OR d.currency IS DISTINCT FROM 'USD' OR d.owner_user_id IS DISTINCT FROM 'pd3-u1' OR d.expected_close_date IS NOT NULL THEN
     RAISE EXCEPTION 'k defaults of a new deal: %', to_jsonb(d); END IF;
   -- a deal with everything set
   b := jsonb_build_object('key', 'k1', 'deal_id', d1);
@@ -514,8 +514,8 @@ BEGIN
       (1, '{"amount":"7"}', 'amount', '7.00'), (2, '{"amount":null}', 'amount', NULL), (3, '{"currency":"usd"}', 'currency', 'USD'), (4, '{"name":"K two"}', 'name', 'K two'),
       (5, '{"expected_close_date":"2027-03-03"}', 'expected_close_date', '2027-03-03'), (6, '{"expected_close_date":null}', 'expected_close_date', NULL),
       (7, '{"owner_user_id":"pd3-u2"}', 'owner_user_id', 'pd3-u1'), (8, '{"owner_user_id":"pd3-u2","write_owner":true}', 'owner_user_id', 'pd3-u2'),
-      (9, '{"owner_user_id":null,"write_owner":false}', 'owner_user_id', 'pd3-u2'), (10, '{"owner_user_id":null,"write_owner":true}', 'owner_user_id', NULL),
-      (11, '{"write_owner":true}', 'owner_user_id', NULL)) q(i, j, col, want) ORDER BY 1 LOOP
+      (9, '{"owner_user_id":null,"write_owner":false}', 'owner_user_id', 'pd3-u2'), (10, '{"owner_user_id":null,"write_owner":true}', 'owner_user_id', 'pd3-u2'),
+      (11, '{"write_owner":true}', 'owner_user_id', 'pd3-u2')) q(i, j, col, want) ORDER BY 1 LOOP
     SELECT * INTO e FROM deals WHERE id = d1;
     PERFORM crm_sync_deals(a, c.id, v_run, jsonb_build_array(b || r.j::jsonb));
     SELECT * INTO d FROM deals WHERE id = d1;

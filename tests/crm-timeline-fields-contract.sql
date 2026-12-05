@@ -22,7 +22,7 @@ DO $$
 DECLARE
   a text := 'tl-a'; c uuid; co uuid; co2 uuid; ct uuid; pl uuid; st uuid; d uuid; d2 uuid; other uuid; r record; x jsonb; n integer; act timestamptz; big text;
 BEGIN
-  INSERT INTO crm_connections (organization_id, provider, status, auth_type) VALUES (a, 'acme_crm', 'active', 'oauth') RETURNING id INTO c;
+  INSERT INTO crm_connections (organization_id, provider, status, auth_type, created_by) VALUES (a, 'acme_crm', 'active', 'oauth', 'tl-u1') RETURNING id INTO c;
   INSERT INTO companies (organization_id, name) VALUES (a, 'Birch') RETURNING id INTO co;
   INSERT INTO companies (organization_id, name) VALUES (a, 'Cedar') RETURNING id INTO co2;
   INSERT INTO companies (organization_id, name) VALUES ('tl-b', 'Other') RETURNING id INTO other;
