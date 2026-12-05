@@ -497,7 +497,7 @@ BEGIN
 
   -- 3. the member's open tasks about those people, cancelled for the person's holder now (computed once per person, after
   --    the delete above): a task-only holder of that task, else crm_holder_of, else the task's deal owner
-  WITH pairs AS (
+  WITH pairs AS MATERIALIZED (   -- once per person, never per task
     SELECT u.company_id, u.contact_id, public.crm_holder_of(p_organization_id, u.company_id, u.contact_id) AS holder
       FROM unnest(v_companies, v_contacts) AS u(company_id, contact_id)),
   due AS (
