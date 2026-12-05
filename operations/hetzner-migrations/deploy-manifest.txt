@@ -178,3 +178,5 @@ migrations/next-release/522_company-logos-bucket.sql
 migrations/next-release/523_crm-default-owner.sql
 migrations/next-release/524_crm-account-map-and-touches.sql
 migrations/next-release/525_crm-account-map-main-person.sql
+migrations/next-release/526_crm-collaborators-and-holders.sql
+migrations/next-release/527_crm-account-map-holders.sql
