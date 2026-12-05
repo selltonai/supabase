@@ -377,6 +377,50 @@ BEGIN
 END;
 $$;
 
+-- 16. Speed: a member who helps on 2,500 deals, holds 2,000 people and has 10,000 open tasks about them leaves in under 2 s
+INSERT INTO public."user" (id, email) VALUES ('c2_zed', 'zed@example.com');
+INSERT INTO public.user_organizations (user_id, organization_id, role) VALUES ('c2_zed', 'org_c2_a', 'org:member');
+DO $$
+DECLARE
+  a TEXT := 'org_c2_a';
+  pz UUID; t0 TIMESTAMPTZ; ms NUMERIC; r JSONB;
+BEGIN
+  INSERT INTO public.pipelines (organization_id, name, kind) VALUES (a, 'Speed c2', 'upsell') RETURNING id INTO pz;
+  ALTER TABLE public.contacts DISABLE TRIGGER trg_sync_crm_deal_from_contact_stage;
+  ALTER TABLE public.company_contacts DISABLE TRIGGER trg_sync_crm_deal_from_company_contact;
+  CREATE TEMP TABLE spd ON COMMIT DROP AS
+    SELECT n, gen_random_uuid() AS co, CASE WHEN n <= 2000 THEN gen_random_uuid() END AS ct, gen_random_uuid() AS d
+      FROM generate_series(1, 2500) n;
+  INSERT INTO public.companies (id, organization_id, name) SELECT co, a, 'Speed ' || n FROM spd;
+  INSERT INTO public.contacts (id, organization_id, name) SELECT ct, a, 'Speed person ' || n FROM spd WHERE ct IS NOT NULL;
+  INSERT INTO public.company_contacts (organization_id, company_id, contact_id) SELECT a, co, ct FROM spd WHERE ct IS NOT NULL;
+  INSERT INTO public.deals (id, organization_id, company_id, name, stage, owner_user_id, currency, pipeline_id, source_kind, primary_contact_id)
+  SELECT d, a, co, 'Speed deal ' || n, 'LEAD', 'c2_bo', 'EUR', pz, 'manual', ct FROM spd;
+  ALTER TABLE public.contacts ENABLE TRIGGER trg_sync_crm_deal_from_contact_stage;
+  ALTER TABLE public.company_contacts ENABLE TRIGGER trg_sync_crm_deal_from_company_contact;
+  INSERT INTO public.deal_collaborators (deal_id, organization_id, user_id, added_by) SELECT d, a, 'c2_zed', 'c2_bo' FROM spd;
+  INSERT INTO public.person_holders (organization_id, company_id, contact_id, user_id, given_by)
+  SELECT a, co, ct, 'c2_zed', 'c2_bo' FROM spd WHERE ct IS NOT NULL;
+  INSERT INTO public.tasks (organization_id, title, status, contact_id, deal_id, company_id, assigned_to_user_id, task_type)
+  SELECT a, 'Speed task', 'pending', s.ct, s.d, s.co, 'c2_zed', 'nurture_reminder' FROM spd s, generate_series(1, 5) k WHERE s.ct IS NOT NULL;
+  ANALYZE public.deals; ANALYZE public.tasks; ANALYZE public.person_holders; ANALYZE public.deal_collaborators;
+
+  t0 := clock_timestamp();
+  r := public.crm_member_left(a, 'c2_zed');
+  ms := EXTRACT(EPOCH FROM clock_timestamp() - t0) * 1000;
+  RAISE NOTICE '16 crm_member_left: % ms', round(ms);
+  PERFORM pg_temp.is(jsonb_array_length(r->'cancelled_task_ids') = 10000 AND jsonb_array_length(r->'people') = 2000,
+                     '16 the whole result: ' || jsonb_array_length(r->'cancelled_task_ids') || ' tasks');
+  PERFORM pg_temp.is(NOT EXISTS (SELECT 1 FROM public.deal_collaborators WHERE user_id = 'c2_zed')
+                     AND NOT EXISTS (SELECT 1 FROM public.person_holders WHERE user_id = 'c2_zed'), '16 nothing left');
+  PERFORM pg_temp.is((SELECT count(*) FROM public.tasks WHERE assigned_to_user_id = 'c2_zed' AND metadata->>'recreate_for' = 'c2_bo') = 10000,
+                     '16 every task for the owner');
+  PERFORM pg_temp.is((SELECT count(*) FROM public.deal_activities WHERE activity_type = 'collaborator_removed' AND metadata->>'user_id' = 'c2_zed') = 2500,
+                     '16 2,500 removes told');
+  PERFORM pg_temp.is(ms < 2000, '16 under 2 s: ' || round(ms) || ' ms');
+END;
+$$;
+
 -- 11. Service role only
 DO $$
 DECLARE f TEXT;
