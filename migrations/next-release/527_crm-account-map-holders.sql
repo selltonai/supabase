@@ -4,7 +4,9 @@
 -- Purpose:   CRM deal owner, cut 2, lane DB-2, item 5: crm_account_map (525) returns the real holder. holder_user_id is
 --            crm_holder_of (526: the lasting holder when a member, else the pipeline's named sender, else the owner of the
 --            person's open deal with the newest activity; NULL on no open deal). New key task_only_holders: the person's open
---            tasks given for that task only, [{"task_id","user_id"}]. 525's body otherwise unchanged; marked "527".
+--            tasks given for that task only, [{"task_id","user_id"}]. A person's deal (deal_id, role, main) is now the open
+--            deal crm_holder_of counts: the newest activity (was: the deal they are main person of, else the oldest), so the
+--            row's deal and holder agree. 525's body otherwise unchanged; marked "527".
 -- Projects:  selltonai-database/supabase (owner); selltonai (W-2 shows the holder).
 -- Contract:  CONTRACT_CRM_OWNER_CUT2_2026_12_05.md; cut 1 contract section 2's holder_user_id. Same signature.
 -- Depends:   525, 526.
@@ -33,7 +35,7 @@ BEGIN
    WHERE cc.company_id = p_company_id AND cc.organization_id = p_organization_id;
 
   WITH open_deals AS (
-    SELECT d.id, d.name, d.owner_user_id, d.pipeline_id, d.primary_contact_id, d.created_at,
+    SELECT d.id, d.name, d.owner_user_id, d.pipeline_id, d.primary_contact_id, d.created_at, d.last_activity_at,
            CASE WHEN COALESCE(d.nurture_enabled, false)
                 THEN public.crm_nurture_contact_of(p_organization_id, p_company_id, d.primary_contact_id) END AS followed_contact_id
       FROM public.deals d
@@ -48,7 +50,8 @@ BEGIN
       JOIN open_deals od ON od.primary_contact_id = p.id
         OR EXISTS (SELECT 1 FROM public.deal_people x WHERE x.deal_id = od.id AND x.contact_id = p.id)
       LEFT JOIN public.deal_people dp ON dp.deal_id = od.id AND dp.contact_id = p.id
-     ORDER BY p.id, (od.primary_contact_id = p.id) DESC, od.created_at, od.id
+     -- 527: the deal crm_holder_of counts (crm_person_open_deal): the newest activity, so place and holder agree
+     ORDER BY p.id, od.last_activity_at DESC, od.created_at DESC, od.id
   ), t AS (
     SELECT * FROM public.crm_member_touches(p_organization_id, v_people)
   ), last_touch AS (

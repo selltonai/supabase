@@ -335,6 +335,48 @@ BEGIN
 END;
 $$;
 
+-- 15. Review of #178: the account map's deal and holder come from one deal; a named sender who left sends for nobody
+INSERT INTO public."user" (id, email) VALUES ('c2_hal', 'hal@example.com');
+INSERT INTO public.user_organizations (user_id, organization_id, role) VALUES ('c2_hal', 'org_c2_a', 'org:member');
+DO $$
+DECLARE
+  a TEXT := 'org_c2_a';
+  co UUID; pn UUID; pq UUID; ann UUID; d_old UUID; d_new UUID; x JSONB;
+BEGIN
+  pn := public.ensure_crm_default_pipeline(a);
+  INSERT INTO public.pipelines (organization_id, name, kind) VALUES (a, 'Agree c2', 'upsell') RETURNING id INTO pq;
+  INSERT INTO public.companies (organization_id, name) VALUES (a, 'Agree Co') RETURNING id INTO co;
+  ALTER TABLE public.contacts DISABLE TRIGGER trg_sync_crm_deal_from_contact_stage;
+  ALTER TABLE public.company_contacts DISABLE TRIGGER trg_sync_crm_deal_from_company_contact;
+  INSERT INTO public.contacts (organization_id, name) VALUES (a, 'Uma') RETURNING id INTO ann;
+  INSERT INTO public.company_contacts (organization_id, company_id, contact_id) VALUES (a, co, ann);
+  -- Uma is the main person of the older deal (Bo's) and on the newer one (Ada's), which has the newest activity
+  INSERT INTO public.deals (organization_id, company_id, name, stage, owner_user_id, currency, pipeline_id, source_kind, primary_contact_id,
+                            created_at, last_activity_at)
+  VALUES (a, co, 'Agree old', 'LEAD', 'c2_bo', 'EUR', pn, 'manual', ann, now() - interval '20 days', now() - interval '10 days') RETURNING id INTO d_old;
+  INSERT INTO public.deals (organization_id, company_id, name, stage, owner_user_id, currency, pipeline_id, source_kind, created_at, last_activity_at)
+  VALUES (a, co, 'Agree new', 'LEAD', 'c2_ada', 'EUR', pq, 'manual', now() - interval '5 days', now() - interval '1 day') RETURNING id INTO d_new;
+  INSERT INTO public.deal_people (deal_id, organization_id, contact_id, role, added_by) VALUES (d_new, a, ann, 'champion', 'user')
+  ON CONFLICT (deal_id, contact_id) DO NOTHING;
+  ALTER TABLE public.contacts ENABLE TRIGGER trg_sync_crm_deal_from_contact_stage;
+  ALTER TABLE public.company_contacts ENABLE TRIGGER trg_sync_crm_deal_from_company_contact;
+  SELECT e INTO x FROM jsonb_array_elements(public.crm_account_map(a, co)->'people') e WHERE e->>'contact_id' = ann::text;
+  PERFORM pg_temp.is(x->>'deal_id' = d_new::text AND x->>'holder_user_id' = 'c2_ada' AND x->>'role' = 'champion'
+                     AND x->'main' = 'false'::jsonb, '15 one deal for place and holder: ' || x::text);
+  UPDATE public.deals SET last_activity_at = now() WHERE id = d_old;
+  SELECT e INTO x FROM jsonb_array_elements(public.crm_account_map(a, co)->'people') e WHERE e->>'contact_id' = ann::text;
+  PERFORM pg_temp.is(x->>'deal_id' = d_old::text AND x->>'holder_user_id' = 'c2_bo' AND x->'main' = 'true'::jsonb,
+                     '15 the newer activity moves both: ' || x::text);
+
+  -- a named sender who leaves the workspace sends for nobody
+  INSERT INTO public.pipeline_nurture_prefs (pipeline_id, organization_id, sender_mode, sender_user_id) VALUES (pq, a, 'named_user', 'c2_hal')
+  ON CONFLICT (pipeline_id) DO UPDATE SET sender_mode = 'named_user', sender_user_id = 'c2_hal';
+  PERFORM pg_temp.is(d_new IN (SELECT public.crm_deals_for_user(a, 'c2_hal')), '15 the named sender may open the deal');
+  DELETE FROM public.user_organizations WHERE user_id = 'c2_hal' AND organization_id = a;
+  PERFORM pg_temp.is(NOT EXISTS (SELECT public.crm_deals_for_user(a, 'c2_hal')), '15 a named sender who left opens nothing');
+END;
+$$;
+
 -- 11. Service role only
 DO $$
 DECLARE f TEXT;

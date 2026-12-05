@@ -521,6 +521,7 @@ AS $$
   SELECT d.id FROM public.deals d
     JOIN public.pipeline_nurture_prefs np ON np.pipeline_id = d.pipeline_id AND np.organization_id = p_organization_id
    WHERE d.organization_id = p_organization_id AND np.sender_mode = 'named_user' AND np.sender_user_id = p_user_id
+     AND public.crm_member_or_null(p_organization_id, p_user_id) IS NOT NULL   -- a named sender who left sends for nobody
 $$;
 
 -- 10. The guard's owner name (504's body; the one expression marked 526).
