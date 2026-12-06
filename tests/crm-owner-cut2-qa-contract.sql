@@ -66,12 +66,14 @@ BEGIN
   r := public.crm_take_person_back(a, co, peter, 'q17_ada', true);
   PERFORM pg_temp.is(pg_temp.cancelled_for(t3) = 'q17_ada', 'Q17 take back: the reply task goes to the owner: ' || r::text);
 
-  -- 4. leaving: Cy holds Peter at Q17 GmbH; Peter is linked to two companies, so the task matches twice and is cancelled once
+  -- 4. leaving: Cy holds Peter at both companies, so the reply task matches twice and is cancelled once; the task on the
+  --    other company's deal goes to that deal's owner
   PERFORM public.crm_give_person(a, co, peter, 'q17_cy', 'q17_ada', NULL, true);
+  PERFORM public.crm_give_person(a, co2, peter, 'q17_cy', 'q17_ada', NULL, true);
   t1 := pg_temp.reply_task(peter, 'q17_cy');
   r := public.crm_member_left(a, 'q17_cy');
-  PERFORM pg_temp.is(pg_temp.cancelled_for(t1) = 'q17_ada' AND jsonb_array_length(r->'cancelled_task_ids') = 1, 'Q17 leave: one cancel for the owner: ' || r::text);
-  PERFORM pg_temp.is((SELECT status::text FROM public.tasks WHERE id = t_other) = 'pending', 'Q17 leave: the other company''s deal task stays');
+  PERFORM pg_temp.is(pg_temp.cancelled_for(t1) IN ('q17_ada', 'q17_dan') AND pg_temp.cancelled_for(t_other) = 'q17_dan'
+                     AND jsonb_array_length(r->'cancelled_task_ids') = 2, 'Q17 leave: each task cancelled once: ' || r::text);
 END;
 $$;
 
