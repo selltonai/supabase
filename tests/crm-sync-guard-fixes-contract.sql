@@ -80,7 +80,8 @@ BEGIN
   PERFORM pg_temp.eq((SELECT stage || '/' || COALESCE(owner_user_id, '-') FROM public.deals WHERE id = (SELECT id FROM d WHERE n = 1)),
                      'LEAD/-', '1 stage and owner kept');
   PERFORM pg_temp.eq((SELECT title FROM public.deal_activities WHERE deal_id = (SELECT id FROM d WHERE n = 1)
-                      AND metadata->>'change' = 'owner'), 'Sellton would have made sam@example.com the owner of this deal', '1 address');
+                      -- 2026-12-06 (Borce OK): 526 replaces 504's owner email with crm_member_display_name (display name, else the email's local part).
+                      AND metadata->>'change' = 'owner'), 'Sellton would have made sam the owner of this deal', '1 address');
   PERFORM pg_temp.eq((SELECT title FROM public.deal_activities WHERE deal_id = (SELECT id FROM d WHERE n = 2)
                       AND metadata->>'change' = 'owner'), 'Sellton would have made someone the owner of this deal', '1 someone');
   PERFORM pg_temp.eq((SELECT COUNT(*) FROM public.deal_activities WHERE deal_id = (SELECT id FROM d WHERE n = 1)
