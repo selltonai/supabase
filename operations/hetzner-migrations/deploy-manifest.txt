@@ -182,3 +182,6 @@ migrations/next-release/526_crm-collaborators-and-holders.sql
 migrations/next-release/527_crm-account-map-holders.sql
 migrations/next-release/528_crm-mine-and-helping-scope.sql
 migrations/next-release/529_crm-holder-tasks-by-person.sql
+migrations/next-release/533_crm-follow-state-and-coverage-marks.sql
+migrations/next-release/534_crm-accounts-report-and-team-map.sql
+migrations/next-release/535_crm-deal-note-by-person.sql
