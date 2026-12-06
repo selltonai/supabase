@@ -140,13 +140,17 @@ UPDATE public.contacts SET pipeline_stage = 'CLOSED_LOST', stage_updated_at = NO
 WHERE id = 'b4570000-0000-4000-8000-000000000004';
 DO $$
 BEGIN
-  IF (SELECT stage FROM public.deals WHERE company_id = 'c4570000-0000-4000-8000-000000000004') <> 'LOST' THEN
-    RAISE EXCEPTION 'case 4: a no in the deal''s own play did not close the deal at Lead';
+  -- 2026-12-06 (Borce OK): plan F2, a no hands the deal to the next person on it; never an outside contact.
+  -- Anna Four (stage PROSPECT, no final no) is still on the deal, so the play person's no keeps it open with her.
+  IF (SELECT stage FROM public.deals WHERE company_id = 'c4570000-0000-4000-8000-000000000004') <> 'LEAD'
+     OR (SELECT closed_at FROM public.deals WHERE company_id = 'c4570000-0000-4000-8000-000000000004') IS NOT NULL
+     OR (SELECT primary_contact_id FROM public.deals WHERE company_id = 'c4570000-0000-4000-8000-000000000004')
+        <> 'a4570000-0000-4000-8000-000000000004' THEN
+    RAISE EXCEPTION 'case 4: a no in the deal''s own play closed the deal while a deal person is left';
   END IF;
-  -- CLOSED_LOST is the unsubscribe (Borce 2026-12-01): its own system code.
-  IF (SELECT close_reason_code FROM public.deals WHERE company_id = 'c4570000-0000-4000-8000-000000000004') <> 'reply_unsubscribe'
-     OR (SELECT close_reason_id FROM public.deals WHERE company_id = 'c4570000-0000-4000-8000-000000000004') IS NULL THEN
-    RAISE EXCEPTION 'case 4: an unsubscribe close lacks reply_unsubscribe';
+  -- 2026-12-06 (Borce OK): plan F2, a no hands the deal to the next person on it; never an outside contact.
+  IF (SELECT close_reason_code FROM public.deals WHERE company_id = 'c4570000-0000-4000-8000-000000000004') IS NOT NULL THEN
+    RAISE EXCEPTION 'case 4: an open deal carries a close reason';
   END IF;
 END $$;
 
@@ -171,8 +175,12 @@ UPDATE public.contacts SET pipeline_stage = 'NOT_INTERESTED', stage_updated_at =
 WHERE id = 'b4570000-0000-4000-8000-000000000005';
 DO $$
 BEGIN
-  IF (SELECT stage FROM public.deals WHERE company_id = 'c4570000-0000-4000-8000-000000000005') <> 'LOST' THEN
-    RAISE EXCEPTION 'case 5: a deal person''s no did not close the deal at Lead';
+  -- 2026-12-06 (Borce OK): plan F2, a no hands the deal to the next person on it; never an outside contact.
+  -- Anna Five (stage PROSPECT, no final no) is still on the deal: it stays open with her as the main person.
+  IF (SELECT stage FROM public.deals WHERE company_id = 'c4570000-0000-4000-8000-000000000005') <> 'LEAD'
+     OR (SELECT primary_contact_id FROM public.deals WHERE company_id = 'c4570000-0000-4000-8000-000000000005')
+        <> 'a4570000-0000-4000-8000-000000000005' THEN
+    RAISE EXCEPTION 'case 5: a no closed the deal while a deal person is left';
   END IF;
 END $$;
 
@@ -184,12 +192,15 @@ DECLARE
   v_deal public.deals;
 BEGIN
   SELECT * INTO v_deal FROM public.deals WHERE company_id = 'c4570000-0000-4000-8000-000000000006';
-  IF v_deal.closed_at IS NOT NULL OR v_deal.primary_contact_id <> 'b4570000-0000-4000-8000-000000000006' THEN
-    RAISE EXCEPTION 'case 6: deal closed or main person not swapped: %', ROW_TO_JSON(v_deal);
+  -- 2026-12-06 (Borce OK): plan F2, a no hands the deal to the next person on it; never an outside contact.
+  -- Fred is active at the company but not on the deal, and nobody else is on it: the deal closes Lost, no swap.
+  IF v_deal.stage <> 'LOST' OR v_deal.closed_at IS NULL
+     OR v_deal.primary_contact_id <> 'a4570000-0000-4000-8000-000000000006' THEN
+    RAISE EXCEPTION 'case 6: deal not closed, or an outside contact became the main person: %', ROW_TO_JSON(v_deal);
   END IF;
-  IF NOT EXISTS (SELECT 1 FROM public.deal_activities WHERE deal_id = v_deal.id AND activity_type = 'reply_no'
-                 AND (metadata->>'other_person_active')::BOOLEAN) THEN
-    RAISE EXCEPTION 'case 6: no other_person_active row';
+  -- 2026-12-06 (Borce OK): plan F2, a no hands the deal to the next person on it; never an outside contact.
+  IF EXISTS (SELECT 1 FROM public.deal_people WHERE deal_id = v_deal.id AND contact_id = 'b4570000-0000-4000-8000-000000000006') THEN
+    RAISE EXCEPTION 'case 6: the outside contact joined the deal';
   END IF;
 END $$;
 

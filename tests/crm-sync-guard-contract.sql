@@ -162,12 +162,15 @@ DECLARE
 BEGIN
   PERFORM pg_temp.eq((SELECT primary_contact_id FROM public.deals WHERE id = v),
                      'a4740000-0000-4000-8000-000000000004'::UUID, '4 main person kept');
-  PERFORM pg_temp.eq(pg_temp.guard_rows(v, 'main_contact'), 1::BIGINT, '4 main_contact row');
-  PERFORM pg_temp.eq((SELECT title FROM public.deal_activities WHERE deal_id = v AND metadata->>'change' = 'main_contact'),
-                     'Sellton would have made Ben 4 the main person of this deal', '4 words');
+  -- 2026-12-06 (Borce OK): plan F2, a no hands the deal to the next person on it; never an outside contact.
+  -- Ben is not on the deal, so no main_contact guard row names him; nobody is left, so the guard answers as for a close.
+  PERFORM pg_temp.eq(pg_temp.guard_rows(v, 'main_contact'), 0::BIGINT, '4 no main_contact row for an outside contact');
+  -- 2026-12-06 (Borce OK): plan F2, a no hands the deal to the next person on it; never an outside contact.
+  PERFORM pg_temp.eq(pg_temp.guard_rows(v, 'reply_close'), 1::BIGINT, '4 reply_close guard row instead');
   PERFORM pg_temp.eq((SELECT stage FROM public.deals WHERE id = v), 'LEAD', '4 open');
+  -- 2026-12-06 (Borce OK): plan F2, a no hands the deal to the next person on it; never an outside contact.
   PERFORM pg_temp.eq((SELECT COUNT(*) FROM public.deal_activities WHERE deal_id = v AND activity_type = 'reply_no'
-                      AND (metadata->>'other_person_active')::BOOLEAN), 1::BIGINT, '4 kept open as before');
+                      AND (metadata->>'crm_synced')::BOOLEAN), 1::BIGINT, '4 kept open by the link');
 END $$;
 
 -- 5. Modal wrote the row first (the same key): SQL writes no second row and no second task.
