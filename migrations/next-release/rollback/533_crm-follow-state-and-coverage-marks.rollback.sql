@@ -147,5 +147,6 @@ $$;
 
 DROP TABLE IF EXISTS public.deal_marks;
 DROP TABLE IF EXISTS public.deal_follow_state;
+DROP FUNCTION IF EXISTS public.keep_deal_follow_previous();
 ALTER TABLE public.deal_people DROP COLUMN IF EXISTS left_at;
 ALTER TABLE public.deals DROP COLUMN IF EXISTS two_at_once;

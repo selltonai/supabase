@@ -197,6 +197,10 @@ BEGIN
   r := public.crm_account_map('org_c3_a', coA);
   PERFORM pg_temp.is((SELECT (x->>'followed')::boolean FROM jsonb_array_elements(r->'people') x
                        WHERE (x->>'contact_id')::uuid = pg_temp.id('p2')), 'account map: followed follows the pin');
+  PERFORM pg_temp.is((SELECT previous_contact_id IS NULL FROM public.deal_follow_state WHERE deal_id = dx), 'previous: NULL on the first row');
+  PERFORM pg_temp.is((SELECT x->>'follow_reason' = 'pinned' AND (x->>'follow_pinned')::boolean AND x ? 'previous_contact_id'
+                        AND x->'previous_contact_id' = 'null'::jsonb AND x->>'two_at_once' = 'false'
+                        FROM jsonb_array_elements(r->'deals') x WHERE (x->>'id')::uuid = dx), 'account map deal: the follow state');
   PERFORM pg_temp.is((SELECT count(*) FROM public.deal_activities WHERE deal_id = dx AND activity_type = 'followed_changed'
                          AND contact_id = pg_temp.id('p2') AND actor_user_id = 'c3_bo') = 1, 'activity followed_changed');
   -- refused: p6 is not on deal X; a person who left; an actor who is not a member; a deal of another workspace
@@ -208,6 +212,20 @@ BEGIN
                      = '22023 actor_not_a_member', 'set_followed: actor not a member');
   PERFORM pg_temp.is(pg_temp.err(format('SELECT public.crm_set_followed(%L, %L, %L, %L)', 'org_c3_b', dx, main, 'c3_out'))
                      LIKE 'P0002%', 'set_followed: deal of another workspace');
+  -- previous_contact_id: a new pin keeps the person before it; an update that keeps the person keeps it; a rotation
+  -- written by nurture (a plain update) sets it too
+  PERFORM public.crm_set_followed('org_c3_a', dx, main, 'c3_bo');
+  PERFORM pg_temp.is((SELECT previous_contact_id = pg_temp.id('p2') FROM public.deal_follow_state WHERE deal_id = dx), 'previous: p2 after a pin of p1');
+  r := public.crm_deal_coverage('org_c3_a', ARRAY[dx]);
+  PERFORM pg_temp.is((r->0->'follow'->>'previous_contact_id')::uuid = pg_temp.id('p2') AND r->0->'follow'->>'reason' = 'pinned'
+                     AND (r->0->'follow'->>'followed_contact_id')::uuid = main AND r->0->'follow' ? 'changed_by', 'coverage: the follow state');
+  UPDATE public.deal_follow_state SET changed_at = now() WHERE deal_id = dx;
+  PERFORM pg_temp.is((SELECT previous_contact_id = pg_temp.id('p2') FROM public.deal_follow_state WHERE deal_id = dx), 'previous: kept when the person stays');
+  UPDATE public.deal_follow_state SET followed_contact_id = pg_temp.id('p2'), pinned = false, reason = 'rotated_quiet', changed_by = NULL
+   WHERE deal_id = dx;
+  PERFORM pg_temp.is((SELECT previous_contact_id = main AND reason = 'rotated_quiet' FROM public.deal_follow_state WHERE deal_id = dx),
+                     'previous: the person who went quiet');
+  PERFORM pg_temp.is(public.crm_deal_coverage('org_c3_a', ARRAY[pg_temp.id('Z')])->0->'follow' = 'null'::jsonb, 'coverage: no row, follow null');
   -- the pinned person leaves: never followed, today's rule answers until nurture rotates
   PERFORM public.crm_add_deal_mark('org_c3_a', dx, 'champion_left', pg_temp.id('p2'), 'brain-904');
   PERFORM pg_temp.is(public.crm_nurture_contact_of('org_c3_a', coA, main, dx) = main, 'a left pinned person is not followed');
@@ -218,12 +236,18 @@ BEGIN
   -- clearing the pin deletes the row
   PERFORM pg_temp.is(public.crm_set_followed('org_c3_a', dx, NULL, 'c3_ada'), 'NULL clears the pin');
   PERFORM pg_temp.is(NOT EXISTS (SELECT 1 FROM public.deal_follow_state WHERE deal_id = dx), 'the cleared pin has no row');
-  PERFORM pg_temp.is((SELECT count(*) FROM public.deal_activities WHERE deal_id = dx AND activity_type = 'followed_changed') = 2,
+  PERFORM pg_temp.is((SELECT count(*) FROM public.deal_activities WHERE deal_id = dx AND activity_type = 'followed_changed') = 3,
                      'the clear writes followed_changed');
   PERFORM pg_temp.is(NOT public.crm_set_followed('org_c3_a', dx, NULL, 'c3_ada'), 'clearing nothing changes nothing');
   -- a nurture-written row (a rotation) is read as well
   INSERT INTO public.deal_follow_state (deal_id, organization_id, followed_contact_id, reason)
   VALUES (pg_temp.id('Y'), 'org_c3_a', pg_temp.id('p4'), 'rotated_quiet');
+  PERFORM pg_temp.is((SELECT previous_contact_id IS NULL FROM public.deal_follow_state WHERE deal_id = pg_temp.id('Y')), 'previous: NULL on a new row');
+  DELETE FROM public.deal_follow_state WHERE deal_id = pg_temp.id('Y');
+  INSERT INTO public.deal_follow_state (deal_id, organization_id, followed_contact_id, previous_contact_id, reason)
+  VALUES (pg_temp.id('Y'), 'org_c3_a', pg_temp.id('p4'), pg_temp.id('p3'), 'rotated_quiet');
+  PERFORM pg_temp.is((SELECT previous_contact_id IS NULL FROM public.deal_follow_state WHERE deal_id = pg_temp.id('Y')),
+                     'previous: a new row starts NULL even when a writer passes one');
   PERFORM pg_temp.is(public.crm_nurture_contact_of('org_c3_a', pg_temp.id('coB'), pg_temp.id('p3'), pg_temp.id('Y')) = pg_temp.id('p4'),
                      'the followed person of the row');
   PERFORM pg_temp.is(pg_temp.err($q$INSERT INTO public.deal_follow_state (deal_id, organization_id, reason)

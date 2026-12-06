@@ -46,6 +46,8 @@ CREATE TABLE IF NOT EXISTS public.deal_follow_state (
   organization_id     text NOT NULL REFERENCES public.organization(id) ON DELETE CASCADE,
   followed_contact_id uuid REFERENCES public.contacts(id) ON DELETE CASCADE,
   second_contact_id   uuid REFERENCES public.contacts(id) ON DELETE SET NULL,
+  -- the person followed before the last change, so the app can name them ("{person} went quiet"); NULL on a new row
+  previous_contact_id uuid REFERENCES public.contacts(id) ON DELETE SET NULL,
   pinned              boolean NOT NULL DEFAULT false,
   reason              text,
   changed_at          timestamptz NOT NULL DEFAULT now(),
@@ -58,6 +60,31 @@ CREATE INDEX IF NOT EXISTS idx_deal_follow_state_org ON public.deal_follow_state
 COMMENT ON TABLE public.deal_follow_state IS
   '533 (F1, F2, F4): the person nurture follows on a deal. Read by crm_nurture_contact_of; a member pins with crm_set_followed; '
   'Modal nurture writes the rotation (reason main, rotated_quiet, rotated_no, rotated_left, signal_restart).';
+
+-- previous_contact_id is kept by the database, not by each writer: an update that changes followed_contact_id stores the
+-- old person in previous_contact_id, whoever writes it (crm_set_followed or Modal's rotation). A new row (also the first
+-- row after a pin is cleared, which deletes the row) starts with NULL. An update that keeps the person keeps the value.
+CREATE OR REPLACE FUNCTION public.keep_deal_follow_previous()
+RETURNS trigger
+LANGUAGE plpgsql
+SET search_path = public, pg_temp
+AS $$
+BEGIN
+  IF TG_OP = 'INSERT' THEN
+    NEW.previous_contact_id := NULL;
+  ELSIF NEW.followed_contact_id IS DISTINCT FROM OLD.followed_contact_id THEN
+    NEW.previous_contact_id := OLD.followed_contact_id;
+  ELSE
+    NEW.previous_contact_id := OLD.previous_contact_id;
+  END IF;
+  RETURN NEW;
+END;
+$$;
+REVOKE ALL ON FUNCTION public.keep_deal_follow_previous() FROM PUBLIC, anon, authenticated;
+DROP TRIGGER IF EXISTS trg_deal_follow_previous ON public.deal_follow_state;
+CREATE TRIGGER trg_deal_follow_previous
+  BEFORE INSERT OR UPDATE ON public.deal_follow_state
+  FOR EACH ROW EXECUTE FUNCTION public.keep_deal_follow_previous();
 
 -- I3: coverage marks. One open row per (deal, mark, contact); a cleared row stays as history.
 CREATE TABLE IF NOT EXISTS public.deal_marks (
@@ -194,8 +221,11 @@ BEGIN
   WITH open_deals AS (
     SELECT d.id, d.name, d.owner_user_id, d.pipeline_id, d.primary_contact_id, d.created_at, d.last_activity_at,
            CASE WHEN COALESCE(d.nurture_enabled, false)
-                THEN public.crm_nurture_contact_of(p_organization_id, p_company_id, d.primary_contact_id, d.id) END AS followed_contact_id   -- 533: the deal's follow state first
+                THEN public.crm_nurture_contact_of(p_organization_id, p_company_id, d.primary_contact_id, d.id) END AS followed_contact_id,   -- 533: the deal's follow state first
+           fs.reason AS follow_reason, fs.pinned AS follow_pinned, fs.previous_contact_id AS follow_previous_contact_id,   -- 533
+           fs.second_contact_id AS follow_second_contact_id, d.two_at_once   -- 533
       FROM public.deals d
+      LEFT JOIN public.deal_follow_state fs ON fs.deal_id = d.id   -- 533
      WHERE d.organization_id = p_organization_id AND d.company_id = p_company_id AND d.closed_at IS NULL
   ), people AS (
     SELECT ct.id, ct.name, ct.headline, ct.linkedin_url, ct.last_reply_at, ct.last_reply_sentiment
@@ -236,7 +266,11 @@ BEGIN
     'deals', COALESCE((
       SELECT jsonb_agg(jsonb_build_object(
                'id', od.id, 'name', od.name, 'owner_user_id', od.owner_user_id, 'pipeline_id', od.pipeline_id,
-               'primary_contact_id', od.primary_contact_id, 'followed_contact_id', od.followed_contact_id)
+               'primary_contact_id', od.primary_contact_id, 'followed_contact_id', od.followed_contact_id,
+               -- 533: the follow state for the words "Followed now: {person}, {reason}" (NULL when the deal has no row)
+               'follow_reason', od.follow_reason, 'follow_pinned', od.follow_pinned,
+               'previous_contact_id', od.follow_previous_contact_id, 'second_contact_id', od.follow_second_contact_id,
+               'two_at_once', od.two_at_once)
              ORDER BY od.created_at, od.id)
         FROM open_deals od), '[]'::jsonb),
     'people', COALESCE((
@@ -598,7 +632,9 @@ $$;
 
 -- Coverage of up to 200 deals of the workspace (board card and deal, W-3), in the order asked, each once; ids of other
 -- workspaces are left out. people = people on the deal (crm_deal_engagement), engaged = how many of them are engaged,
--- roles_covered = the roles of the engaged people in the rotation's role order, marks = the open marks, oldest first.
+-- roles_covered = the roles of the engaged people in the rotation's role order, marks = the open marks, oldest first,
+-- follow = the deal_follow_state row (followed, second, previous person, reason, pinned, changed_at, changed_by) or NULL,
+-- two_at_once = the deal's switch.
 CREATE OR REPLACE FUNCTION public.crm_deal_coverage(p_organization_id text, p_deal_ids uuid[])
 RETURNS jsonb
 LANGUAGE plpgsql
@@ -629,7 +665,14 @@ BEGIN
                                         FROM (SELECT DISTINCT e.role FROM eng e WHERE e.deal_id = i.id AND e.engaged) r), '[]'::jsonb),
            'marks', COALESCE((SELECT jsonb_agg(jsonb_build_object('id', m.id, 'mark', m.mark, 'contact_id', m.contact_id,
                                                                   'created_at', m.created_at) ORDER BY m.created_at, m.id)
-                                FROM public.deal_marks m WHERE m.deal_id = i.id AND m.cleared_at IS NULL), '[]'::jsonb))
+                                FROM public.deal_marks m WHERE m.deal_id = i.id AND m.cleared_at IS NULL), '[]'::jsonb),
+           -- the follow state (NULL when the deal has no row): previous_contact_id names who went quiet or said no
+           'follow', (SELECT jsonb_build_object('followed_contact_id', fs.followed_contact_id,
+                                                'second_contact_id', fs.second_contact_id,
+                                                'previous_contact_id', fs.previous_contact_id, 'reason', fs.reason,
+                                                'pinned', fs.pinned, 'changed_at', fs.changed_at, 'changed_by', fs.changed_by)
+                        FROM public.deal_follow_state fs WHERE fs.deal_id = i.id),
+           'two_at_once', (SELECT d.two_at_once FROM public.deals d WHERE d.id = i.id))
          ORDER BY i.n), '[]'::jsonb)
     INTO v_out
     FROM unnest(v_ids) WITH ORDINALITY AS i(id, n);
@@ -675,4 +718,4 @@ COMMENT ON FUNCTION public.crm_add_deal_mark(text, uuid, text, uuid, text) IS
 COMMENT ON FUNCTION public.crm_clear_deal_mark(text, uuid, text) IS
   '533 (I3): clear one open mark by hand.';
 COMMENT ON FUNCTION public.crm_deal_coverage(text, uuid[]) IS
-  '533 (I3): coverage of up to 200 deals: [{deal_id, people, engaged, roles_covered[], marks[]}].';
+  '533 (I3, F2): coverage of up to 200 deals: [{deal_id, people, engaged, roles_covered[], marks[], follow, two_at_once}].';
