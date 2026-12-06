@@ -185,3 +185,5 @@ migrations/next-release/529_crm-holder-tasks-by-person.sql
 migrations/next-release/533_crm-follow-state-and-coverage-marks.sql
 migrations/next-release/534_crm-accounts-report-and-team-map.sql
 migrations/next-release/535_crm-deal-note-by-person.sql
+migrations/next-release/536_crm-reply-no-keeps-deal-people-and-auto-owner.sql
+migrations/next-release/537_crm-follow-previous-on-insert.sql

@@ -246,8 +246,9 @@ BEGIN
   DELETE FROM public.deal_follow_state WHERE deal_id = pg_temp.id('Y');
   INSERT INTO public.deal_follow_state (deal_id, organization_id, followed_contact_id, previous_contact_id, reason)
   VALUES (pg_temp.id('Y'), 'org_c3_a', pg_temp.id('p4'), pg_temp.id('p3'), 'rotated_quiet');
-  PERFORM pg_temp.is((SELECT previous_contact_id IS NULL FROM public.deal_follow_state WHERE deal_id = pg_temp.id('Y')),
-                     'previous: a new row starts NULL even when a writer passes one');
+  -- 2026-12-06 (Borce OK): QA S3 (537), an INSERT keeps the previous person its writer gives.
+  PERFORM pg_temp.is((SELECT previous_contact_id = pg_temp.id('p3') FROM public.deal_follow_state WHERE deal_id = pg_temp.id('Y')),
+                     'previous: a new row keeps the previous person its writer gives');
   PERFORM pg_temp.is(public.crm_nurture_contact_of('org_c3_a', pg_temp.id('coB'), pg_temp.id('p3'), pg_temp.id('Y')) = pg_temp.id('p4'),
                      'the followed person of the row');
   PERFORM pg_temp.is(pg_temp.err($q$INSERT INTO public.deal_follow_state (deal_id, organization_id, reason)
