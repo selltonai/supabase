@@ -119,7 +119,8 @@ BEGIN
                      '2 stage and owner kept');
   PERFORM pg_temp.eq(pg_temp.guard_rows(v, 'owner'), 1::BIGINT, '2 owner row');
   PERFORM pg_temp.eq((SELECT title FROM public.deal_activities WHERE deal_id = v AND metadata->>'change' = 'owner'),
-                     'Sellton would have made sam@example.com the owner of this deal', '2 owner words');
+                     -- 2026-12-06 (Borce OK): 526 replaces 504's owner email with crm_member_display_name (display name, else the email's local part).
+                     'Sellton would have made sam the owner of this deal', '2 owner words');
   PERFORM pg_temp.eq((SELECT COUNT(*) FROM public.tasks WHERE deal_id = v), 0::BIGINT, '2 no task without an owner');
 END $$;
 
