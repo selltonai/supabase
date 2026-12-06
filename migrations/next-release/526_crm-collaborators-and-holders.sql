@@ -138,7 +138,9 @@ AS $$
    LIMIT 1
 $$;
 
--- 4. Who holds a person (contract 2). NULL when the person is on no open deal of the company.
+-- 4. Who holds a person (contract 2), in this order: the lasting person_holders row when that user is still a member; the
+--    pipeline's named sender of the person's open deal (C59, A6); that deal's owner. The deal is crm_person_open_deal's
+--    (newest activity). NULL when the person is on no open deal of the company.
 CREATE OR REPLACE FUNCTION public.crm_holder_of(p_organization_id text, p_company_id uuid, p_contact_id uuid)
 RETURNS text
 LANGUAGE plpgsql
@@ -161,6 +163,8 @@ BEGIN
 END;
 $$;
 
+-- The holder of one task: a member given that task only (person_holders.task_only_id), else crm_holder_of for the task's
+-- person at the company of the task's deal (or the task's own company when it has no deal). NULL when nothing is known.
 CREATE OR REPLACE FUNCTION public.crm_holder_for_task(p_organization_id text, p_task_id uuid)
 RETURNS text
 LANGUAGE plpgsql
@@ -228,6 +232,8 @@ BEGIN
 END;
 $$;
 
+-- One timeline row on a deal for a collaborator or holder change. The actor is 'user' when a member acted, 'system' when
+-- Modal did (NULL actor). The person is set only when they belong to the deal's company (349's scope check refuses others).
 CREATE OR REPLACE FUNCTION public.crm_holder_activity(
   p_deal_id uuid, p_organization_id text, p_type text, p_actor_user_id text, p_contact_id uuid, p_title text, p_meta jsonb
 ) RETURNS void
@@ -283,42 +289,9 @@ BEGIN
 END;
 $$;
 
--- A remove for one deal; p_leaving: the user leaves the workspace (no "still on another deal" exception).
-CREATE OR REPLACE FUNCTION public.crm_remove_collaborator_one(
-  p_organization_id text, p_deal public.deals, p_user_id text, p_actor_user_id text, p_leaving boolean
-) RETURNS jsonb
-LANGUAGE plpgsql
-SECURITY DEFINER
-SET search_path = public, pg_temp
-AS $$
-DECLARE
-  v_gone boolean;
-  v_people uuid[] := '{}';
-  v_cancelled uuid[] := '{}';
-BEGIN
-  DELETE FROM public.deal_collaborators c WHERE c.deal_id = p_deal.id AND c.user_id = p_user_id RETURNING true INTO v_gone;
-  IF v_gone THEN
-    PERFORM public.crm_holder_activity(p_deal.id, p_organization_id, 'collaborator_removed', p_actor_user_id, NULL,
-      'Collaborator removed', jsonb_build_object('user_id', p_user_id));
-  END IF;
-  -- the user's people at this company go back, unless the user is still on another open deal there
-  IF p_leaving OR NOT EXISTS (
-       SELECT 1 FROM public.deals d
-        WHERE d.organization_id = p_organization_id AND d.company_id = p_deal.company_id AND d.closed_at IS NULL
-          AND d.id <> p_deal.id
-          AND (d.owner_user_id = p_user_id
-               OR EXISTS (SELECT 1 FROM public.deal_collaborators c WHERE c.deal_id = d.id AND c.user_id = p_user_id))) THEN
-    WITH gone AS (
-      DELETE FROM public.person_holders h
-       WHERE h.organization_id = p_organization_id AND h.company_id = p_deal.company_id AND h.user_id = p_user_id
-      RETURNING h.contact_id)
-    SELECT COALESCE(array_agg(DISTINCT gone.contact_id), '{}') INTO v_people FROM gone;
-    v_cancelled := public.crm_cancel_for_holder_change(p_organization_id, p_deal.company_id, p_user_id, v_people);
-  END IF;
-  RETURN jsonb_build_object('cancelled_task_ids', to_jsonb(v_cancelled), 'people', to_jsonb(v_people));
-END;
-$$;
-
+-- Removes a collaborator from one deal and writes collaborator_removed. The user's holder rows at the deal's company are
+-- deleted (their people go back to crm_holder_of) and their open tasks about those people are cancelled for the new holder,
+-- unless the user is still the owner or a collaborator of another open deal at that company: then they keep helping there.
 CREATE OR REPLACE FUNCTION public.crm_remove_collaborator(
   p_organization_id text, p_deal_id uuid, p_user_id text, p_actor_user_id text
 ) RETURNS jsonb
@@ -328,6 +301,9 @@ SET search_path = public, pg_temp
 AS $$
 DECLARE
   v_deal public.deals;
+  v_gone boolean;
+  v_people uuid[] := '{}';
+  v_cancelled uuid[] := '{}';
 BEGIN
   SELECT * INTO v_deal FROM public.deals d WHERE d.id = p_deal_id AND d.organization_id = p_organization_id FOR UPDATE;
   IF v_deal.id IS NULL THEN
@@ -336,7 +312,27 @@ BEGIN
   IF p_actor_user_id IS NOT NULL AND public.crm_member_or_null(p_organization_id, p_actor_user_id) IS NULL THEN
     RAISE EXCEPTION 'crm_remove_collaborator: the actor is not a member' USING ERRCODE = '22023', DETAIL = 'actor_not_a_member';
   END IF;
-  RETURN public.crm_remove_collaborator_one(p_organization_id, v_deal, p_user_id, p_actor_user_id, false);
+
+  DELETE FROM public.deal_collaborators c WHERE c.deal_id = v_deal.id AND c.user_id = p_user_id RETURNING true INTO v_gone;
+  IF v_gone THEN
+    PERFORM public.crm_holder_activity(v_deal.id, p_organization_id, 'collaborator_removed', p_actor_user_id, NULL,
+      'Collaborator removed', jsonb_build_object('user_id', p_user_id));
+  END IF;
+
+  IF NOT EXISTS (
+       SELECT 1 FROM public.deals d
+        WHERE d.organization_id = p_organization_id AND d.company_id = v_deal.company_id AND d.closed_at IS NULL
+          AND d.id <> v_deal.id
+          AND (d.owner_user_id = p_user_id
+               OR EXISTS (SELECT 1 FROM public.deal_collaborators c WHERE c.deal_id = d.id AND c.user_id = p_user_id))) THEN
+    WITH gone AS (
+      DELETE FROM public.person_holders h
+       WHERE h.organization_id = p_organization_id AND h.company_id = v_deal.company_id AND h.user_id = p_user_id
+      RETURNING h.contact_id)
+    SELECT COALESCE(array_agg(DISTINCT gone.contact_id), '{}') INTO v_people FROM gone;
+    v_cancelled := public.crm_cancel_for_holder_change(p_organization_id, v_deal.company_id, p_user_id, v_people);
+  END IF;
+  RETURN jsonb_build_object('cancelled_task_ids', to_jsonb(v_cancelled), 'people', to_jsonb(v_people));
 END;
 $$;
 
@@ -360,6 +356,7 @@ DECLARE
   v_added uuid[] := '{}';
   d record;
 BEGIN
+  -- a holder outside an open deal means nothing (crm_holder_of is NULL there), so such a give is refused
   IF v_deal.id IS NULL THEN
     RAISE EXCEPTION 'crm_give_person: the person is on no open deal of this company in this workspace'
       USING ERRCODE = 'P0002', DETAIL = 'person_not_on_open_deal';
@@ -370,6 +367,8 @@ BEGIN
   IF p_actor_user_id IS NOT NULL AND public.crm_member_or_null(p_organization_id, p_actor_user_id) IS NULL THEN
     RAISE EXCEPTION 'crm_give_person: the actor is not a member' USING ERRCODE = '22023', DETAIL = 'actor_not_a_member';
   END IF;
+  -- F1 (42501 not_your_person): a member who is not an admin moves only a person all of whose open deals here they own;
+  -- a person also on a colleague's deal is the colleague's too. A NULL actor is the system (Modal) and is not refused.
   IF NOT COALESCE(p_actor_is_admin, false) AND p_actor_user_id IS NOT NULL AND EXISTS (
        SELECT 1 FROM public.deals x
         WHERE x.organization_id = p_organization_id AND x.company_id = p_company_id AND x.closed_at IS NULL
@@ -428,6 +427,8 @@ END;
 $$;
 
 DROP FUNCTION IF EXISTS public.crm_take_person_back(text, uuid, uuid, text);
+-- Deletes the person's lasting holder, so crm_holder_of falls back to the named sender or the owner; the old holder's open
+-- tasks about the person are cancelled for that new holder. Same F1 rule as crm_give_person.
 CREATE OR REPLACE FUNCTION public.crm_take_person_back(
   p_organization_id text, p_company_id uuid, p_contact_id uuid, p_actor_user_id text, p_actor_is_admin boolean DEFAULT false
 ) RETURNS jsonb
@@ -446,6 +447,8 @@ BEGIN
   IF p_actor_user_id IS NOT NULL AND public.crm_member_or_null(p_organization_id, p_actor_user_id) IS NULL THEN
     RAISE EXCEPTION 'crm_take_person_back: the actor is not a member' USING ERRCODE = '22023', DETAIL = 'actor_not_a_member';
   END IF;
+  -- F1 (42501 not_your_person): a member who is not an admin moves only a person all of whose open deals here they own;
+  -- a person also on a colleague's deal is the colleague's too. A NULL actor is the system (Modal) and is not refused.
   IF NOT COALESCE(p_actor_is_admin, false) AND p_actor_user_id IS NOT NULL AND EXISTS (
        SELECT 1 FROM public.deals x
         WHERE x.organization_id = p_organization_id AND x.company_id = p_company_id AND x.closed_at IS NULL
@@ -478,7 +481,9 @@ BEGIN
 END;
 $$;
 
--- 8. A member leaves (D5): every deal of the workspace as a remove, summed; all their holder rows go.
+-- 8. A member leaves (D5): what a remove does on every deal they help on, summed, and all their holder rows go. One pass of
+--    set-based statements, not one remove per deal: a member with thousands of collaborations must finish well inside
+--    PostgREST's 8 seconds (2,500 deals, 2,000 people, 10,000 tasks: about 1.5 s on the test runner).
 CREATE OR REPLACE FUNCTION public.crm_member_left(p_organization_id text, p_user_id text)
 RETURNS jsonb
 LANGUAGE plpgsql
@@ -1061,8 +1066,6 @@ REVOKE ALL ON FUNCTION public.crm_holder_activity(uuid, text, text, text, uuid, 
 GRANT EXECUTE ON FUNCTION public.crm_holder_activity(uuid, text, text, text, uuid, text, jsonb) TO service_role;
 REVOKE ALL ON FUNCTION public.crm_add_collaborator(text, uuid, text, text) FROM PUBLIC, anon, authenticated;
 GRANT EXECUTE ON FUNCTION public.crm_add_collaborator(text, uuid, text, text) TO service_role;
-REVOKE ALL ON FUNCTION public.crm_remove_collaborator_one(text, public.deals, text, text, boolean) FROM PUBLIC, anon, authenticated;
-GRANT EXECUTE ON FUNCTION public.crm_remove_collaborator_one(text, public.deals, text, text, boolean) TO service_role;
 REVOKE ALL ON FUNCTION public.crm_remove_collaborator(text, uuid, text, text) FROM PUBLIC, anon, authenticated;
 GRANT EXECUTE ON FUNCTION public.crm_remove_collaborator(text, uuid, text, text) TO service_role;
 REVOKE ALL ON FUNCTION public.crm_give_person(text, uuid, uuid, text, text, uuid, boolean) FROM PUBLIC, anon, authenticated;
