@@ -189,3 +189,5 @@ migrations/next-release/536_crm-reply-no-keeps-deal-people-and-auto-owner.sql
 migrations/next-release/537_crm-follow-previous-on-insert.sql
 migrations/next-release/538_crm-readiness-main-person-from-deal-people.sql
 migrations/next-release/539_crm-reconcile-keeps-deal-main-person.sql
+migrations/next-release/540_crm-mail-texts-and-sent-files.sql
+migrations/next-release/541_crm-mail-handover-copy-and-reply-claims.sql
