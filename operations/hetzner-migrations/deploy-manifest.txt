@@ -192,3 +192,4 @@ migrations/next-release/539_crm-reconcile-keeps-deal-main-person.sql
 migrations/next-release/540_crm-mail-texts-and-sent-files.sql
 migrations/next-release/541_crm-mail-handover-copy-and-reply-claims.sql
 migrations/next-release/542_linkedin-account-holds-and-queue.sql
+migrations/next-release/544_linkedin-queue-counts-linkedin-plays-only.sql
