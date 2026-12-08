@@ -45,6 +45,7 @@ ALTER TABLE public.linkedin_accounts ADD COLUMN IF NOT EXISTS connected_at times
 ALTER TABLE public.linkedin_accounts ADD COLUMN IF NOT EXISTS created_at timestamptz DEFAULT now();
 ALTER TABLE public.campaigns ADD COLUMN IF NOT EXISTS linkedin_account_id uuid;
 ALTER TABLE public.campaigns ADD COLUMN IF NOT EXISTS status text;
+ALTER TABLE public.campaigns ADD COLUMN IF NOT EXISTS channel_strategy text DEFAULT 'linkedin';
 ALTER TABLE public.campaign_contacts ADD COLUMN IF NOT EXISTS journey_state text DEFAULT 'pending';
 ALTER TABLE public.campaign_contacts ADD COLUMN IF NOT EXISTS state_metadata jsonb NOT NULL DEFAULT '{}';
 ALTER TABLE public.campaign_contacts ADD COLUMN IF NOT EXISTS next_action_at timestamptz;
