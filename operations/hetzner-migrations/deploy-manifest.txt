@@ -119,3 +119,6 @@ migrations/next-release/PRODUCTION_companies-by-hand-queue-and-watch.sql
 migrations/next-release/530_payment-lock-and-grants.sql
 migrations/next-release/531_lock-new-workspaces-always.sql
 migrations/next-release/532_free-workspaces-and-staff-domains.sql
+migrations/next-release/542_linkedin-account-holds-and-queue.sql
+migrations/next-release/543_linkedin-profile-connections.sql
+migrations/next-release/544_linkedin-queue-counts-linkedin-plays-only.sql
