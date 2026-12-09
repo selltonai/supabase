@@ -58,7 +58,8 @@ COMMENT ON COLUMN public.outreach_email_suppressions.reason IS
 COMMENT ON COLUMN public.outreach_email_suppressions.status_code IS
   'The delivery status of the report or the SMTP answer, for example 5.1.1. NULL for manual rows.';
 COMMENT ON COLUMN public.outreach_email_suppressions.source_message_id IS
-  'The id of the message the bounce or refusal was about (provider or RFC Message-ID), when known.';
+  'The evidence, when known: the bounce report''s message id (hard_bounce, as gmail-api hands it to Modal) or the '
+  'refused message''s Message-ID (unknown_recipient_at_send).';
 
 -- Service role only, as the repo's other service tables (532, 541, 543). Supabase's default privileges open new tables
 -- to anon and authenticated: closed here; RLS on with no policy.
