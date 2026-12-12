@@ -321,7 +321,9 @@ BEGIN
   IF EXISTS (SELECT 1 FROM crm_opt_out_notes WHERE done_at IS NULL) THEN RAISE EXCEPTION 'noted'; END IF;
   -- the whole set of joined contacts, over every connection: p9 and p10 are one through a second connection, p10 and p3 here (F4)
   INSERT INTO crm_providers (provider, display_name, is_crm) VALUES ('wh_second', 'Second', true);
-  c2 := crm_connect(a, 'wh_second', '900', 'api_token', '{}', 'wh-u');
+  -- 546: one CRM per workspace; the second connection is a pair from before it, made by hand
+  INSERT INTO crm_connections (organization_id, provider, status, auth_type, remote_account_id, settings)
+  VALUES (a, 'wh_second', 'active', 'api_token', '900', '{}') RETURNING * INTO c2;
   INSERT INTO contacts (organization_id, name) VALUES (a, 'Merge p10') RETURNING id INTO v_second;
   INSERT INTO crm_external_ids (organization_id, connection_id, object, sellton_id, remote_id, merged_into_remote_id, remote_deleted_at) VALUES
     (a, c.id, 'person', v_second, 'p10', 'p3', now());
@@ -345,7 +347,7 @@ BEGIN
   PERFORM crm_carry_opt_out_note(id) FROM crm_opt_out_notes WHERE done_at IS NULL ORDER BY id;
   IF (SELECT result FROM crm_opt_out_notes ORDER BY id DESC LIMIT 1) <> 'disconnected' THEN RAISE EXCEPTION 'all disconnected'; END IF;
   UPDATE contacts SET do_not_contact = false WHERE id IN (v_contact) OR (organization_id = a AND name = 'Merge p2');
-  c2 := crm_connect(a, 'wh_second', '900', 'api_token', '{}', 'wh-u');
+  UPDATE crm_connections SET status = 'active', disconnected_at = NULL WHERE id = c2.id RETURNING * INTO c2;   -- 546: back by hand
   PERFORM crm_look_for_opt_outs();   -- 508: the minute's look reopens them; what was taken off by hand meanwhile stays off (G4)
   PERFORM crm_carry_opt_out_note(id) FROM crm_opt_out_notes WHERE done_at IS NULL ORDER BY id;
   IF (SELECT do_not_contact FROM contacts WHERE id = v_contact) OR (SELECT do_not_contact FROM contacts WHERE organization_id = a AND name = 'Merge p2')
