@@ -14,9 +14,10 @@
 --              2. crm_connect: two refusals before 505's body, each under its own lock (two connects at the same
 --                 second: one wins). 55000 with DETAIL account_in_other_workspace (an open connection of another
 --                 workspace holds the account, for a provider with one_workspace_per_account) or other_crm_connected
---                 (the workspace has an open connection of another CRM
---                 and one of the two is a provider with one_workspace_per_account; H16 narrowed so that suites and
---                 workspaces with two CRMs of their own connection each keep working). The account id is trimmed.
+--                 (the workspace has an open connection of another CRM, H16: every CRM; a csv import is no CRM;
+--                 pipelines inside the one CRM are not limited). Only a new connection is refused: a sign-in again of
+--                 a connection the workspace holds open passes, and no existing row is read or changed by the
+--                 migration itself. The account id is trimmed.
 --              3. crm_receive_app_webhook(provider, events, headers): one delivery of an app-level webhook, split by
 --                 account in SQL; each account's part stored as one delivery on its open connection(s)
 --                 (crm_store_webhook_events). Unknown, disconnected and full accounts (crm_webhook_unread_limit) are
@@ -96,12 +97,15 @@ BEGIN
     END IF;
   END IF;
   PERFORM pg_advisory_xact_lock(hashtext('crm_connect_crm:' || p_organization_id));
-  -- only where an app-level connector is one of the two: two CRMs that each keep their own connection per workspace
-  -- (as before 546) are not refused; such a pair is never one CRM's account in two places
-  IF EXISTS (SELECT 1 FROM public.crm_connections c JOIN public.crm_providers cp ON cp.provider = c.provider
+  -- one CRM per workspace, every CRM (Borce 2026-12-12: "1 CRM per workspace, yes. Multiple pipelines."). Only a NEW
+  -- connection is refused: a sign-in again of a connection the workspace already holds open passes, so a pair made
+  -- before 546 keeps working and no row is changed by this migration
+  IF EXISTS (SELECT 1 FROM public.crm_connections c
               WHERE c.organization_id = p_organization_id AND c.provider <> p_provider
-                AND c.status <> 'disconnected' AND public.crm_provider_is_crm(c.provider)
-                AND (COALESCE(v_one, false) OR cp.one_workspace_per_account)) THEN
+                AND c.status <> 'disconnected' AND public.crm_provider_is_crm(c.provider))
+     AND NOT EXISTS (SELECT 1 FROM public.crm_connections c
+                      WHERE c.organization_id = p_organization_id AND c.provider = p_provider
+                        AND c.status <> 'disconnected') THEN
     RAISE EXCEPTION 'crm_connect: the workspace is connected to another CRM'
       USING ERRCODE = '55000', DETAIL = 'other_crm_connected';
   END IF;

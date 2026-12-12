@@ -79,10 +79,21 @@ BEGIN
     GET STACKED DIAGNOSTICS v_text = PG_EXCEPTION_DETAIL;
     IF v_text <> 'other_crm_connected' THEN RAISE EXCEPTION 'detail: %', v_text; END IF;
   END;
-  -- two CRMs without the setting keep today's rule: both in one workspace (d holds plain_crm)
-  PERFORM crm_connect(d, 'plain2_crm', '79', 'api_token', '{}', 'al-u1');
+  -- every CRM: two CRMs without the setting are refused too (d holds plain_crm)
+  BEGIN
+    PERFORM crm_connect(d, 'plain2_crm', '79', 'api_token', '{}', 'al-u1');
+    RAISE EXCEPTION 'two plain CRMs in one workspace';
+  EXCEPTION WHEN SQLSTATE '55000' THEN
+    GET STACKED DIAGNOSTICS v_text = PG_EXCEPTION_DETAIL;
+    IF v_text <> 'other_crm_connected' THEN RAISE EXCEPTION 'detail: %', v_text; END IF;
+  END;
+  -- a pair made before 546 is never refused: a sign-in again of the open connection passes, nothing else changes
+  INSERT INTO crm_connections (organization_id, provider, status, auth_type, remote_account_id, settings)
+  VALUES (d, 'plain2_crm', 'active', 'api_token', '79', '{}');
+  PERFORM crm_connect(d, 'plain2_crm', '79', 'api_token', '{"k":1}', 'al-u1');
+  PERFORM crm_connect(d, 'plain_crm', '77', 'api_token', '{}', 'al-u1');
   SELECT count(*) INTO n FROM crm_connections WHERE organization_id = d AND status <> 'disconnected';
-  IF n <> 2 THEN RAISE EXCEPTION 'two plain CRMs in one workspace were refused: %', n; END IF;
+  IF n <> 2 THEN RAISE EXCEPTION 'the pair from before 546: %', n; END IF;
   -- a file import is no CRM: it never holds a workspace
   INSERT INTO crm_connections (organization_id, provider, status, auth_type, remote_account_id, settings)
   VALUES (a, 'csv', 'active', 'api_token', 'file', '{}');
