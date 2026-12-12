@@ -45,6 +45,9 @@ ALTER TABLE public.crm_providers
 ALTER TABLE public.crm_providers DROP CONSTRAINT IF EXISTS crm_providers_app_webhook_account_key_check;
 ALTER TABLE public.crm_providers ADD CONSTRAINT crm_providers_app_webhook_account_key_check
   CHECK (app_webhook_account_key IS NULL OR app_webhook_account_key ~ '^[A-Za-z][A-Za-z0-9_]{0,40}$');
+-- the app webhook split and the account check of crm_connect look an open connection up by its account
+CREATE INDEX IF NOT EXISTS idx_crm_connections_provider_account_open
+  ON public.crm_connections (provider, remote_account_id) WHERE status <> 'disconnected';
 
 COMMENT ON COLUMN public.crm_providers.one_workspace_per_account IS
   'One account of this CRM is connected to one Sellton workspace at most (crm_connect).';

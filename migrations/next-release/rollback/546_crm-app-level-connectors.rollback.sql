@@ -119,6 +119,7 @@ $$;
 REVOKE ALL ON FUNCTION public.crm_close_connection(text, uuid, text) FROM PUBLIC, anon, authenticated;
 GRANT EXECUTE ON FUNCTION public.crm_close_connection(text, uuid, text) TO service_role;
 
+DROP INDEX IF EXISTS public.idx_crm_connections_provider_account_open;
 ALTER TABLE public.crm_providers DROP CONSTRAINT IF EXISTS crm_providers_app_webhook_account_key_check;
 ALTER TABLE public.crm_providers
   DROP COLUMN IF EXISTS one_workspace_per_account,
