@@ -11,7 +11,8 @@ INSERT INTO user_organizations(user_id, organization_id, role) VALUES
   ('al-u1', 'crm-al-d', 'org:admin');
 INSERT INTO crm_providers (provider, display_name, is_crm, one_workspace_per_account, app_webhook_account_key,
                            uninstall_at_close)
-VALUES ('app_crm', 'App CRM', true, true, 'accountRef', true), ('plain_crm', 'Plain CRM', true, false, NULL, false);
+VALUES ('app_crm', 'App CRM', true, true, 'accountRef', true), ('plain_crm', 'Plain CRM', true, false, NULL, false),
+  ('plain2_crm', 'Plain CRM 2', true, false, NULL, false);
 
 DO $$
 DECLARE
@@ -78,6 +79,10 @@ BEGIN
     GET STACKED DIAGNOSTICS v_text = PG_EXCEPTION_DETAIL;
     IF v_text <> 'other_crm_connected' THEN RAISE EXCEPTION 'detail: %', v_text; END IF;
   END;
+  -- two CRMs without the setting keep today's rule: both in one workspace (d holds plain_crm)
+  PERFORM crm_connect(d, 'plain2_crm', '79', 'api_token', '{}', 'al-u1');
+  SELECT count(*) INTO n FROM crm_connections WHERE organization_id = d AND status <> 'disconnected';
+  IF n <> 2 THEN RAISE EXCEPTION 'two plain CRMs in one workspace were refused: %', n; END IF;
   -- a file import is no CRM: it never holds a workspace
   INSERT INTO crm_connections (organization_id, provider, status, auth_type, remote_account_id, settings)
   VALUES (a, 'csv', 'active', 'api_token', 'file', '{}');
