@@ -7,7 +7,9 @@ INSERT INTO organization(id) VALUES ('oo-a'), ('oo-b') ON CONFLICT DO NOTHING;
 INSERT INTO "user"(id, email) VALUES ('oo-u1', 'oo@example.com') ON CONFLICT DO NOTHING;
 INSERT INTO user_organizations(user_id, organization_id, role) VALUES ('oo-u1', 'oo-a', 'org:admin');
 INSERT INTO crm_providers (provider, display_name, is_crm) VALUES ('oo_first', 'First', true), ('oo_second', 'Second', true);
-SELECT count(crm_connect('oo-a', 'oo_first', '1', 'api_token', '{}', 'oo-u1')), count(crm_connect('oo-a', 'oo_second', '2', 'api_token', '{}', 'oo-u1'));
+-- 546: one CRM per workspace; the second connection is a pair from before it, made by hand
+SELECT count(crm_connect('oo-a', 'oo_first', '1', 'api_token', '{}', 'oo-u1'));
+INSERT INTO crm_connections (organization_id, provider, status, auth_type, remote_account_id, settings) VALUES ('oo-a', 'oo_second', 'active', 'api_token', '2', '{}');
 
 CREATE FUNCTION pg_temp.conn(p text DEFAULT 'oo_first') RETURNS uuid LANGUAGE sql AS $$
   SELECT id FROM crm_connections WHERE provider = p AND organization_id = 'oo-a' $$;

@@ -65,7 +65,9 @@ BEGIN
   SELECT x.pipeline_id, x.created, x.name_used INTO r FROM crm_sync_pipelines(a, '[{"key":"9","name":"Partners","active":true}]') x;
   IF NOT r.created OR r.name_used <> 'Partners (Pipedrive)' THEN RAISE EXCEPTION 'a linked pipeline was taken: %', r; END IF;
   -- the words come from the connection's provider (503 alone: initcap; 505: the display name), or a plain number
-  hs := crm_connect(a, 'hubspot', '9001', 'oauth', '{}', 'pd3-u1');
+  -- 546 refuses a second CRM in a workspace: a pair from before it is made by hand
+  INSERT INTO crm_connections (organization_id, provider, status, auth_type, remote_account_id, settings, created_by)
+  VALUES (a, 'hubspot', 'active', 'oauth', '9001', '{}', 'pd3-u1') RETURNING * INTO hs;
   SELECT x.name_used INTO nm FROM crm_sync_pipelines(a, '[{"key":"5","name":"Partners"}]', hs.id) x;
   IF lower(nm) <> 'partners (hubspot)' THEN RAISE EXCEPTION 'another provider''s word: %', nm; END IF;
   SELECT x.name_used INTO nm FROM crm_sync_pipelines(a, '[{"key":"6","name":"Sales"}]') x;
@@ -370,7 +372,8 @@ BEGIN
   SELECT count(*) INTO n FROM crm_sync_outbox WHERE organization_id = a AND sellton_id = d1;
   IF n <> 1 THEN RAISE EXCEPTION 'control: an edit in Sellton is swept'; END IF;
   -- two CRMs: the lines call stamps the link the deal was last pulled through, not the other CRM's
-  hs := crm_connect(a, 'hubspot', '9001', 'oauth', '{}', 'pd3-u1');
+  -- 546 refuses a second CRM in a workspace: the pair from before it comes back by hand
+  UPDATE crm_connections SET status = 'active', disconnected_at = NULL WHERE id = hs.id RETURNING * INTO hs;
   INSERT INTO crm_external_ids (organization_id, connection_id, object, sellton_id, remote_id, last_pulled_at)
   VALUES (a, hs.id, 'deal', d2, 'h-2', now() - interval '9 hours');
   PERFORM crm_sync_deal_lines(a, jsonb_build_array(jsonb_build_object('deal_id', d2, 'lines', jsonb_build_array(
@@ -408,7 +411,9 @@ BEGIN
   INSERT INTO organization(id) VALUES (a);
   INSERT INTO user_organizations(user_id, organization_id, role) VALUES ('pd3-u1', a, 'org:admin'), ('pd3-u2', a, 'org:member');
   c := crm_connect(a, 'pipedrive', '8101', 'api_token', '{}', 'pd3-u1');
-  c2 := crm_connect(a, 'hubspot', '8102', 'oauth', '{}', 'pd3-u1');
+  -- 546 refuses a second CRM in a workspace: a pair from before it is made by hand
+  INSERT INTO crm_connections (organization_id, provider, status, auth_type, remote_account_id, settings, created_by)
+  VALUES (a, 'hubspot', 'active', 'oauth', '8102', '{}', 'pd3-u1') RETURNING * INTO c2;
   UPDATE crm_connections SET status = 'active' WHERE id IN (c.id, c2.id);
   INSERT INTO crm_sync_runs (organization_id, connection_id, mode, objects) VALUES (a, c.id, 'first_import', ARRAY['deal']) RETURNING id INTO v_run;
 
