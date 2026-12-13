@@ -246,6 +246,7 @@ Master prompts are workspace-independent; workspace-specific modifications live 
 | **email_sequence_steps** | backoffice | backoffice | Configurable onboarding lifecycle email drip steps |
 | **email_suppressions** | backoffice | backoffice | Manual suppressions for lifecycle/broadcast sends |
 | **outreach_email_suppressions** | selltonai-modal, gmail-api, selltonai | selltonai-modal, gmail-api, selltonai | Prospect addresses never written to or sent to again (hard bounce, unknown recipient, manual); one list across all workspaces (545) |
+| **outreach_email_unsubscribes** | selltonai | selltonai, gmail-api, selltonai-modal | Addresses that clicked the unsubscribe link of one workspace's email; stops email from that workspace only (547) |
 | **email_broadcasts** | backoffice | backoffice | Reserved operator broadcast definitions |
 | **email_broadcast_sends** | backoffice | backoffice | Reserved broadcast send ledger |
 | **avatar_interviews** | selltonai | selltonai-modal, selltonai | Retell call tracking for onboarding and sender voice |
