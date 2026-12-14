@@ -150,6 +150,13 @@ and must contain a sanitized, non-secret failure summary.
 
 ### Billing Tables
 
+**A workspace delete keeps its billing records (554, GAP-701).** `billing_invoices`, `billing_cycle_charges`,
+`billing_credits`, `billing_allowance_deductions` and `billing_customers` have no foreign key to `organization`: their
+rows stay after the workspace is deleted (tax records), with the links between them. A new row, or a changed
+`organization_id`, must still name an existing workspace (trigger `trg_<table>_workspace_exists`, error 23503 as the
+key gave). `org_seats` still cascades. So a query that joins these rows to `organization` can find no workspace for a
+deleted one.
+
 | Table | Primary Writer | Primary Readers | Purpose |
 |-------|---------------|-----------------|---------|
 | **billing_customers** | selltonai-modal | selltonai, backoffice | Workspace billing settings, monthly spend limits, and optional Stripe customer/payment details |

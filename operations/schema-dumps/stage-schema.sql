@@ -1,7 +1,7 @@
--- Stage's schema (supa-backoffice-stage), written by operations/schema-dumps/dump-stage-schema.sh on 2026-12-14 at supabase 5dbea90.
+-- Stage's schema (supa-backoffice-stage), written by operations/schema-dumps/dump-stage-schema.sh on 2026-12-14 at supabase 34fffd1.
 -- No rows. Schemas public, sellton, sellton_internal; no owners; grants kept. Loads into an empty supabase/postgres
 -- (15.8 or later): the extensions and auth helpers first, then the dump.
--- Applied on top of stage before the dump (merged, not on stage yet): 553_crm-undo-keeps-emailed-contacts.sql
+-- Applied on top of stage before the dump (merged, not on stage yet): 554_billing-records-survive-workspace-delete.sql
 
 SET check_function_bodies = false;
 CREATE SCHEMA IF NOT EXISTS extensions;
@@ -2884,6 +2884,37 @@ $_$;
 --
 
 COMMENT ON FUNCTION public.backoffice_cs_workspace_facts_v1(p_org text) IS 'Backoffice customer-success agent: one workspace''s facts as one jsonb object (organization, members, seats, research, plays with at most 20 items newest first, outcomes, activity, billing, requests, mailboxes, notes, support, caps, recommendations, plan). Aggregates and the workspace''s own data only: no prospect name, prospect email or reply body. segment and health_score are null (the backoffice computes them). billing.trial_* read an active trial allowance (workspace_allowances, kind trial) as the trial when no web or phone trial is running; billing.trial_source says which; billing.paying counts web or phone billing started, a billed customer (active or past due) or an invoice paid in 60 days. plan is the active pilot or deployment (workspace_plans): kind, status, term_start, term_end, term_days, days_elapsed (UTC days since term_start), fee_usd, included_usage_usd, seats_included and the numeric success_criteria; null when there is none. NULL for an unknown organization. Read-only, service role only.';
+
+
+--
+-- Name: billing_record_workspace_exists(); Type: FUNCTION; Schema: public; Owner: -
+--
+
+CREATE FUNCTION public.billing_record_workspace_exists() RETURNS trigger
+    LANGUAGE plpgsql SECURITY DEFINER
+    SET search_path TO 'public', 'pg_temp'
+    AS $$
+BEGIN
+  IF TG_OP = 'UPDATE' AND NEW.organization_id IS NOT DISTINCT FROM OLD.organization_id THEN
+    RETURN NEW;
+  END IF;
+  -- as the key did: the workspace must exist, and stays until this row's transaction ends
+  PERFORM 1 FROM public.organization o WHERE o.id = NEW.organization_id FOR KEY SHARE;
+  IF NOT FOUND THEN
+    RAISE EXCEPTION 'insert or update on table "%" violates the billing record''s workspace check', TG_TABLE_NAME
+      USING ERRCODE = '23503',
+            DETAIL = format('Key (organization_id)=(%s) is not present in table "organization".', NEW.organization_id);
+  END IF;
+  RETURN NEW;
+END;
+$$;
+
+
+--
+-- Name: FUNCTION billing_record_workspace_exists(); Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON FUNCTION public.billing_record_workspace_exists() IS '554 (GAP-701): a billing record names an existing workspace when written; it stays after the workspace is deleted.';
 
 
 --
@@ -30446,6 +30477,13 @@ COMMENT ON TABLE public.billing_allowance_deductions IS 'Billing: what a grant (
 
 
 --
+-- Name: COLUMN billing_allowance_deductions.organization_id; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON COLUMN public.billing_allowance_deductions.organization_id IS 'The workspace. No foreign key since 554: the row stays after the workspace is deleted (tax record, GAP-701); a new row must name an existing workspace (trg_billing_allowance_deductions_workspace_exists).';
+
+
+--
 -- Name: billing_credits; Type: TABLE; Schema: public; Owner: -
 --
 
@@ -30466,6 +30504,13 @@ CREATE TABLE public.billing_credits (
     CONSTRAINT billing_credits_kind_check CHECK ((kind = ANY (ARRAY['trial'::text, 'referral'::text, 'manual'::text]))),
     CONSTRAINT billing_credits_remaining_usd_check CHECK ((remaining_usd >= (0)::numeric))
 );
+
+
+--
+-- Name: COLUMN billing_credits.organization_id; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON COLUMN public.billing_credits.organization_id IS 'The workspace. No foreign key since 554: the row stays after the workspace is deleted (tax record, GAP-701); a new row must name an existing workspace (trg_billing_credits_workspace_exists).';
 
 
 --
@@ -30497,6 +30542,13 @@ CREATE TABLE public.billing_customers (
     trial_granted_by text,
     invoice_run_claimed_at timestamp with time zone
 );
+
+
+--
+-- Name: COLUMN billing_customers.organization_id; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON COLUMN public.billing_customers.organization_id IS 'The workspace. No foreign key since 554: the row stays after the workspace is deleted (tax record, GAP-701); a new row must name an existing workspace (trg_billing_customers_workspace_exists).';
 
 
 --
@@ -30554,6 +30606,13 @@ COMMENT ON TABLE public.billing_cycle_charges IS 'Billing cycle ledger: one row 
 
 
 --
+-- Name: COLUMN billing_cycle_charges.organization_id; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON COLUMN public.billing_cycle_charges.organization_id IS 'The workspace. No foreign key since 554: the row stays after the workspace is deleted (tax record, GAP-701); a new row must name an existing workspace (trg_billing_cycle_charges_workspace_exists).';
+
+
+--
 -- Name: billing_invoices; Type: TABLE; Schema: public; Owner: -
 --
 
@@ -30575,6 +30634,13 @@ CREATE TABLE public.billing_invoices (
     usage_link_attempted_at timestamp with time zone,
     CONSTRAINT billing_invoices_usage_link_state_check CHECK ((usage_link_state = ANY (ARRAY['legacy'::text, 'pending'::text, 'awaiting_payment'::text, 'linked'::text])))
 );
+
+
+--
+-- Name: COLUMN billing_invoices.organization_id; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON COLUMN public.billing_invoices.organization_id IS 'The workspace. No foreign key since 554: the row stays after the workspace is deleted (tax record, GAP-701); a new row must name an existing workspace (trg_billing_invoices_workspace_exists).';
 
 
 --
@@ -48058,6 +48124,41 @@ CREATE TRIGGER trg_audit_crm_deal_task AFTER INSERT OR UPDATE OF status ON publi
 
 
 --
+-- Name: billing_allowance_deductions trg_billing_allowance_deductions_workspace_exists; Type: TRIGGER; Schema: public; Owner: -
+--
+
+CREATE TRIGGER trg_billing_allowance_deductions_workspace_exists BEFORE INSERT OR UPDATE OF organization_id ON public.billing_allowance_deductions FOR EACH ROW EXECUTE FUNCTION public.billing_record_workspace_exists();
+
+
+--
+-- Name: billing_credits trg_billing_credits_workspace_exists; Type: TRIGGER; Schema: public; Owner: -
+--
+
+CREATE TRIGGER trg_billing_credits_workspace_exists BEFORE INSERT OR UPDATE OF organization_id ON public.billing_credits FOR EACH ROW EXECUTE FUNCTION public.billing_record_workspace_exists();
+
+
+--
+-- Name: billing_customers trg_billing_customers_workspace_exists; Type: TRIGGER; Schema: public; Owner: -
+--
+
+CREATE TRIGGER trg_billing_customers_workspace_exists BEFORE INSERT OR UPDATE OF organization_id ON public.billing_customers FOR EACH ROW EXECUTE FUNCTION public.billing_record_workspace_exists();
+
+
+--
+-- Name: billing_cycle_charges trg_billing_cycle_charges_workspace_exists; Type: TRIGGER; Schema: public; Owner: -
+--
+
+CREATE TRIGGER trg_billing_cycle_charges_workspace_exists BEFORE INSERT OR UPDATE OF organization_id ON public.billing_cycle_charges FOR EACH ROW EXECUTE FUNCTION public.billing_record_workspace_exists();
+
+
+--
+-- Name: billing_invoices trg_billing_invoices_workspace_exists; Type: TRIGGER; Schema: public; Owner: -
+--
+
+CREATE TRIGGER trg_billing_invoices_workspace_exists BEFORE INSERT OR UPDATE OF organization_id ON public.billing_invoices FOR EACH ROW EXECUTE FUNCTION public.billing_record_workspace_exists();
+
+
+--
 -- Name: deal_activities trg_bump_crm_deal_last_activity; Type: TRIGGER; Schema: public; Owner: -
 --
 
@@ -48937,51 +49038,11 @@ ALTER TABLE ONLY public.billing_allowance_deductions
 
 
 --
--- Name: billing_allowance_deductions billing_allowance_deductions_organization_id_fkey; Type: FK CONSTRAINT; Schema: public; Owner: -
---
-
-ALTER TABLE ONLY public.billing_allowance_deductions
-    ADD CONSTRAINT billing_allowance_deductions_organization_id_fkey FOREIGN KEY (organization_id) REFERENCES public.organization(id) ON DELETE CASCADE;
-
-
---
--- Name: billing_credits billing_credits_organization_id_fkey; Type: FK CONSTRAINT; Schema: public; Owner: -
---
-
-ALTER TABLE ONLY public.billing_credits
-    ADD CONSTRAINT billing_credits_organization_id_fkey FOREIGN KEY (organization_id) REFERENCES public.organization(id) ON DELETE CASCADE;
-
-
---
--- Name: billing_customers billing_customers_organization_id_fkey; Type: FK CONSTRAINT; Schema: public; Owner: -
---
-
-ALTER TABLE ONLY public.billing_customers
-    ADD CONSTRAINT billing_customers_organization_id_fkey FOREIGN KEY (organization_id) REFERENCES public.organization(id) ON DELETE CASCADE;
-
-
---
 -- Name: billing_cycle_charges billing_cycle_charges_invoice_id_fkey; Type: FK CONSTRAINT; Schema: public; Owner: -
 --
 
 ALTER TABLE ONLY public.billing_cycle_charges
     ADD CONSTRAINT billing_cycle_charges_invoice_id_fkey FOREIGN KEY (invoice_id) REFERENCES public.billing_invoices(id) ON DELETE SET NULL;
-
-
---
--- Name: billing_cycle_charges billing_cycle_charges_organization_id_fkey; Type: FK CONSTRAINT; Schema: public; Owner: -
---
-
-ALTER TABLE ONLY public.billing_cycle_charges
-    ADD CONSTRAINT billing_cycle_charges_organization_id_fkey FOREIGN KEY (organization_id) REFERENCES public.organization(id) ON DELETE CASCADE;
-
-
---
--- Name: billing_invoices billing_invoices_organization_id_fkey; Type: FK CONSTRAINT; Schema: public; Owner: -
---
-
-ALTER TABLE ONLY public.billing_invoices
-    ADD CONSTRAINT billing_invoices_organization_id_fkey FOREIGN KEY (organization_id) REFERENCES public.organization(id) ON DELETE CASCADE;
 
 
 --
@@ -54878,6 +54939,14 @@ GRANT ALL ON FUNCTION public.backoffice_cs_segment_inputs_v1() TO service_role;
 
 REVOKE ALL ON FUNCTION public.backoffice_cs_workspace_facts_v1(p_org text) FROM PUBLIC;
 GRANT ALL ON FUNCTION public.backoffice_cs_workspace_facts_v1(p_org text) TO service_role;
+
+
+--
+-- Name: FUNCTION billing_record_workspace_exists(); Type: ACL; Schema: public; Owner: -
+--
+
+REVOKE ALL ON FUNCTION public.billing_record_workspace_exists() FROM PUBLIC;
+GRANT ALL ON FUNCTION public.billing_record_workspace_exists() TO service_role;
 
 
 --
