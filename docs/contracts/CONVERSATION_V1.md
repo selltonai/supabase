@@ -1,8 +1,28 @@
 <!-- Copy of sellton-planning lanes/CONTRACT_CONVERSATION_V1.md (D1-4). The planning repo is the source; change both in one go. -->
 
-# The conversation contract, v1.3
+# The conversation contract, v1.4
 
-**Current version: 1.3 (2026-12-04, D1-11), additive over 1.2.** Read against `sellton-new-engine` `stage` `5db7c96`;
+**Current version: 1.4 (2026-12-14, D1), additive over 1.3.** Read against `sellton-new-engine` `stage` `b2c42294`,
+cited as in 1.3. Everything marked **new 1.4** is **not served yet**: lane E builds it on what it has already merged
+(E-PH6b's store, E-PH6a's pause, E-PH6e's offers). Nothing in 1.3 changes.
+
+**Changes in 1.4:**
+
+- **The person's own hours** (E-PH6b, lane E's ASK of 2026-12-14 19:00; the phone's S780 and A252): `hours` on
+  `Settings`, `PUT /settings/hours`, the `Hours` and `HoursIn` shapes and their codes (section 3.5). Served only with
+  `ENGINE_OWN_HOURS` on: off, `hours` is null and the route answers 404 `not_found`, so nobody sets hours the engine
+  doesn't follow yet (D1's call; lane E or W says if the setting is wanted sooner). No table: the entry is kept
+  in `organization.mobile.work_hours[user_id]` (B-1089).
+- **Today's status line** (S745, GAP-1068 (3)): `Today.status`, served since S442 and never named here, fixed as served,
+  with `action: resume_sending | null`, new 1.4: the workspace's automatic pause gets the door's "Resume sending",
+  which calls 1.2's `POST /mailbox/resume` (section 3.8).
+- **`POST /today/dismiss`** (S762, GAP-1068 (3)): the X on a chat offer, its row on Today and its chip (section 3.8).
+- **S830, the billing pause, proposed only** (GAP-1066 (3)): `GET /me`'s `billing`, the 402 `workspace_paused`,
+  `status.action: billing_resend` and `POST /billing/resend`, in section 8 until Modal serves `GET
+  /billing/mobile/state` (the phone's Z1) and the resend (Z4), with D1-14.
+- **Versions renumbered:** what was 1.4 (D1-22, wave 2) is 1.5; what was 1.5 (D1-26, wave 3) is 1.6 (section 7).
+
+**Version 1.3 (2026-12-04, D1-11), additive over 1.2.** Read against `sellton-new-engine` `stage` `5db7c96`;
 every served fact cites the engine as `file:line` under `service/app/`. Everything marked **new 1.3** is either served
 there already and fixed here, or marked **not served yet** with the lane that builds it. Nothing in 1.2 is removed: where
 1.2 named something the engine never served (`status: done`, `too_big`, `say` with `words`), the old name stays accepted
@@ -17,7 +37,7 @@ and goes at major 2.
   1, warned above 50; Autonomous at 5 approved; the away picker's 7, 1 to 90 days. **The engine refuses an Away end more
   than 90 days out**: 422 `until_too_far` (Zoran's decision).
 - **Language:** `Settings` has no language field at 1.3; the engine's language is `Accept-Language` (section 1). The
-  per-member field comes with 1.4 (D1-22).
+  per-member field comes with 1.5 (D1-22; named 1.4 until 2026-12-14).
 - **W1's six points** (W1's INFO 2026-11-17): the 413 is `too_large` (`too_big` accepted, gone at major 2); the codes
   `plays_unavailable` (503), `too_late` (409), `too_large` (413) listed; a `say` sends its `text` back (`words` accepted,
   gone at major 2); the alternative kinds `open_play` and `one_reminder`; the `text` card; `status` is `draft | active
@@ -48,7 +68,7 @@ G-W37, G-W39, G-W41, G-W49, G-W50). Nothing in 1.0 is renamed or removed.
   **1.3, what the engine serves:** no setting carries a language yet (`Settings` has no language field,
   `api/settings.py:69`); every line is in the language of `Accept-Language`: `de` for a `de` or `de-*` tag of the highest
   weight, else `en` (`i18n/__init__.py:38`, `:41`). A door sends `Accept-Language` on every call. The per-member field
-  comes with 1.4 (D1-22); the header stays read until major 2.
+  comes with 1.5 (D1-22); the header stays read until major 2.
 - Reads carry `ETag`; the same read with `If-None-Match` answers `304`. A thread read with `?after=<message id>` returns only the newer lines and says so.
   **1.3, what the engine serves:** the ETag is on `GET /plays` and `GET /plays/{id}/messages` (`main.py:38`), with
   `Cache-Control: no-cache`; a 304 has no body (`main.py:183` to `:193`). `GET /next` and `GET /dashboard` carry it too
@@ -79,7 +99,8 @@ asks the person to give support (`main.py:221`; the 500 also carries it as `requ
 | `POST /plays/{id}/undo` | | `PlayReply` | within the undo window after a confirm |
 | `POST /plays/clear` | | `{cleared}` | the caller's drafts |
 | `POST /ask` | `AskIn {text}` | `AskOut` | home's chat: an answer, or a play to open with words, or a new play |
-| `GET /today` | | `Today {line, items[], older[], feedback?}` | no model call |
+| `GET /today` | | `Today {line, items[], older[], feedback?}` | no model call; 1.4: `status` with `action` (section 3.8) |
+| `POST /today/dismiss` **new 1.4, not served yet** | `DismissIn {id}` | `Dismissed` | a chat offer put away by its X, the caller's own (S762; section 3.8) |
 | `GET /plays/{id}/stats` | | `Stats` | |
 | `GET /people`, `/people/{id}`, `/companies`, `/companies/{id}` | | directory models | unchanged from `api/directory.py` |
 | `GET /me`, `/settings`, `PATCH /settings` | | | language lives here from 1.1 (1.3: not yet, section 1); the settings' shapes: section 3.5 |
@@ -89,6 +110,7 @@ asks the person to give support (`main.py:221`; the 500 also carries it as `requ
 | `DELETE /settings/away` **new 1.3** | | `Settings` | "I'm back"; quiet when not away (`api/settings.py:155`) |
 | `GET /settings/learned` **new 1.3** | | `Learned` | what Sellton learned from the caller's edits (S140; `api/settings.py:231`) |
 | `DELETE /settings/learned/{note_id}` **new 1.3** | | `Learned` | the note stops counting and never comes back (`api/settings.py:239`) |
+| `PUT /settings/hours` **new 1.4, not served yet** | `HoursIn` (unknown keys refused) | `Settings` | the caller's own zone and working day (E-PH6b, the phone's S780); 404 `not_found` while `ENGINE_OWN_HOURS` is off (section 3.5) |
 | `GET /next?play=&kind=&overdue=` **new 1.3, not served yet** | | `Next` | ETag; the Next screen in one call (A8, W2-3); lane E builds it in E-T1 (section 3.6) |
 | `POST /next/{id}/do` **new 1.3, not served yet** | | `TaskAction` | the prepared action (section 3.6) |
 | `POST /next/{id}/snooze` **new 1.3, not served yet** | `{until: tomorrow \| next_week \| <ISO day>}` | `Task` | 422 `bad_until` for a day not ahead |
@@ -113,7 +135,7 @@ asks the person to give support (`main.py:221`; the 500 also carries it as `requ
 | `POST /onboarding/sample/voice-line` **new 1.2** | `{accept: bool}` | `CardShown` | |
 | `GET /mailbox` **new 1.2** | | `Mailbox` | read-only; Settings > Connections |
 | `POST /mailbox/connect` **new 1.2** | `{return_url?, provider?: gmail \| outlook \| other}` | `ConnectLink {url, kind: create \| reconnect}` | the door opens `url`; the engine sends the person back to `return_url` (an app link) |
-| `POST /mailbox/resume` **new 1.2** | | `{resumed: true}` | 404 `not_paused` when sending isn't paused |
+| `POST /mailbox/resume` **new 1.2** | | `{resumed: true}` | 404 `not_paused` when sending isn't paused; 1.4: it lifts the workspace's automatic pause too (`api/mailbox.py:121`, `adapters/mail/bounces.py:194`), and Today's `status.action: resume_sending` calls it (section 3.8) |
 | `GET /conversations?tab=focus\|sent\|received\|waiting` **new 1.2** | | `Conversations` | what the engine built for A14 (S187); replaces section 8's proposed `/conversations` shape |
 | `GET /conversations/{play_id}/{contact_id}` **new 1.2** | | `ConversationThread` | one person's thread in one play |
 
@@ -142,6 +164,11 @@ refused, a wrong type) is FastAPI's own 422, whose `detail` is a list, not a cod
 **New 1.3, `database_unavailable` says when to try again** (E-R2b; not served yet, lane E builds it): the 503's body is
 `{detail: "database_unavailable", line, retry_after_seconds: 30}` with the header `Retry-After: 30` (today: `{detail,
 line}`, `main.py:156`). A door may offer Retry after that many seconds; it never retries on its own.
+
+**New 1.4, codes** (not served yet): on `PUT /settings/hours`, `nothing_to_set`, `bad_timezone`, `bad_start`, `bad_end`,
+`start_after_end`, `bad_days` (422, `model/work_hours.py:189`), `not_found` (404, while `ENGINE_OWN_HOURS` is off), and
+as on the other settings routes `no_active_org` (409) and `settings_unavailable` (503); on `POST /today/dismiss`,
+`not_a_chat_row` (422), `no_active_org` (409), `dismiss_unavailable` (503).
 
 ## 3. Shapes
 
@@ -374,6 +401,8 @@ Settings:                           # GET /settings, PATCH /settings, PUT and DE
   send_cap: int                     # emails a day from the mailbox
   autonomous: bool | null           # follow-ups go without asking; null until the person answers
   timezone: string | null           # the person's day; read-only (no key in SettingsIn)
+                                    # 1.4: with ENGINE_OWN_HOURS on, the person's own zone, as hours.timezone
+                                    # (core/db.py:772); off, the workspace's, as before
   followups_approved: int           # Autonomous may be switched on at limits.autonomous_at
   company_address: string | null    # the workspace's postal address in a first email's footer; null while the footer is off
   notify: Notify | null             # the caller's own; null where the phones' store can't be read
@@ -384,6 +413,9 @@ Settings:                           # GET /settings, PATCH /settings, PUT and DE
                                     # on PATCH too: the engine answers null there today (GAP-1043, api/settings.py:206)
                                     # and fixes it to answer as GET does
   limits: Limits                    # new 1.3, not served yet: lane E builds it; on every route that answers Settings
+  hours: Hours | null               # new 1.4, not served yet (E-PH6b): the caller's own zone and working day; null
+                                    # while ENGINE_OWN_HOURS is off, or where organization.mobile can't be read (the
+                                    # rest of Settings still answers); on every route that answers Settings
 
 Notify:  {quiet: {from, to} | null, off: [group]}      # api/settings.py:44; from, to: HH:MM in the person's own time
          # group: replies | waiting | finds | meetings | signals | warm | other (model/mobile/notify.py:8);
@@ -423,12 +455,41 @@ AwayIn:                             # PUT /settings/away; unknown keys refused (
 
 Learned:     {notes: [{id, said, edits: int}]}   # api/settings.py:212; said: in the person's language, as the play said
              # it; edits: how many of their edits are behind it. DELETE of an unknown or removed id: 404 note_not_found
+
+Hours:                              # new 1.4, not served yet (model/work_hours.py:231 `shown`, from `of` at :115)
+  timezone: string                  # IANA. The first found: set in the app, the calendar's, the phone's, the
+                                    # workspace's, the house default
+  start: string                     # "09:00", the person's own time
+  end: string                       # "18:00"; "24:00" is the end of the day
+  days: [int]                       # ISO weekdays, 1 Monday .. 7 Sunday, sorted
+  timezone_from: app | calendar | phone | workspace | default
+  hours_from: app | default         # default: 09:00 to 18:00, Monday to Friday (model/work_hours.py:31)
+
+HoursIn:                            # PUT /settings/hours; unknown keys refused; only the keys sent change
+                                    # (model/work_hours.py:189 `checked`, with what was kept)
+  timezone: string | null           # an IANA name ("Europe/Berlin"; UTC and GMT taken; "CET", "EST" refused):
+                                    # else 422 bad_timezone. null: back to the calendar's, then the phone's, ...
+  start: string                     # "HH:MM", 00:00 to 23:59, else 422 bad_start (null refused too)
+  end: string                       # "HH:MM", up to 24:00, else 422 bad_end (null refused too)
+                                    # start before end, with what was kept, else 422 start_after_end; one of the two
+                                    # sent with neither kept: the other is 09:00 or 18:00
+  days: [int]                       # 1 to 7, at least one, else 422 bad_days; a repeat dropped
+  # an empty body: 422 nothing_to_set. Nothing is written unless the whole body is valid. The answer is Settings,
+  # with hours as it now stands
 ```
 
 The codes: `GET`, `PATCH` and both `/settings/away` routes answer 409 `no_active_org` without a workspace and 503
 `settings_unavailable` while the settings can't be read (`api/settings.py:109`, `:112`, `:150`); the learned routes the
 same with 503 `voice_unavailable` (`api/settings.py:227`). `DELETE /settings/away` when not away answers `Settings` as it
 is, never an error (`api/settings.py:165`).
+
+**The hours, new 1.4.** The person's own entry only (`principal.user_id`), kept by `PersonHours.set_hours`
+(`adapters/db/org_mobile.py:78`) as minutes with the time it was set, `{timezone, start, end, days, at}`; two
+writes at once are serialized on `organization.mobile`'s revision. The door's setting, as the phone's A252 draws it:
+a zone search with "Use my calendar's" (sends `timezone: null`), start and end in half hours, the seven days as
+toggles; it sends only what changed and redraws from the answer. With `hours` null the door shows no setting. Nobody
+is ever asked for a zone in speech. With `ENGINE_OWN_HOURS` on, the send day, the cap's reset, quiet hours, Today's
+times, the morning push, the follow-ups' days, the reminders and the evening recap follow it (E-PH6b).
 
 **Away elsewhere.** Home's words set the same entry ("Hold everything until Mon 9 Nov", `POST /ask`, `api/ask.py:3356`
 to `:3360`). The 90-day refusal holds there too: `POST /ask` answers with a line saying the end is too far and keeps
@@ -565,6 +626,40 @@ ListAdded {                              # POST /lists/{list_id}/add_to_play (ap
 - **503 `plays_unavailable`** when a store or the engine can't be reached, as on the play routes.
 - No model call for the GET and the export; an action costs what the same turn costs in the chat.
 
+### 3.8 New 1.4: Today's status line and a chat offer put away (S745, S762; `api/today.py`, `plays/today_status.py`)
+
+```yaml
+Today:                              # GET /today; 1.0 named {line, items[], older[], feedback?}; 1.4 names `status`
+  status: Status | null             # served (api/today.py:252): one line under Today's title (S442)
+
+Status:                             # api/today.py:167
+  line: string                      # "Writing 4 emails for Logistics Austria.", in the person's language
+  kind: working | waiting | scheduled | quiet | blocked
+                                    # one line by that priority, blocked first (plays/today_status.py:200)
+  action: resume_sending | null     # new 1.4, not served yet (S745): resume_sending only on a blocked line that is the
+                                    # workspace's automatic pause (bounces, remove-me replies: bounces.workspace_paused,
+                                    # plays/today_status.py:193), which needs ENGINE_SEND_GUARDS on to happen at all.
+                                    # Never on a disconnected mailbox (it comes first), a pause set by hand,
+                                    # MOB_SENDS_OFF or a limit line: those aren't the person's to lift.
+                                    # Proposed: billing_resend (section 8)
+
+DismissIn:   {id: string}           # 1 to 200; a chat row's item id, "chat:<id>" (plays/chat_tasks.py:63): Today's row
+                                    # of kind chat, or the Ask box's chip for the same offer
+Dismissed:   {id: string, dismissed: bool}   # false when it was gone already
+```
+
+**`action: resume_sending`.** The door puts "Resume sending" on the line. The tap calls `POST /mailbox/resume` (served
+since 1.2): it lifts the workspace's automatic pause and the caller's own mailbox's bounce pause, and the count starts
+fresh. A 404 `not_paused` is done too (a colleague resumed first). Then the door reads `GET /today` again. A door that
+doesn't know an `action` shows the line with no button.
+
+**`POST /today/dismiss`.** The X on a chat offer: that one row goes for good, the caller's own; nothing is sent or
+scheduled. Twice is never an error (`dismissed: false`). An id that isn't a chat row: 422 `not_a_chat_row`; no
+workspace: 409 `no_active_org`; the store not there: 503 `dismiss_unavailable`. The door takes the row and the chip
+off at once and puts them back with the error line on a failure (the phone's A249). Served whatever
+`ENGINE_PLAY_FIXES_2` says: the switch decides only when an offer settles or lapses by itself (`plays/chat_tasks.py:173`,
+`:200`).
+
 ## 4. Cards (by `card.kind`)
 
 Existing: `company`, `person`, `draft`, `followup_draft`, `reply_draft`, `readback`, `signal`, `offer`, `wait`, `roles`, `connect_mailbox`, `add_card`, `raise_cap`, `reminder`, `missed`, `start`, `one_reminder`, `sent`. Each card's fields are the engine's today (`checked` with `line` and `sources_line` on the three draft cards; `photo_url`, `mobile`, `mobile_status` on a person; `event` on a signal; `employees`, `match_reason`, `logo` on a company).
@@ -618,10 +713,11 @@ The door never reads tables. The engine's stores are the contract between E and 
 | 1.1 | with migration step 6 | `list` card and alternative; `people[]` and `files[]` on input; language from settings; `/cards` folded into `input` |
 | 1.2 | 2026-11-16 (D1-4) | what the engine serves at `e64fea74`, fixed: the `PlayReply` fields `event`, `understood`, `delete`, `undo`, `signals`, `target_count`, `stopped_because`, `stopped_at`, `settings`; `refs.decided`; the card kinds `reply`, `add_link`, `called`, `cards`, `edit`, `skip_followup`, `attach`, `suggestion`; the card keys `close`, `fact`, `left_out`; `PATCH /plays/{id}/settings`; the play's `Stats` with `conversion.replies_by_kind`; `/plays/overview`, `/stats`; the onboarding routes and the sample; the mailbox routes; `/conversations` as built. All additive |
 | 1.3 | 2026-12-04 (D1-11) | read against `5db7c96`: the settings' shapes and routes (`Settings`, `SettingsIn`, `AwayIn`, `Learned`; `PUT`/`DELETE /settings/away`, `GET`/`DELETE /settings/learned`) and their codes; `limits` in `Settings` and the 422 `until_too_far` (not served yet, lane E); `too_large` as the 413 (`too_big` accepted to major 2); the codes `plays_unavailable`, `too_late`; a `say` sends its `text` (`words` accepted to major 2); the alternatives `one_reminder`, `open_play`; the `text` card; `status` without `done` (accepted to major 2); a POST's `after` and lines; `retry_after_seconds: null` at 10 seconds; the wait kind `grow`; the headers in and out; `retry_after_seconds` 30 and `Retry-After` on `database_unavailable` (not served yet, E-R2b); `/next`, its actions, `/dashboard` and the `Next`, `Task`, `TaskAction`, `Dashboard`, `Tile` shapes (not served yet, E-T1). All additive; 2026-12-14: the list view's routes, shapes and codes, read against `b2c42294` (section 3.7) |
-| 1.4 | wave 2 (D1-22) | was "1.3" until 2026-12-04: the interpretation card's chips, the autonomy scope (with "yours to send" as the fourth sending answer, and the draft's "yours to send" state on the play), the per-member language field, the interviewer card, the takeover question kind, the batch digest line (spec 7.6.10) |
-| 1.5 | wave 3 (D1-26) | was "1.4": the LinkedIn cards, the network list card, the extension's shapes |
+| 1.4 | 2026-12-14 (D1; E-PH6b, GAP-1068 (3)) | read against `b2c42294`, not served yet (lane E): `hours` on `Settings` and `PUT /settings/hours` with `Hours`, `HoursIn` and their codes, behind `ENGINE_OWN_HOURS`; `Today.status` fixed as served, with `action: resume_sending`; `POST /today/dismiss` with `DismissIn`, `Dismissed`; S830's billing pause proposed (section 8). All additive |
+| 1.5 | wave 2 (D1-22) | was "1.4" until 2026-12-14, "1.3" until 2026-12-04: the interpretation card's chips, the autonomy scope (with "yours to send" as the fourth sending answer, and the draft's "yours to send" state on the play), the per-member language field, the interviewer card, the takeover question kind, the batch digest line (spec 7.6.10) |
+| 1.6 | wave 3 (D1-26) | was "1.5" until 2026-12-14, "1.4" until 2026-12-04: the LinkedIn cards, the network list card, the extension's shapes |
 
-## 8. Still proposed (planning session 2026-10-26; status 2026-12-04)
+## 8. Still proposed (planning session 2026-10-26; status 2026-12-14)
 
 Section 8 of 1.2 proposed `/next`, `/dashboard`, `/conversations` and the `Task`, `Tile`, `Thread` shapes. `/conversations`
 was fixed in 1.2 with the engine's own shape (section 3.4), which replaced `Thread`; `/next`, its actions and the
@@ -634,6 +730,22 @@ for a later version, with E and W:
 | `POST /next/{id}/assign`; `assign` in `POST /next/bulk` | `{user_id}` | `Task` | admin, or the owner handing over (stage 5) |
 | `GET /dashboard?period=&rep=&pipeline=&play=` with `pipeline`, `week`, `plays`, `team`, `network` | | `Dashboard` | rows 3 and 4 of A13 (stage 3); `/plays/overview` and `/stats` serve the week and the plays meanwhile |
 | `GET /conversations?filter=unmatched`, `POST /conversations/{thread_id}/match` | `{person_id}` | `ConversationThread` | an unmatched reply placed by the person (W2-5's unmatched filter) |
+
+**Proposed at 1.4: S830, the billing pause** (GAP-1066 (3); the phone's S830 at `573d8f3e`, B-644). When Sellton's
+billing pauses a workspace (its start grant used up and no card, or a payment failed), everything that costs and every
+send stops; data and waiting jobs are kept. Not served until Modal answers `GET /billing/mobile/state` (the phone's Z1)
+and the resend (Z4) under D1-14; lane E ports it then, behind its own switch (the phone's `BILLING_GATE`). No line here
+carries a price, a link or "add a card" (Apple's rule 3.1.3(f)).
+
+| Method, path | Takes | Returns | Note |
+|---|---|---|---|
+| `GET /me` | | `MeOut` with `billing: {state: active \| paused, email: string \| null, since: string \| null, line: string \| null}` | `email` and `line` only while paused; read once a minute, the last known state when Modal can't be read |
+| a costly write while paused | | 402 `{detail: "workspace_paused", line, billing}` | the phone's costly routes: `/ask`, `/plays` and a play's input, cards and attachments, the onboarding writes, the voice, a signal's act, a mail read's consent, chase and style; a door never retries it |
+| `GET /today` while paused | | `status: {line, kind: blocked, action: billing_resend}` | before every other line |
+| `POST /billing/resend` | | `{sent: true, line}` | Sellton emails the billing details again; 429 `resend_wait` with `Retry-After` within the hour; 503 `billing_unavailable` (uses no hour); 409 `no_active_org` |
+
+The phone's `open` and `not_open_line` on `/me` (403 `not_open`, production only since S836) are not proposed: the
+engine's own gate is `workspace_switch` (443).
 
 ## 9. Open points (2026-11-16, lane D)
 
