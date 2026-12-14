@@ -445,7 +445,7 @@ Contract: `docs/contracts/PAYMENT_LOCK_V1.md` (columns, triggers, every function
 
 Order of reading: a running work-access override (`force_allow`, not ended) beats the lock. Without the column, or with NULL, a workspace is open. Which lock reasons the app and the engine show and how they gate each route lives in their own repositories.
 
-### The new engine's rows (548 to 552, lane D1 for `sellton-new-engine`)
+### The new engine's rows (548 to 553, lane D1 for `sellton-new-engine`)
 
 All are service role only (RLS on, no policies; anon and authenticated have no rights), called by `sellton-new-engine`
 through PostgREST. Each migration has a contract test in `tests/` (`bash tests/run-<name>-contract.sh`).
@@ -458,6 +458,10 @@ through PostgREST. Each migration has a contract test in `tests/` (`bash tests/r
 | `engine_providers`, `engine_switch_provider(...)` | 550 (D1-12) | sellton-new-engine; the judge and an operator switch | none | writer, reader and voice provider per workspace or global, with the judge's last run; a switch needs `judge_passed` unless forced (E-R3). No keys are stored |
 | `engine_actions.dedup_key` (unique since 442), `inbound_events` | 551 (D1-10) | sellton-new-engine | none | the dedup key documented (`{kind}:{play}:{person}:{step}:{version}`, E-R4); every inbound event written before parsing, `dropped` rows with their reason, pruned at 30 days by the engine (E-R1) |
 | `tasks` + `snoozed_until`, `source_kind`, `source_id`, `proposed`, `prepared_kind`, `prepared_id` | 552 (D1-13) | selltonai, selltonai-modal (as before); sellton-new-engine for its own tasks | selltonai-gmail-api | six nullable columns for the engine's tasks (E-T1); nothing existing changes. Due, priority and owner reuse `due_date`, `priority` and `assigned_to_user_id`. Tasks the engine writes show in the web's task lists and counts (`source_kind IS NOT NULL` marks them) |
+| `crm_undo_delete` (521's, one more keep condition) | 553 (D1-28) | selltonai-modal and selltonai, through `crm_undo_import` | sellton-new-engine (its sent rows) | an import's undo keeps a person with a row in `campaign_emails`. The engine's send log reuses the web's contact for an address and writes no `campaign_contacts` row, and `campaign_emails.contact_id` cascades, so before 553 an undo could delete the person and the engine's sent rows (GAP-1062). The person counts as `kept` |
+
+Stage's whole schema, as one file that loads into an empty Supabase Postgres (no rows, grants as stage's), is
+`operations/schema-dumps/stage-schema.sql`; how it is made and checked: `operations/schema-dumps/README.md`.
 ---
 
 ## Schema Contracts
