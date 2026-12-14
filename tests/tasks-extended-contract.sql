@@ -1,5 +1,5 @@
--- D1-13 (537) contract: tasks extended for the engine (E-T1). Runs after tests/fixtures/tasks-extended-bootstrap.sql
--- and 537 (applied, rolled back, applied twice), and after tests/tasks-extended-unchanged-assert.sql.
+-- D1-13 (552) contract: tasks extended for the engine (E-T1). Runs after tests/fixtures/tasks-extended-bootstrap.sql
+-- and 552 (applied, rolled back, applied twice), and after tests/tasks-extended-unchanged-assert.sql.
 -- Disposable database only. Every check raises on failure; the rows it writes are rolled back at the end.
 BEGIN;
 

@@ -1,5 +1,5 @@
--- D1-8: migration 534's contract (play_members and the play_members_json view). Run by
--- tests/run-play-members-contract.sh on a disposable database, after 442, 443, 444 and 534 twice (idempotency).
+-- D1-8: migration 549's contract (play_members and the play_members_json view). Run by
+-- tests/run-play-members-contract.sh on a disposable database, after 442, 443, 444 and 549 twice (idempotency).
 -- Lane E (E-M2) builds against what this file holds: the columns, the keys, the view's shape, the grants.
 
 -- ---- 1. Shape: the columns lane E reads and writes, in order, with their types ------------------------------
@@ -214,4 +214,4 @@ DO $$ BEGIN
 END $$;
 RESET ROLE;
 
-SELECT 'play_members contract (534) passed' AS result;
+SELECT 'play_members contract (549) passed' AS result;

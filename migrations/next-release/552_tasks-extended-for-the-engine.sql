@@ -1,5 +1,6 @@
 -- ============================================================
--- Migration: 537_tasks-extended-for-the-engine (stage: next-release/537)
+-- Migration: 552_tasks-extended-for-the-engine (stage: next-release/552)
+-- Renumbered: 537 to 552 on 2026-12-14 (stage took 533 to 547 for the CRM, LinkedIn and outreach work).
 -- Date:      2026-12-04
 -- Status:    Lane D (card D1-13) for Zoran's review. Not applied anywhere.
 -- Purpose:   public.tasks + due, snooze, source row, priority, owner, proposed, prepared, for the engine's tasks (E-T1:
@@ -41,7 +42,7 @@
 --            Rows the engine writes are visible to the web's task lists and counts (they are tasks): E-T1 and W
 --            decide what the old screens show (see the D1-13 report).
 -- Depends:   public.tasks with assigned_to_user_id (246), priority and priority_rank (185), due_date.
--- Rollback:  rollback/537_tasks-extended-for-the-engine.rollback.sql
+-- Rollback:  rollback/552_tasks-extended-for-the-engine.rollback.sql
 -- Re-apply:  idempotent (ADD COLUMN IF NOT EXISTS; each check added only when missing); a second run changes nothing.
 -- ============================================================
 

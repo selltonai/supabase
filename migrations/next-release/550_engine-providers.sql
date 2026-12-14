@@ -1,5 +1,6 @@
 -- ============================================================
--- Migration: 535_engine-providers (stage: next-release/535)
+-- Migration: 550_engine-providers (stage: next-release/550)
+-- Renumbered: 535 to 550 on 2026-12-14 (stage took 533 to 547 for the CRM, LinkedIn and outreach work).
 -- Date:      2026-12-04
 -- Status:    D1-12 (lane D1, Zoran), for lane E's E-R3. Not applied anywhere.
 -- Purpose:   Which model provider the engine's writer, readers and voice use, switched by a row (architecture R4):
@@ -29,7 +30,7 @@
 --            policies, anon and authenticated get no privileges (as 443 and 444).
 --            Contract test: tests/engine-providers-contract.sql (tests/run-engine-providers-contract.sh).
 -- Depends:   public.organization; 444 (public.engine_set_updated_at()). Postgres 15+ (NULLS NOT DISTINCT).
--- Rollback:  rollback/535_engine-providers.rollback.sql
+-- Rollback:  rollback/550_engine-providers.rollback.sql
 -- Re-apply:  idempotent (IF NOT EXISTS, OR REPLACE, DROP TRIGGER IF EXISTS, the seed ON CONFLICT DO NOTHING).
 -- ============================================================
 
@@ -119,11 +120,11 @@ GRANT EXECUTE ON FUNCTION public.engine_switch_provider(text, text, text, boolea
 
 -- Seed: today's defaults, global (see the header). A second run adds nothing and changes no row already there.
 INSERT INTO public.engine_providers (organization_id, role, provider, active, switched_at, switched_by, note) VALUES
-  (NULL, 'writer', 'deepseek', true, now(), '535', 'today''s writer (LLM_PROVIDER default)'),
+  (NULL, 'writer', 'deepseek', true, now(), '550', 'today''s writer (LLM_PROVIDER default)'),
   (NULL, 'writer', 'gemini', false, NULL, NULL, 'the writer''s second provider (R4, E-R3); not judged yet'),
-  (NULL, 'reader', 'deepseek', true, now(), '535', 'today''s readers; Gemini flash is their failover in the engine'),
+  (NULL, 'reader', 'deepseek', true, now(), '550', 'today''s readers; Gemini flash is their failover in the engine'),
   (NULL, 'reader', 'gemini', false, NULL, NULL, 'the readers'' failover today'),
-  (NULL, 'voice', 'elevenlabs', true, now(), '535', 'today''s voice')
+  (NULL, 'voice', 'elevenlabs', true, now(), '550', 'today''s voice')
 ON CONFLICT (organization_id, role, provider) DO NOTHING;
 
 COMMENT ON TABLE public.engine_providers IS

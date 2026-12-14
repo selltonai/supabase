@@ -1,5 +1,5 @@
--- D1-10 (536) contract: the dedup key on engine_actions and the inbound_events table. Runs after
--- tests/fixtures/engine-dedup-inbound-bootstrap.sql, 442, 444 and 536 (applied, rolled back, applied twice).
+-- D1-10 (551) contract: the dedup key on engine_actions and the inbound_events table. Runs after
+-- tests/fixtures/engine-dedup-inbound-bootstrap.sql, 442, 444 and 551 (applied, rolled back, applied twice).
 -- Disposable database only. Every check raises on failure; the rows it writes are rolled back at the end.
 BEGIN;
 

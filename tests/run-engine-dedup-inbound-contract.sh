@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
-# D1-10 (536) contract: the dedup key on engine_actions and inbound_events. A disposable local Postgres only; never
-# connects to any deployed environment. Applies 442 and 444 as they are, then 536, its rollback, and 536 twice.
+# D1-10 (551) contract: the dedup key on engine_actions and inbound_events. A disposable local Postgres only; never
+# connects to any deployed environment. Applies 442 and 444 as they are, then 551, its rollback, and 551 twice.
 #   PG_BIN=<dir with initdb, pg_ctl, psql> tests/run-engine-dedup-inbound-contract.sh
 # On a PC without Postgres: run it in the image as user postgres, the repo mounted read-only at /w:
 #   docker run --rm -u postgres --entrypoint bash -v "$PWD":/w:ro public.ecr.aws/supabase/postgres:15.8.1.100 \
@@ -19,11 +19,11 @@ M=migrations/next-release
 for sql in tests/fixtures/engine-dedup-inbound-bootstrap.sql \
            $M/442_engine-tables.sql \
            $M/444_engine-state-tables.sql \
-           $M/536_engine-dedup-key-and-inbound-events.sql \
-           $M/rollback/536_engine-dedup-key-and-inbound-events.rollback.sql \
+           $M/551_engine-dedup-key-and-inbound-events.sql \
+           $M/rollback/551_engine-dedup-key-and-inbound-events.rollback.sql \
            tests/engine-dedup-inbound-rollback-assert.sql \
-           $M/536_engine-dedup-key-and-inbound-events.sql \
-           $M/536_engine-dedup-key-and-inbound-events.sql; do
+           $M/551_engine-dedup-key-and-inbound-events.sql \
+           $M/551_engine-dedup-key-and-inbound-events.sql; do
   echo "Applying $sql"
   # One transaction per file, as the migration runner applies them (SET LOCAL needs it).
   run -1 -f "$sql" | { grep -E "^D1-1[03]" || true; }

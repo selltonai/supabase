@@ -1,5 +1,5 @@
--- D1-13 (537): what the old product reads and writes on public.tasks is unchanged. Run after 537, after its rollback
--- and after 537 again, against the snapshot tests/fixtures/tasks-extended-bootstrap.sql keeps in schema d1_13.
+-- D1-13 (552): what the old product reads and writes on public.tasks is unchanged. Run after 552, after its rollback
+-- and after 552 again, against the snapshot tests/fixtures/tasks-extended-bootstrap.sql keeps in schema d1_13.
 -- Disposable database only. Every check raises on failure.
 DO $$
 DECLARE
@@ -26,7 +26,7 @@ BEGIN
      AND c.ordinal_position <= (SELECT max(ordinal_position) FROM d1_13.columns);
   IF n <> 0 THEN RAISE EXCEPTION '% new tasks columns sit between the existing ones', n; END IF;
 
-  -- Every existing constraint: same definition, same validation; the only new ones are 537's two checks.
+  -- Every existing constraint: same definition, same validation; the only new ones are 552's two checks.
   SELECT string_agg(s.conname, ', ') INTO diff
     FROM d1_13.constraints s
     LEFT JOIN pg_constraint c ON c.conrelid = 'public.tasks'::regclass AND c.conname = s.conname
@@ -37,7 +37,7 @@ BEGIN
      AND conname NOT IN ('tasks_source_check', 'tasks_prepared_check');
   IF diff IS NOT NULL THEN RAISE EXCEPTION 'unexpected new tasks constraints: %', diff; END IF;
 
-  -- Triggers, indexes and grants: exactly as before (537 adds none, so no write and no lock it brings later).
+  -- Triggers, indexes and grants: exactly as before (552 adds none, so no write and no lock it brings later).
   SELECT count(*) INTO n FROM (
     (SELECT tgname::text, pg_get_triggerdef(oid), tgenabled FROM pg_trigger WHERE tgrelid = 'public.tasks'::regclass AND NOT tgisinternal
      EXCEPT SELECT tgname, def, tgenabled FROM d1_13.triggers)

@@ -1,5 +1,5 @@
--- Migration 533's contract (lane E's asks: the atomic add for engine_limits, and the play lock). Run by
--- tests/run-engine-limits-add-and-play-lock-contract.sh on a disposable database, after 444 and 533 applied twice.
+-- Migration 548's contract (lane E's asks: the atomic add for engine_limits, and the play lock). Run by
+-- tests/run-engine-limits-add-and-play-lock-contract.sh on a disposable database, after 444 and 548 applied twice.
 -- Each block is its own transaction and runs as the engine does: SET ROLE service_role (the key PostgREST is called with).
 CREATE OR REPLACE FUNCTION contract_fixture.check(ok boolean, what text) RETURNS void
 LANGUAGE plpgsql AS $$

@@ -1,7 +1,7 @@
--- D1-13 contract bootstrap (537): public.tasks as it stands on stage and production, from the schema files:
+-- D1-13 contract bootstrap (552): public.tasks as it stands on stage and production, from the schema files:
 -- full_schema.sql's table, constraints, grants and triggers, plus assigned_to_user_id and its sync trigger (246),
 -- priority_rank's trigger (185) and deal_id (352). Neighbouring tables are keys only. Old-product rows are written
--- before 537, and a snapshot of everything 537 must not change is kept in schema d1_13. Disposable database only.
+-- before 552, and a snapshot of everything 552 must not change is kept in schema d1_13. Disposable database only.
 DO $$ BEGIN
   IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'service_role') THEN CREATE ROLE service_role BYPASSRLS; END IF;
   IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'anon') THEN CREATE ROLE anon; END IF;
@@ -112,7 +112,7 @@ VALUES ('org_a', 'owner', 'Meet Ana', 'meeting', 'aaaaaaaa-0000-0000-0000-000000
         '{"snoozed_at": "2026-12-01T10:00:00Z"}');
 INSERT INTO public.tasks (organization_id, title, task_type, status) VALUES ('org_b', 'Verify company', 'company_verification', 'completed');
 
--- The snapshot 537 is checked against: storage, every column, constraint, trigger, index and grant as they were.
+-- The snapshot 552 is checked against: storage, every column, constraint, trigger, index and grant as they were.
 CREATE SCHEMA d1_13;
 CREATE TABLE d1_13.storage AS SELECT relfilenode FROM pg_class WHERE oid = 'public.tasks'::regclass;
 CREATE TABLE d1_13.columns AS

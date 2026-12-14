@@ -1,4 +1,4 @@
--- D1-10 contract bootstrap (536): only what 442, 444 and 536 touch. Disposable database only.
+-- D1-10 contract bootstrap (551): only what 442, 444 and 551 touch. Disposable database only.
 DO $$ BEGIN
   -- Supabase's service_role bypasses RLS; the contract calls as it.
   IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'service_role') THEN CREATE ROLE service_role BYPASSRLS; END IF;
@@ -11,7 +11,7 @@ ALTER DEFAULT PRIVILEGES IN SCHEMA public GRANT ALL ON TABLES TO anon, authentic
 ALTER DEFAULT PRIVILEGES IN SCHEMA public GRANT ALL ON FUNCTIONS TO anon, authenticated, service_role;
 GRANT USAGE ON SCHEMA public TO anon, authenticated, service_role;
 
--- The three tables 442 and 536 point at, keys only.
+-- The three tables 442 and 551 point at, keys only.
 CREATE TABLE public.organization (id text PRIMARY KEY);
 INSERT INTO public.organization VALUES ('org_a'), ('org_b'), ('org_gone');
 

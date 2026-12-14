@@ -1,5 +1,6 @@
 -- ============================================================
--- Migration: 536_engine-dedup-key-and-inbound-events (stage: next-release/536)
+-- Migration: 551_engine-dedup-key-and-inbound-events (stage: next-release/551)
+-- Renumbered: 536 to 551 on 2026-12-14 (stage took 533 to 547 for the CRM, LinkedIn and outreach work).
 -- Date:      2026-12-04
 -- Status:    Lane D (card D1-10) for Zoran's review. Not applied anywhere.
 -- Purpose:   1. engine_actions.dedup_key unique: made sure of (442 already declares it UNIQUE; this adds the constraint
@@ -21,7 +22,7 @@
 --            Nothing writes inbound_events until E-R1 ships, so applying this file changes no behaviour.
 --            Service role only: RLS on with no policies, no privileges for anon or authenticated (as 444).
 -- Depends:   442 (engine_actions), 444 (engine_set_updated_at), public.organization, public.campaigns, public.contacts.
--- Rollback:  rollback/536_engine-dedup-key-and-inbound-events.rollback.sql
+-- Rollback:  rollback/551_engine-dedup-key-and-inbound-events.rollback.sql
 -- Re-apply:  idempotent (IF NOT EXISTS, a guarded DO block, DROP TRIGGER IF EXISTS); a second run changes nothing.
 -- ============================================================
 
@@ -33,10 +34,10 @@ SET LOCAL lock_timeout = '10s';
 DO $$
 BEGIN
   IF to_regclass('public.engine_actions') IS NULL THEN
-    RAISE EXCEPTION '536 needs public.engine_actions (442): apply 442 first';
+    RAISE EXCEPTION '551 needs public.engine_actions (442): apply 442 first';
   END IF;
   IF to_regprocedure('public.engine_set_updated_at()') IS NULL THEN
-    RAISE EXCEPTION '536 needs public.engine_set_updated_at() (444): apply 444 first';
+    RAISE EXCEPTION '551 needs public.engine_set_updated_at() (444): apply 444 first';
   END IF;
   IF NOT EXISTS (
     SELECT 1 FROM pg_index i

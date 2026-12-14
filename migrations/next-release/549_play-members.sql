@@ -1,5 +1,6 @@
 -- ============================================================
--- Migration: 534_play-members (stage: next-release/534)
+-- Migration: 549_play-members (stage: next-release/549)
+-- Renumbered: 534 to 549 on 2026-12-14 (stage took 533 to 547 for the CRM, LinkedIn and outreach work).
 -- Date:      2026-12-04
 -- Status:    D1-8 (lane D1, Zoran), for lane E's E-M2. Not applied anywhere.
 -- Purpose:   A play's memberships as rows, beside the JSON lists they replace:
@@ -29,7 +30,7 @@
 --            the view is security_invoker, so it never reads more than its caller may.
 --            Contract test: tests/play-members-contract.sql (tests/run-play-members-contract.sh).
 -- Depends:   public.organization, public.campaigns; 444 (public.engine_set_updated_at()).
--- Rollback:  rollback/534_play-members.rollback.sql
+-- Rollback:  rollback/549_play-members.rollback.sql
 -- Re-apply:  idempotent (IF NOT EXISTS, OR REPLACE, DROP TRIGGER IF EXISTS); a second run changes nothing.
 -- ============================================================
 

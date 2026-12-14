@@ -1,4 +1,4 @@
--- Reverses 533. engine_limits and its rows stay (444's). Lossy only for engine_play_leases: the holds in force are
+-- Reverses 548. engine_limits and its rows stay (444's). Lossy only for engine_play_leases: the holds in force are
 -- dropped, so ship the engine that no longer calls these functions first (it would fail to take a play), or roll back
 -- while the API runs one process. Re-runnable.
 SET LOCAL lock_timeout = '10s';

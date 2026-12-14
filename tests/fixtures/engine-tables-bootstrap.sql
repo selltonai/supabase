@@ -1,4 +1,4 @@
--- D1-8 / D1-12 contract bootstrap: only what the engine's migrations 442, 443 and 444 need (and 534, 535 on top).
+-- D1-8 / D1-12 contract bootstrap: only what the engine's migrations 442, 443 and 444 need (and 549, 550 on top).
 -- Disposable database only.
 DO $$ BEGIN
   IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'service_role') THEN CREATE ROLE service_role BYPASSRLS; END IF;

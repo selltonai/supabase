@@ -1,5 +1,6 @@
 -- ============================================================
--- Migration: 533_engine-limits-add-and-play-lock (stage: next-release/533; renumber at promotion if 533 is taken)
+-- Migration: 548_engine-limits-add-and-play-lock (stage: next-release/548; renumber at promotion if 548 is taken)
+-- Renumbered: 533 to 548 on 2026-12-14 (stage took 533 to 547 for the CRM, LinkedIn and outreach work).
 -- Date:      2026-12-04
 -- Card:      D1-6, lane E's asks (board/inbox/D1: 2026-11-27 E-ASK engine-limits atomic add; 2026-11-26 E-INFO
 --            play-lock function). Feeds E-M1 (the spend rows, GAP-1047 / B-1060; the play lock, R2).
@@ -28,7 +29,7 @@
 --            authenticated get no privileges (as 444). SECURITY INVOKER: the functions run with the service role's
 --            own rights on 444's tables.
 -- Depends:   444 (engine_limits, engine_set_updated_at), public.organization.
--- Rollback:  rollback/533_engine-limits-add-and-play-lock.rollback.sql
+-- Rollback:  rollback/548_engine-limits-add-and-play-lock.rollback.sql
 -- Re-apply:  idempotent (IF NOT EXISTS, OR REPLACE, DROP TRIGGER IF EXISTS); a second run changes nothing.
 -- Test:      tests/run-engine-limits-add-and-play-lock-contract.sh (disposable local Postgres only).
 -- ============================================================
@@ -78,7 +79,7 @@ END;
 $$;
 
 COMMENT ON FUNCTION public.engine_limits_add(text, text, text, text, jsonb) IS
-  '533: adds p_counts to an engine_limits month or day row key by key in one statement (makes the row when none), and answers the row''s counts after the add. Service role only.';
+  '548: adds p_counts to an engine_limits month or day row key by key in one statement (makes the row when none), and answers the row''s counts after the add. Service role only.';
 
 -- ---- 2. engine_play_leases and the lock functions -------------------------------------------------------------
 -- One row a play while it is held. holder: the caller's token for one hold (a new random id each time the engine
@@ -102,7 +103,7 @@ GRANT ALL ON TABLE public.engine_play_leases TO service_role;
 ALTER TABLE public.engine_play_leases ENABLE ROW LEVEL SECURITY;  -- no policies, on purpose (as 444)
 
 COMMENT ON TABLE public.engine_play_leases IS
-  '533: who holds a play (one engine request at a time, across processes) and until when. Written only by engine_play_lock and engine_play_unlock. Service role only.';
+  '548: who holds a play (one engine request at a time, across processes) and until when. Written only by engine_play_lock and engine_play_unlock. Service role only.';
 
 -- true: the caller holds the play until now() + p_seconds (taken, or renewed when p_holder already held it).
 -- false: another holder's lease has not run out; try again later. It never waits for a holder, only for another
@@ -154,9 +155,9 @@ AS $$
 $$;
 
 COMMENT ON FUNCTION public.engine_play_lock(text, text, text, integer) IS
-  '533: takes or renews the hold on a play for p_seconds (1..900, default 60); false while another holder''s lease runs. Service role only.';
+  '548: takes or renews the hold on a play for p_seconds (1..900, default 60); false while another holder''s lease runs. Service role only.';
 COMMENT ON FUNCTION public.engine_play_unlock(text, text, text) IS
-  '533: releases the caller''s hold on a play; false when it held none. Service role only.';
+  '548: releases the caller''s hold on a play; false when it held none. Service role only.';
 
 -- Access: the service role only (as 444).
 REVOKE ALL ON FUNCTION public.engine_limits_add(text, text, text, text, jsonb) FROM PUBLIC, anon, authenticated;

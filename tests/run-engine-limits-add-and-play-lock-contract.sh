@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
-# Migration 533: a disposable local Postgres only; never connects to any deployed environment.
-# Applies the bootstrap and the real 444, then 533 twice (it must be re-runnable), its contract, many sessions at once
-# (the race lane E saw: no count lost, one holder a play), the rollback against the schema before 533, then 533 again.
+# Migration 548: a disposable local Postgres only; never connects to any deployed environment.
+# Applies the bootstrap and the real 444, then 548 twice (it must be re-runnable), its contract, many sessions at once
+# (the race lane E saw: no count lost, one holder a play), the rollback against the schema before 548, then 548 again.
 # PG_BIN, PG_TEST_PORT and PG_TEST_DIR may be set, as in run-payment-lock-contract.sh. Without a local Postgres, run it
 # in the public.ecr.aws/supabase/postgres image as the postgres user with PG_BIN=$(dirname $(command -v postgres)).
 set -euo pipefail
@@ -31,14 +31,14 @@ runq() {  # a migration: its verify query's rows are not shown
   echo "Checking $1"
   psql_ --single-transaction -f "$1" >/dev/null
 }
-M533=migrations/next-release/533_engine-limits-add-and-play-lock.sql
-R533=migrations/next-release/rollback/533_engine-limits-add-and-play-lock.rollback.sql
+M548=migrations/next-release/548_engine-limits-add-and-play-lock.sql
+R548=migrations/next-release/rollback/548_engine-limits-add-and-play-lock.rollback.sql
 
 run tests/fixtures/engine-limits-add-and-play-lock-bootstrap.sql
 runq migrations/next-release/444_engine-state-tables.sql
 psql_ -c 'CREATE TABLE contract_fixture.schema_before AS SELECT * FROM contract_fixture.schema_items'
-runq "$M533"
-runq "$M533"
+runq "$M548"
+runq "$M548"
 echo 'Checking tests/engine-limits-add-and-play-lock-contract.sql'
 psql_ -At -f tests/engine-limits-add-and-play-lock-contract.sql
 
@@ -82,7 +82,7 @@ psql_ -At -c 'SET ROLE service_role' -c "SELECT public.engine_play_lock('org_rac
 wait "$pid"
 grep -q '^t$' "$data/slow.a" && grep -q '^f$' "$data/slow.b" || { echo "a: $(cat "$data/slow.a") b: $(cat "$data/slow.b")"; exit 1; }
 
-run "$R533"
+run "$R548"
 psql_ <<'SQL'
 DO $$
 DECLARE extra text; missing text;
@@ -98,9 +98,9 @@ SQL
 test "$(psql_ -At -c "SELECT count(*) FROM public.engine_limits WHERE organization_id = 'org_race'" | tr -d '\r')" = 1 \
   || { echo 'the rollback took engine_limits rows'; exit 1; }
 echo 'Checking the rollback: passed (444 and its rows as they were)'
-run "$R533"
-runq "$M533"
-runq "$M533"
+run "$R548"
+runq "$M548"
+runq "$M548"
 psql_ -At -c 'SET ROLE service_role' \
   -c "SELECT public.engine_limits_add('org_race', '', 'month', '2026-12', '{\"llm_in\": 1}')->>'llm_in'" \
   -c "SELECT public.engine_play_lock('org_race', 'play_race', 'again', 60)"

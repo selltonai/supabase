@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
-# D1-12 (migration 535): a disposable Docker Postgres only; never connects to any deployed environment.
-# Applies the engine bootstrap, 442, 443 and 444 (what 535 stands on), then 535 twice (it must be re-runnable), its
-# contract, the rollback against the schema before 535, then 535 again and the contract again.
+# D1-12 (migration 550): a disposable Docker Postgres only; never connects to any deployed environment.
+# Applies the engine bootstrap, 442, 443 and 444 (what 550 stands on), then 550 twice (it must be re-runnable), its
+# contract, the rollback against the schema before 550, then 550 again and the contract again.
 # Each file runs as stage's runner runs it: one transaction, as supabase_admin. IMAGE may be set (stage runs supabase/postgres 15.8; the engine pg suite uses 17.6).
 set -euo pipefail
 cd "$(dirname "$0")/.."
@@ -24,13 +24,13 @@ run migrations/next-release/442_engine-tables.sql
 run migrations/next-release/443_workspace-switch.sql
 run migrations/next-release/444_engine-state-tables.sql
 psql_ -c 'CREATE TABLE contract_fixture.schema_before AS SELECT * FROM contract_fixture.schema_items'
-run migrations/next-release/535_engine-providers.sql
-run migrations/next-release/535_engine-providers.sql
+run migrations/next-release/550_engine-providers.sql
+run migrations/next-release/550_engine-providers.sql
 echo 'Checking tests/engine-providers-contract.sql'
 psql_ < tests/engine-providers-contract.sql
 
-run migrations/next-release/rollback/535_engine-providers.rollback.sql
-run migrations/next-release/rollback/535_engine-providers.rollback.sql
+run migrations/next-release/rollback/550_engine-providers.rollback.sql
+run migrations/next-release/rollback/550_engine-providers.rollback.sql
 psql_ <<'SQL'
 DO $$
 DECLARE extra text; missing text;
@@ -43,9 +43,9 @@ BEGIN
   IF missing IS NOT NULL THEN RAISE EXCEPTION 'the rollback removed: %', missing; END IF;
 END $$;
 SQL
-echo 'Checking the rollback: the schema is as before 535'
+echo 'Checking the rollback: the schema is as before 550'
 
-run migrations/next-release/535_engine-providers.sql
+run migrations/next-release/550_engine-providers.sql
 echo 'Checking tests/engine-providers-contract.sql after the re-apply'
 psql_ < tests/engine-providers-contract.sql
-echo 'engine_providers contract (535) passed.'
+echo 'engine_providers contract (550) passed.'

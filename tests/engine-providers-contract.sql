@@ -1,5 +1,5 @@
--- D1-12: migration 535's contract (engine_providers and engine_switch_provider). Run by
--- tests/run-engine-providers-contract.sh on a disposable database, after 442, 443, 444 and 535 twice (idempotency).
+-- D1-12: migration 550's contract (engine_providers and engine_switch_provider). Run by
+-- tests/run-engine-providers-contract.sh on a disposable database, after 442, 443, 444 and 550 twice (idempotency).
 -- Lane E (E-R3) builds against what this file holds: the columns, the keys, the seed, the switch, the grants.
 
 -- ---- 1. Shape --------------------------------------------------------------------------------------------------
@@ -194,4 +194,4 @@ DO $$ BEGIN
 END $$;
 RESET ROLE;
 
-SELECT 'engine_providers contract (535) passed' AS result;
+SELECT 'engine_providers contract (550) passed' AS result;

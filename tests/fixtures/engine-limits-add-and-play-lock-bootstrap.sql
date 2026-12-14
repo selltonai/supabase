@@ -1,5 +1,5 @@
--- Migration 533's contract bootstrap: the roles as Supabase has them and the one table 444 references
--- (public.organization). The runner then applies the real 444 and 533 on top. Disposable database only.
+-- Migration 548's contract bootstrap: the roles as Supabase has them and the one table 444 references
+-- (public.organization). The runner then applies the real 444 and 548 on top. Disposable database only.
 DO $$ BEGIN
   -- service_role bypasses RLS on Supabase; 444's tables have RLS on with no policies.
   IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'service_role') THEN CREATE ROLE service_role BYPASSRLS; END IF;
