@@ -28,6 +28,9 @@ and goes at major 2.
 - **`GET /next`, its actions, `GET /dashboard`** with the `Task`, `Tile`, `Next`, `Dashboard` shapes (section 3.6),
   not served yet: lane E builds them in E-T1, lane W builds W2-3 and W2-4 on a mock of them. Section 8 keeps only what
   is still proposed.
+- **The list view** (E-LV1, E-LV1b; lane E's ASKs of 2026-12-10; added 2026-12-14, read against `b2c42294`): `GET
+  /lists/{list_id}`, its export, Keep, Drop, Find people and Add to a play, served behind `ENGINE_LIST_VIEW` (off);
+  the `List`, `ListRow`, `ListAction` and `ListAdded` shapes and their codes (section 3.7). W1-5 builds on them.
 - Also found at `5db7c96` and fixed: the wait kind `grow`; the `voice_unavailable` (503) and `note_not_found` (404) codes.
 
 **Version 1.2 (2026-11-16, D1-4), additive over 1.0.** Everything marked **new 1.2** is what the engine already
@@ -92,6 +95,10 @@ asks the person to give support (`main.py:221`; the 500 also carries it as `requ
 | `POST /next/{id}/done`, `/dismiss`, `/accept` **new 1.3, not served yet** | | `Task` | a second call answers the same; `accept` turns a proposal into a task, `dismiss` drops it (the engine keeps the proposal's own reason, spec 7.9); either on a task that isn't a proposal: 409 `not_a_proposal` |
 | `POST /next/bulk` **new 1.3, not served yet** | `{ids: [string], action: snooze \| done, until?}` (max 100) | `{changed: int}` | several at once ("snooze everything to Monday") |
 | `GET /dashboard` **new 1.3, not served yet** | | `Dashboard` | ETag; the dashboard's rows 1 and 2 in one call (A13, W2-4), no model call (section 3.6) |
+| `GET /lists/{list_id}?status=&offset=0&limit=200` **new 1.3** | | `List` | a play's companies as rows; the list id is the play's id (section 3.7; `api/lists.py:85`) |
+| `GET /lists/{list_id}/export?status=` **new 1.3** | | CSV | `text/csv; charset=utf-8`, an attachment (section 3.7; `api/lists.py:98`) |
+| `POST /lists/{list_id}/keep`, `/drop`, `/find_people` **new 1.3** | `{company_ids: [string]}` (1 to 1,000) | `ListAction` | a turn of the play itself (section 3.7; `api/lists.py:177`) |
+| `POST /lists/{list_id}/add_to_play` **new 1.3** | `{company_ids: [string], play_id: string}` | `ListAdded` | the companies offered in another play (section 3.7; `api/lists.py:195`) |
 | `PATCH /plays/{id}/settings` **new 1.2** | `PlaySettingsIn {autonomous?: bool \| null, followups?: {on?: bool, count?: int, approved?: cancel \| send}}` (unknown keys refused) | `PlayReply` (with `settings`) | the play's own Autonomous and follow-ups (S450); `autonomous: null` follows the user's switch; a key left out is unchanged; follow-ups switched off while approved ones wait answer 409 `approved_waiting` until `approved` says cancel or send (S451). `angles` stays off (B-1029) until a later version names it |
 | `GET /plays/overview` **new 1.2** | | `Overview` | the week and every play's numbers in one call (S229) |
 | `GET /stats` **new 1.2** | | `WeekStats` | the week's line |
@@ -127,6 +134,10 @@ not served yet), `confirm_above_50` (409), `autonomous_after_five_approved` (409
 `no_active_org` (409) as on onboarding. **New 1.3, the Next codes** (section 3.6, not served yet): `task_not_found` (404),
 `not_a_proposal` (409), `bad_until` (422). A body the route's model refuses (an unknown key where unknown keys are
 refused, a wrong type) is FastAPI's own 422, whose `detail` is a list, not a code: a door shows the generic error.
+
+**New 1.3, the list view's codes** (section 3.7): `not_found` (404, every list route while `ENGINE_LIST_VIEW` is off),
+`list_not_found` (404), `play_not_found` (404), `no_companies` (422), `not_at_step` (409), `same_play` (409),
+`play_canceled` (409), `plays_unavailable` (503).
 
 **New 1.3, `database_unavailable` says when to try again** (E-R2b; not served yet, lane E builds it): the 503's body is
 `{detail: "database_unavailable", line, retry_after_seconds: 30}` with the header `Retry-After: 30` (today: `{detail,
@@ -487,6 +498,73 @@ Rendering rules added: a `Task.prepared` of unknown kind renders as "Open"; a co
 never reorders groups, tasks, tiles or counts. The team view (`view=team`), assignment and the dashboard's rows 3 and 4
 are not in 1.3 (section 8).
 
+### 3.7 New 1.3: the list view (E-LV1, E-LV1b; spec A4, A9; `api/lists.py`, `plays/list_view.py`, `plays/list_actions.py`)
+
+Served by the engine at `b2c42294` behind `ENGINE_LIST_VIEW` (off; every route below is 404 `not_found` while it is
+off). A list is a play's companies: `list_id` is the play's id (spec A9, "every play's list"), and the 1.1 `list`
+card's `list_id` is that id. A play that isn't the caller's, or is deleted, is 404 `list_not_found`.
+
+```
+List {                                   # GET /lists/{list_id} (api/lists.py:85)
+  list_id: string
+  name: string                           # the play's name
+  total: int                             # every company of the list
+  count: int                             # the companies the status filter keeps
+  running: bool                          # Brain is still looking for the play
+  by_status: {offered, kept, dropped, written, replied, stopped: int}
+  status_labels: {offered, kept, dropped, written, replied, stopped: string}   # in the app's language (en, de)
+  offset: int                            # query, 0 or more; default 0
+  limit: int                             # query, 1 to 1000; default 200
+  rows: [ListRow]                        # the filtered rows from offset, at most limit
+}
+ListRow {
+  company_id: string
+  name: string
+  domain: string | null
+  line: string | null                    # what it does, Brain's line from when the play found it
+  size: int | null                       # employees
+  country: string | null
+  people_found: int
+  status: offered | kept | dropped | written | replied | stopped
+  fit: number | null                     # null until the play keeps a fit (the engine's GAP-1061)
+}
+ListAction = List & {                    # POST /lists/{list_id}/keep | drop | find_people (api/lists.py:164)
+  said: [string]                         # what the play said in its chat this turn, in the app's language
+  asked: string | null                   # the play's question now, or null
+}                                        # the List part is the first page, unfiltered (offset 0, limit 200)
+ListAdded {                              # POST /lists/{list_id}/add_to_play (api/lists.py:195)
+  play_id: string                        # the play the companies went to
+  added: int
+  already: int                           # already in that play, not added again
+  said: [string]
+  asked: string | null
+}
+```
+
+- **The filter:** `status` is one of the six; anything else is FastAPI's 422. `offset` and `limit` page the filtered
+  rows.
+- **Export** (`api/lists.py:98`, `plays/list_view.py:95`): `text/csv; charset=utf-8`, `Content-Disposition: attachment;
+  filename="list-<list_id>.csv"` (characters other than letters, digits, `_` and `-` become `_`, 80 at most). Columns
+  `company,domain,line,size,country,people_found,status`; a cell starting with `=`, `+`, `-`, `@`, a tab or a carriage
+  return gets a leading `'`, so a spreadsheet never runs it. Same `status` filter, no paging.
+- **The actions' body:** `{company_ids}`, 1 to 1,000; duplicates count once, ids not in the list are left out, and
+  none left is 422 `no_companies`. Each action is a turn of the play, exactly as the chat's taps:
+  - at "Keep these?": Keep and Find people are the keep's yes with the other offered companies tapped off (people are
+    then found there, metered as the chat's); Drop is the keep's tap-off;
+  - at the people and the drafts: Drop taps off the people or drafts at those companies;
+  - on a running play: Drop asks first in the chat (`asked` is "Stop writing to the 12 people at these 5
+    companies?"), and the list is unchanged until the person's yes in the chat; Keep and Find people are 409
+    `not_at_step`;
+  - 409 `not_at_step` too while the play's own question is open, or wherever the play can't take the action.
+  - a selection the step has nothing to act on (Drop at the drafts where none of those companies has a draft) is a
+    200 with `said: []` and `asked: null`; nothing changes (`plays/list_actions.py:60`).
+- **Add to a play:** the companies join the other play's offer at its keep, or are offered as its new companies on a
+  running play with nothing open and nothing offered yet ("Keep them?"; `plays/list_actions.py:85`); nothing is
+  looked for before the person's yes. 404 `play_not_found` (not the caller's,
+  or gone), 409 `same_play`, 409 `play_canceled`, 409 `not_at_step`, 422 `no_companies`.
+- **503 `plays_unavailable`** when a store or the engine can't be reached, as on the play routes.
+- No model call for the GET and the export; an action costs what the same turn costs in the chat.
+
 ## 4. Cards (by `card.kind`)
 
 Existing: `company`, `person`, `draft`, `followup_draft`, `reply_draft`, `readback`, `signal`, `offer`, `wait`, `roles`, `connect_mailbox`, `add_card`, `raise_cap`, `reminder`, `missed`, `start`, `one_reminder`, `sent`. Each card's fields are the engine's today (`checked` with `line` and `sources_line` on the three draft cards; `photo_url`, `mobile`, `mobile_status` on a person; `event` on a signal; `employees`, `match_reason`, `logo` on a company).
@@ -539,7 +617,7 @@ The door never reads tables. The engine's stores are the contract between E and 
 | 1.0 | 2026-10-24 | today's `PlayReply` and routes fixed as the contract |
 | 1.1 | with migration step 6 | `list` card and alternative; `people[]` and `files[]` on input; language from settings; `/cards` folded into `input` |
 | 1.2 | 2026-11-16 (D1-4) | what the engine serves at `e64fea74`, fixed: the `PlayReply` fields `event`, `understood`, `delete`, `undo`, `signals`, `target_count`, `stopped_because`, `stopped_at`, `settings`; `refs.decided`; the card kinds `reply`, `add_link`, `called`, `cards`, `edit`, `skip_followup`, `attach`, `suggestion`; the card keys `close`, `fact`, `left_out`; `PATCH /plays/{id}/settings`; the play's `Stats` with `conversion.replies_by_kind`; `/plays/overview`, `/stats`; the onboarding routes and the sample; the mailbox routes; `/conversations` as built. All additive |
-| 1.3 | 2026-12-04 (D1-11) | read against `5db7c96`: the settings' shapes and routes (`Settings`, `SettingsIn`, `AwayIn`, `Learned`; `PUT`/`DELETE /settings/away`, `GET`/`DELETE /settings/learned`) and their codes; `limits` in `Settings` and the 422 `until_too_far` (not served yet, lane E); `too_large` as the 413 (`too_big` accepted to major 2); the codes `plays_unavailable`, `too_late`; a `say` sends its `text` (`words` accepted to major 2); the alternatives `one_reminder`, `open_play`; the `text` card; `status` without `done` (accepted to major 2); a POST's `after` and lines; `retry_after_seconds: null` at 10 seconds; the wait kind `grow`; the headers in and out; `retry_after_seconds` 30 and `Retry-After` on `database_unavailable` (not served yet, E-R2b); `/next`, its actions, `/dashboard` and the `Next`, `Task`, `TaskAction`, `Dashboard`, `Tile` shapes (not served yet, E-T1). All additive |
+| 1.3 | 2026-12-04 (D1-11) | read against `5db7c96`: the settings' shapes and routes (`Settings`, `SettingsIn`, `AwayIn`, `Learned`; `PUT`/`DELETE /settings/away`, `GET`/`DELETE /settings/learned`) and their codes; `limits` in `Settings` and the 422 `until_too_far` (not served yet, lane E); `too_large` as the 413 (`too_big` accepted to major 2); the codes `plays_unavailable`, `too_late`; a `say` sends its `text` (`words` accepted to major 2); the alternatives `one_reminder`, `open_play`; the `text` card; `status` without `done` (accepted to major 2); a POST's `after` and lines; `retry_after_seconds: null` at 10 seconds; the wait kind `grow`; the headers in and out; `retry_after_seconds` 30 and `Retry-After` on `database_unavailable` (not served yet, E-R2b); `/next`, its actions, `/dashboard` and the `Next`, `Task`, `TaskAction`, `Dashboard`, `Tile` shapes (not served yet, E-T1). All additive; 2026-12-14: the list view's routes, shapes and codes, read against `b2c42294` (section 3.7) |
 | 1.4 | wave 2 (D1-22) | was "1.3" until 2026-12-04: the interpretation card's chips, the autonomy scope (with "yours to send" as the fourth sending answer, and the draft's "yours to send" state on the play), the per-member language field, the interviewer card, the takeover question kind, the batch digest line (spec 7.6.10) |
 | 1.5 | wave 3 (D1-26) | was "1.4": the LinkedIn cards, the network list card, the extension's shapes |
 
