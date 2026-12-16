@@ -204,3 +204,4 @@ migrations/next-release/551_engine-dedup-key-and-inbound-events.sql
 migrations/next-release/552_tasks-extended-for-the-engine.sql
 migrations/next-release/553_crm-undo-keeps-emailed-contacts.sql
 migrations/next-release/554_billing-records-survive-workspace-delete.sql
+migrations/next-release/555_backoffice-cs-agent-counts-from-tasks.sql
