@@ -1,5 +1,5 @@
 -- ============================================================
--- Migration: 560_email-reply-intake (stage: next-release/560; renumber at promotion if 560 is taken)
+-- Migration: 563_email-reply-intake (stage: next-release/563; renumber at promotion if 563 is taken)
 -- Date:      2026-12-17
 -- Purpose:   Reply lane 5 (PLAN_REPLY_HANDLING_FIXES_2026_12_10.md, decisions 11 and 13, confirmed by Borce).
 --            A durable intake for inbound email replies. Modal stores the reply (POST /webhook/incoming-emails)
@@ -12,7 +12,7 @@
 -- Projects:  selltonai-database/supabase (owner); selltonai-modal (sellton_api/services/reply_intake.py) is the
 --            only reader and writer. A missing table never loses a reply: Modal then reads the reply at once, as before.
 -- Contract:  Additive. No existing table, column, function or row changes. Safe to run twice.
--- Rollback:  rollback/560_email-reply-intake.rollback.sql
+-- Rollback:  rollback/563_email-reply-intake.rollback.sql
 -- ============================================================
 
 CREATE TABLE IF NOT EXISTS public.email_reply_intake (
@@ -50,7 +50,7 @@ CREATE INDEX IF NOT EXISTS idx_email_reply_intake_person
   ON public.email_reply_intake (organization_id, contact_key) WHERE state IN ('received', 'reading');
 
 COMMENT ON TABLE public.email_reply_intake IS
-  '560 (reply lane 5): durable intake of inbound email replies. Stored before they are read; a worker reads one row under a lease; a sweeper puts expired rows back (3 tries, then failed). Key: workspace + RFC Message-ID, so a repeat is read once.';
+  '563 (reply lane 5): durable intake of inbound email replies. Stored before they are read; a worker reads one row under a lease; a sweeper puts expired rows back (3 tries, then failed). Key: workspace + RFC Message-ID, so a repeat is read once.';
 
 ALTER TABLE public.email_reply_intake ENABLE ROW LEVEL SECURITY;
 REVOKE ALL ON TABLE public.email_reply_intake FROM anon, authenticated;
@@ -198,11 +198,11 @@ END;
 $$;
 
 COMMENT ON FUNCTION public.email_reply_intake_put(TEXT, TEXT, TEXT, TEXT, TEXT, TEXT, TEXT, TIMESTAMPTZ, JSONB) IS
-  '560 (reply lane 5): store one inbound reply; {id, state, stored, repeat, reopened}. A failed row is read again on a repeat.';
+  '563 (reply lane 5): store one inbound reply; {id, state, stored, repeat, reopened}. A failed row is read again on a repeat.';
 COMMENT ON FUNCTION public.email_reply_intake_claim(TEXT, INTEGER, INTEGER) IS
-  '560 (reply lane 5): claim the oldest open reply of a person with no read going; sets reading, a lease and one more try.';
+  '563 (reply lane 5): claim the oldest open reply of a person with no read going; sets reading, a lease and one more try.';
 COMMENT ON FUNCTION public.email_reply_intake_sweep(INTEGER) IS
-  '560 (reply lane 5): expired leases back to received, or failed when no tries are left; counts of waiting and old rows.';
+  '563 (reply lane 5): expired leases back to received, or failed when no tries are left; counts of waiting and old rows.';
 
 REVOKE ALL ON FUNCTION public.email_reply_intake_put(TEXT, TEXT, TEXT, TEXT, TEXT, TEXT, TEXT, TIMESTAMPTZ, JSONB) FROM PUBLIC, anon, authenticated;
 REVOKE ALL ON FUNCTION public.email_reply_intake_claim(TEXT, INTEGER, INTEGER) FROM PUBLIC, anon, authenticated;

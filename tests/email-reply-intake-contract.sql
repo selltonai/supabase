@@ -1,8 +1,8 @@
 \set ON_ERROR_STOP on
 -- Run against an isolated PostgreSQL test database containing public.organization.
 BEGIN;
-\ir ../migrations/next-release/560_email-reply-intake.sql
-\ir ../migrations/next-release/560_email-reply-intake.sql
+\ir ../migrations/next-release/563_email-reply-intake.sql
+\ir ../migrations/next-release/563_email-reply-intake.sql
 
 INSERT INTO public.organization (id) VALUES ('org_intake_test') ON CONFLICT DO NOTHING;
 
@@ -57,7 +57,7 @@ BEGIN
   END IF;
 END $$;
 
-\ir ../migrations/next-release/rollback/560_email-reply-intake.rollback.sql
+\ir ../migrations/next-release/rollback/563_email-reply-intake.rollback.sql
 DO $$
 BEGIN
   IF EXISTS (SELECT 1 FROM information_schema.tables WHERE table_schema = 'public' AND table_name = 'email_reply_intake') THEN
