@@ -222,8 +222,8 @@ DO $$
 DECLARE
   c uuid;
 BEGIN
-  PERFORM pg_temp.eq('the keys', crm_connection_admin_keys(), ARRAY['mostly_private_ok', 'pull_activity_tasks', 'pull_filter_remote_id',
-    'pull_pipeline_remote_ids', 'pull_private_records', 'push_pipeline_id', 'watch_signals']);
+  PERFORM pg_temp.eq('the keys', crm_connection_admin_keys(), ARRAY['import_scope', 'mostly_private_ok', 'pull_activity_tasks', 'pull_filter_remote_id',
+    'pull_filters', 'pull_pipeline_remote_ids', 'pull_private_records', 'push_pipeline_id', 'switches', 'watch_signals']);
   SELECT id INTO c FROM crm_connect('tl-b', 'acme_crm', '9', 'api_token', '{}', 'tl-u1');
   IF (SELECT settings ? 'pull_activity_tasks' FROM crm_connections WHERE id = c) THEN RAISE EXCEPTION 'on by itself'; END IF;
   PERFORM pg_temp.eq('on', crm_set_connection_settings('tl-b', c, '{"pull_activity_tasks": true}')->>'pull_activity_tasks', 'true');
