@@ -205,4 +205,5 @@ migrations/next-release/552_tasks-extended-for-the-engine.sql
 migrations/next-release/553_crm-undo-keeps-emailed-contacts.sql
 migrations/next-release/554_billing-records-survive-workspace-delete.sql
 migrations/next-release/555_backoffice-cs-agent-counts-from-tasks.sql
+migrations/next-release/556_crm-names-follow-the-source.sql
 migrations/next-release/557_crm-switches-watch-companies-signal-notes.sql
