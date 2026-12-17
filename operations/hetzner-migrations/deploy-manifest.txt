@@ -212,3 +212,4 @@ migrations/next-release/559_organization-files-can-send-to-prospects.sql
 migrations/next-release/560_crm-touch-notes.sql
 migrations/next-release/561_crm-reply-no-keep-stage.sql
 migrations/next-release/562_crm-backfills-and-push-now.sql
+migrations/next-release/563_email-reply-intake.sql
