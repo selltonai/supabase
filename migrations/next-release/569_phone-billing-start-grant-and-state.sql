@@ -12,14 +12,21 @@
 --               A phone workspace still locked not_paid but with a card on file reads active (Z3, D3): its card pays
 --               the phone plan. 530's payment_lock_card_added is NOT changed, so the web stays closed as 530 decided
 --               ("a card for the phone plan opens no web", tests/payment-lock-contract.sql D13).
---            3. phone_billing_emails: one row per email the phone billing sent (welcome, paused, payment_failed), for
---               "once per pause" and the resend limit (D6, D7). Claimed before the send, released when it fails.
+--            3. phone_billing_emails: one row per phone billing email (welcome, paused, payment_failed), for "once
+--               per pause" and the resend limit (D6, D7), and the queue the back office sends from (Borce 18 Dec:
+--               billing mail goes through the back office's SendGrid, not gmail-api). A row is claimed 'queued'
+--               before the send and marked 'sent' after it. The back office's phone:billing-emails command (every
+--               minute) sends the due list (claim, send, mark sent, release on failure) and the queued resends
+--               (send, mark sent, or record the failure; it gives up after 5 attempts, status 'failed').
 --               Workspaces paused before this migration get a 'baseline' row, so the first run tells nobody old news.
 -- Projects:  selltonai-database/supabase (owner). selltonai calls start_phone_grant from the Clerk webhook;
---            selltonai-modal calls phone_billing_state, phone_billing_email_claim, phone_billing_email_release and
---            phone_billing_emails_due (the state and resend routes and phone_billing_emails_cron).
---            backoffice: none (the grant is a Grant it already reads; cs:allowances sums usage with no app filter).
--- Contract:  Additive: two tables, one billing_settings row, six functions. Service role only.
+--            selltonai-modal calls phone_billing_state (GET /billing/mobile/state) and phone_billing_email_claim
+--            (POST /billing/mobile/resend queues the email; Modal sends no phone billing email).
+--            backoffice: phone:billing-emails calls phone_billing_emails_due, phone_billing_email_claim,
+--            phone_billing_email_release, phone_billing_emails_queued, phone_billing_email_sent and
+--            phone_billing_email_failed (service role, as every back office read); the grant is a Grant it already
+--            reads (cs:allowances sums usage with no app filter).
+-- Contract:  Additive: two tables, one billing_settings row, nine functions. Service role only.
 -- Depends:   379 (signup_source), 382 (billing_settings), 427 (workspace_allowances), 530, 531, 532.
 -- Rollback:  rollback/569_phone-billing-start-grant-and-state.rollback.sql
 -- ============================================================
@@ -44,25 +51,36 @@ GRANT ALL ON TABLE public.phone_start_grants TO service_role;
 COMMENT ON TABLE public.phone_start_grants IS
   '569: the phone start grant, once per person (Clerk user, or the same email after Delete my account). No key to organization on purpose.';
 
+-- status: queued (claimed, not sent yet; next_attempt_at is when the queue may take it, a lease while a send runs),
+-- sent, failed (given up after 5 attempts, or skipped for a reason in last_error, e.g. a bounced address).
 CREATE TABLE IF NOT EXISTS public.phone_billing_emails (
-  id              uuid PRIMARY KEY DEFAULT gen_random_uuid(),
-  organization_id text NOT NULL REFERENCES public.organization (id) ON DELETE CASCADE,
-  kind            text NOT NULL CHECK (kind IN ('welcome', 'paused', 'payment_failed')),
-  pause_key       timestamptz,
-  sent_at         timestamptz NOT NULL DEFAULT now(),
-  sent_by         text NOT NULL CHECK (sent_by IN ('cron', 'resend', 'payment_failed', 'baseline')),
-  email           text
+  id                  uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+  organization_id     text NOT NULL REFERENCES public.organization (id) ON DELETE CASCADE,
+  kind                text NOT NULL CHECK (kind IN ('welcome', 'paused', 'payment_failed')),
+  pause_key           timestamptz,
+  sent_by             text NOT NULL CHECK (sent_by IN ('cron', 'resend', 'baseline')),
+  email               text,
+  status              text NOT NULL DEFAULT 'queued' CHECK (status IN ('queued', 'sent', 'failed')),
+  created_at          timestamptz NOT NULL DEFAULT now(),
+  next_attempt_at     timestamptz,
+  attempts            integer NOT NULL DEFAULT 0 CHECK (attempts >= 0),
+  last_error          text,
+  provider            text,
+  provider_message_id text,
+  sent_at             timestamptz
 );
 -- Once per workspace (welcome) and once per pause (paused, payment_failed); a resend is never counted here.
 CREATE UNIQUE INDEX IF NOT EXISTS uq_phone_billing_emails_once
   ON public.phone_billing_emails (organization_id, kind, coalesce(pause_key, '-infinity'::timestamptz))
   WHERE sent_by <> 'resend';
-CREATE INDEX IF NOT EXISTS idx_phone_billing_emails_org_sent ON public.phone_billing_emails (organization_id, sent_at);
+CREATE INDEX IF NOT EXISTS idx_phone_billing_emails_org_created ON public.phone_billing_emails (organization_id, created_at);
+CREATE INDEX IF NOT EXISTS idx_phone_billing_emails_queued
+  ON public.phone_billing_emails (next_attempt_at NULLS FIRST, created_at) WHERE status = 'queued';
 ALTER TABLE public.phone_billing_emails ENABLE ROW LEVEL SECURITY;
 REVOKE ALL ON TABLE public.phone_billing_emails FROM PUBLIC, anon, authenticated;
 GRANT ALL ON TABLE public.phone_billing_emails TO service_role;
 COMMENT ON TABLE public.phone_billing_emails IS
-  '569: each phone billing email (welcome, paused, payment_failed) by the cron, a resend, the failed payment path, or a baseline row written by the migration. pause_key = the paused_at it was sent for.';
+  '569: each phone billing email (welcome, paused, payment_failed) by the back office''s cron, a resend queued by Modal, or a baseline row written by the migration; the queue the back office sends from (status queued, sent, failed). pause_key = the paused_at it was sent for.';
 
 INSERT INTO public.billing_settings (key, value, unit, description) VALUES
   ('phone_start_grant_usd', 5.00, 'usd', 'Usage given once per person at a phone sign-up, for 30 days; 0 turns it off')
@@ -211,8 +229,12 @@ $$;
 
 -- 4. The emails (Z4) ------------------------------------------------------------------------------------
 
--- Claim one email before sending it. p_by: cron | payment_failed (once per workspace and kind and pause) or resend
--- (at most p_daily_limit in 24 hours per workspace, D7). Answers {claimed, id} or {claimed: false, reason}.
+-- Claim one email before sending it; the row is 'queued' until the back office marks it sent. p_by:
+--   cron    the back office's due list: once per workspace and kind and pause; leased for 10 minutes while the cron
+--           sends it (if the cron dies, the queue takes it after the lease);
+--   resend  Modal's POST /billing/mobile/resend: at most p_daily_limit in 24 hours per workspace (D7), a failed one
+--           does not count; a resend already queued for the same email is answered with its id, no second row.
+-- Answers {claimed, id} or {claimed: false, reason}.
 CREATE OR REPLACE FUNCTION public.phone_billing_email_claim(
   p_org_id text,
   p_kind text,
@@ -230,8 +252,8 @@ DECLARE
   v_id uuid;
   v_count integer;
 BEGIN
-  IF p_org_id IS NULL OR p_kind NOT IN ('welcome', 'paused', 'payment_failed')
-     OR p_by NOT IN ('cron', 'resend', 'payment_failed') THEN
+  IF p_org_id IS NULL OR p_kind IS NULL OR p_kind NOT IN ('welcome', 'paused', 'payment_failed')
+     OR p_by IS NULL OR p_by NOT IN ('cron', 'resend') THEN
     RETURN jsonb_build_object('claimed', false, 'reason', 'invalid_request');
   END IF;
   IF NOT EXISTS (SELECT 1 FROM public.organization WHERE id = p_org_id) THEN
@@ -239,8 +261,17 @@ BEGIN
   END IF;
   PERFORM pg_advisory_xact_lock(hashtext('phone-billing-email:' || p_org_id));
   IF p_by = 'resend' THEN
+    SELECT id INTO v_id FROM public.phone_billing_emails
+     WHERE organization_id = p_org_id AND sent_by = 'resend' AND status = 'queued' AND kind = p_kind
+       AND coalesce(pause_key, '-infinity'::timestamptz) = coalesce(p_pause_key, '-infinity'::timestamptz)
+       AND lower(coalesce(email, '')) = lower(coalesce(left(p_email, 320), ''))
+     ORDER BY created_at LIMIT 1;
+    IF FOUND THEN
+      RETURN jsonb_build_object('claimed', true, 'id', v_id, 'already_queued', true);
+    END IF;
     SELECT count(*) INTO v_count FROM public.phone_billing_emails
-     WHERE organization_id = p_org_id AND sent_by = 'resend' AND sent_at > now() - interval '24 hours';
+     WHERE organization_id = p_org_id AND sent_by = 'resend' AND status <> 'failed'
+       AND created_at > now() - interval '24 hours';
     IF v_count >= greatest(coalesce(p_daily_limit, 3), 0) THEN
       RETURN jsonb_build_object('claimed', false, 'reason', 'limit', 'sent_today', v_count);
     END IF;
@@ -249,29 +280,132 @@ BEGIN
                    AND coalesce(pause_key, '-infinity'::timestamptz) = coalesce(p_pause_key, '-infinity'::timestamptz)) THEN
     RETURN jsonb_build_object('claimed', false, 'reason', 'already_sent');
   END IF;
-  INSERT INTO public.phone_billing_emails (organization_id, kind, pause_key, sent_by, email)
-  VALUES (p_org_id, p_kind, p_pause_key, p_by, left(p_email, 320))
+  INSERT INTO public.phone_billing_emails (organization_id, kind, pause_key, sent_by, email, status, next_attempt_at)
+  VALUES (p_org_id, p_kind, p_pause_key, p_by, left(p_email, 320), 'queued',
+          CASE WHEN p_by = 'cron' THEN now() + interval '10 minutes' END)
   RETURNING id INTO v_id;
   RETURN jsonb_build_object('claimed', true, 'id', v_id);
 END;
 $$;
 
--- The send failed: the claim goes, so the cron tries again and a failed resend does not count.
+-- The cron's send failed: the claim goes, so the email is due again at the next run. A sent or baseline row stays.
 CREATE OR REPLACE FUNCTION public.phone_billing_email_release(p_id uuid)
 RETURNS void
 LANGUAGE sql
 SECURITY DEFINER
 SET search_path = public
 AS $$
-  DELETE FROM public.phone_billing_emails WHERE id = p_id AND sent_by <> 'baseline';
+  DELETE FROM public.phone_billing_emails WHERE id = p_id AND sent_by <> 'baseline' AND status <> 'sent';
 $$;
 
--- What the 5-minute cron sends (D6): the welcome once, for a start grant of the last 7 days; the paused email once per
+-- The queue (the resends, and a cron claim whose lease ran out): up to p_limit queued rows whose time has come, each
+-- leased for p_lease_seconds so a second run does not take it, with the facts the email needs (the start grant's
+-- amount and end for a welcome, the phone seat price). p_peek: read only, no lease (the back office's dry run).
+CREATE OR REPLACE FUNCTION public.phone_billing_emails_queued(
+  p_limit integer DEFAULT 100,
+  p_lease_seconds integer DEFAULT 600,
+  p_peek boolean DEFAULT false
+)
+RETURNS TABLE (id uuid, organization_id text, kind text, pause_key timestamptz, email text, sent_by text,
+               attempts integer, amount_usd numeric, expires_at timestamptz, seat_price_usd numeric)
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = public
+AS $$
+BEGIN
+  RETURN QUERY
+  WITH picked AS (
+    SELECT q.id
+      FROM public.phone_billing_emails q
+     WHERE q.status = 'queued' AND (q.next_attempt_at IS NULL OR q.next_attempt_at <= now())
+     ORDER BY q.next_attempt_at NULLS FIRST, q.created_at
+     LIMIT greatest(coalesce(p_limit, 100), 1)
+     FOR UPDATE SKIP LOCKED
+  ),
+  leased AS (
+    UPDATE public.phone_billing_emails l
+       SET next_attempt_at = now() + make_interval(secs => greatest(coalesce(p_lease_seconds, 600), 30))
+      FROM picked
+     WHERE l.id = picked.id AND NOT coalesce(p_peek, false)
+    RETURNING l.id
+  )
+  SELECT e.id, e.organization_id, e.kind, e.pause_key, e.email, e.sent_by, e.attempts,
+         CASE WHEN e.kind = 'welcome' THEN g.amount_usd END,
+         CASE WHEN e.kind = 'welcome' THEN g.expires_at END,
+         (SELECT b.value FROM public.billing_settings b WHERE b.key = 'seat_mobile_4w_usd')
+    FROM picked
+    JOIN public.phone_billing_emails e ON e.id = picked.id
+    LEFT JOIN LATERAL (
+      SELECT a.amount_usd, a.expires_at
+        FROM public.phone_start_grants s
+        JOIN public.workspace_allowances a ON a.id = s.allowance_id
+       WHERE s.organization_id = e.organization_id
+       ORDER BY s.granted_at DESC LIMIT 1
+    ) g ON true
+   ORDER BY e.next_attempt_at NULLS FIRST, e.created_at;
+END;
+$$;
+
+-- The email went: the row is 'sent' with the provider's id ('dry_run' when the back office's mail is in dry run).
+CREATE OR REPLACE FUNCTION public.phone_billing_email_sent(
+  p_id uuid,
+  p_provider text DEFAULT NULL,
+  p_provider_message_id text DEFAULT NULL
+)
+RETURNS boolean
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = public
+AS $$
+BEGIN
+  UPDATE public.phone_billing_emails
+     SET status = 'sent', sent_at = now(), attempts = attempts + 1, last_error = NULL, next_attempt_at = NULL,
+         provider = left(p_provider, 40), provider_message_id = left(p_provider_message_id, 200)
+   WHERE id = p_id AND status = 'queued';
+  RETURN FOUND;
+END;
+$$;
+
+-- A queued email did not go: the attempt and the error are kept and it is tried again after attempts minutes; at
+-- p_max_attempts, or at once with p_final (an address that must not be mailed), it stops as 'failed'.
+CREATE OR REPLACE FUNCTION public.phone_billing_email_failed(
+  p_id uuid,
+  p_error text,
+  p_final boolean DEFAULT false,
+  p_max_attempts integer DEFAULT 5
+)
+RETURNS jsonb
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = public
+AS $$
+DECLARE
+  v_status text;
+  v_attempts integer;
+BEGIN
+  UPDATE public.phone_billing_emails
+     SET attempts = attempts + CASE WHEN coalesce(p_final, false) THEN 0 ELSE 1 END,
+         last_error = left(coalesce(p_error, 'unknown'), 500),
+         status = CASE WHEN coalesce(p_final, false)
+                         OR attempts + 1 >= greatest(coalesce(p_max_attempts, 5), 1) THEN 'failed' ELSE 'queued' END,
+         next_attempt_at = CASE WHEN coalesce(p_final, false)
+                                  OR attempts + 1 >= greatest(coalesce(p_max_attempts, 5), 1) THEN NULL
+                                ELSE now() + make_interval(mins => attempts + 1) END
+   WHERE id = p_id AND status = 'queued' AND sent_by <> 'baseline'
+  RETURNING status, attempts INTO v_status, v_attempts;
+  IF NOT FOUND THEN
+    RETURN jsonb_build_object('recorded', false);
+  END IF;
+  RETURN jsonb_build_object('recorded', true, 'status', v_status, 'attempts', v_attempts);
+END;
+$$;
+
+-- What the back office's cron sends (D6, every minute): the welcome once, for a start grant of the last 7 days; the paused email once per
 -- pause and the payment failed email once per failure, for phone workspaces. A no_card pause of a workspace made in
 -- the last 15 minutes waits: the sign-up webhook may still be giving its grant.
 CREATE OR REPLACE FUNCTION public.phone_billing_emails_due(p_limit integer DEFAULT 200)
 RETURNS TABLE (organization_id text, kind text, pause_key timestamptz, email text, amount_usd numeric,
-               expires_at timestamptz)
+               expires_at timestamptz, seat_price_usd numeric)
 LANGUAGE sql
 STABLE
 SECURITY DEFINER
@@ -311,7 +445,8 @@ AS $$
                         WHERE e.organization_id = p.organization_id AND e.kind = p.kind AND e.sent_by <> 'resend'
                           AND coalesce(e.pause_key, '-infinity'::timestamptz) = coalesce(p.pause_key, '-infinity'::timestamptz))
   )
-  SELECT d.organization_id, d.kind, d.pause_key, d.email, d.amount_usd, d.expires_at
+  SELECT d.organization_id, d.kind, d.pause_key, d.email, d.amount_usd, d.expires_at,
+         (SELECT b.value FROM public.billing_settings b WHERE b.key = 'seat_mobile_4w_usd')
     FROM due d
    ORDER BY d.since NULLS FIRST
    LIMIT greatest(coalesce(p_limit, 200), 1);
@@ -319,10 +454,10 @@ $$;
 
 -- 5. Workspaces paused before this migration were not told by it: a baseline row each, so the cron's first run does
 -- not mail them about an old pause. A later pause (a new paused_at) is told as usual.
-INSERT INTO public.phone_billing_emails (organization_id, kind, pause_key, sent_by)
+INSERT INTO public.phone_billing_emails (organization_id, kind, pause_key, sent_by, status, sent_at)
 SELECT o.id,
        CASE WHEN s->>'reason' = 'payment_failed' THEN 'payment_failed' ELSE 'paused' END,
-       (s->>'paused_at')::timestamptz, 'baseline'
+       (s->>'paused_at')::timestamptz, 'baseline', 'sent', now()
   FROM public.organization o
  CROSS JOIN LATERAL public.phone_billing_state(o.id) s
  WHERE o.signup_source = 'mobile'
@@ -343,6 +478,9 @@ BEGIN
     'public.start_phone_grant(text, text, text)',
     'public.phone_billing_email_claim(text, text, timestamptz, text, text, integer)',
     'public.phone_billing_email_release(uuid)',
+    'public.phone_billing_emails_queued(integer, integer, boolean)',
+    'public.phone_billing_email_sent(uuid, text, text)',
+    'public.phone_billing_email_failed(uuid, text, boolean, integer)',
     'public.phone_billing_emails_due(integer)'
   ] LOOP
     EXECUTE 'REVOKE ALL ON FUNCTION ' || f || ' FROM PUBLIC, anon, authenticated';

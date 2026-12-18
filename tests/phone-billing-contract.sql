@@ -18,7 +18,9 @@ BEGIN
   FOREACH f IN ARRAY ARRAY['public.phone_billing_address(text)', 'public.phone_billing_state(text)',
     'public.start_phone_grant(text, text, text)',
     'public.phone_billing_email_claim(text, text, timestamptz, text, text, integer)',
-    'public.phone_billing_email_release(uuid)', 'public.phone_billing_emails_due(integer)'] LOOP
+    'public.phone_billing_email_release(uuid)', 'public.phone_billing_emails_due(integer)',
+    'public.phone_billing_emails_queued(integer, integer, boolean)', 'public.phone_billing_email_sent(uuid, text, text)',
+    'public.phone_billing_email_failed(uuid, text, boolean, integer)'] LOOP
     PERFORM contract_fixture.check(NOT has_function_privilege('anon', f, 'EXECUTE')
       AND NOT has_function_privilege('authenticated', f, 'EXECUTE')
       AND has_function_privilege('service_role', f, 'EXECUTE'), 'service role only: ' || f);
@@ -35,7 +37,10 @@ END $$;
 DO $$
 BEGIN
   PERFORM contract_fixture.check((SELECT count(*) = 1 FROM public.phone_billing_emails
-    WHERE organization_id = 'org_569beforexxxxxxxxxxxxxxxA' AND kind = 'paused' AND sent_by = 'baseline'), 'baseline row, once after two applies');
+    WHERE organization_id = 'org_569beforexxxxxxxxxxxxxxxA' AND kind = 'paused' AND sent_by = 'baseline' AND status = 'sent'),
+    'baseline row, once after two applies, never queued');
+  PERFORM contract_fixture.check(NOT EXISTS (SELECT 1 FROM public.phone_billing_emails_queued(500, 600, true)
+    WHERE organization_id = 'org_569beforexxxxxxxxxxxxxxxA'), 'a baseline row is never sent');
   PERFORM contract_fixture.check(NOT EXISTS (SELECT 1 FROM public.phone_billing_emails_due(500)
     WHERE organization_id = 'org_569beforexxxxxxxxxxxxxxxA'), 'an old pause is not due');
 END $$;
@@ -170,8 +175,9 @@ BEGIN
   -- The welcome is due once the grant row exists, once.
   UPDATE public.phone_start_grants SET granted_at = now() WHERE clerk_user_id = 'user_one';
   PERFORM contract_fixture.check(EXISTS (SELECT 1 FROM public.phone_billing_emails_due(500)
-    WHERE organization_id = 'org_569phoneonexxxxxxxxxxxxxA' AND kind = 'welcome' AND amount_usd = 5 AND expires_at IS NOT NULL),
-    'welcome due');
+    WHERE organization_id = 'org_569phoneonexxxxxxxxxxxxxA' AND kind = 'welcome' AND amount_usd = 5 AND expires_at IS NOT NULL
+      AND seat_price_usd IS NOT DISTINCT FROM (SELECT value FROM public.billing_settings WHERE key = 'seat_mobile_4w_usd')),
+    'welcome due, with the seat price');
   r := public.phone_billing_email_claim('org_569phoneonexxxxxxxxxxxxxA', 'welcome', NULL, 'cron', 'one@phone.io');
   PERFORM contract_fixture.check((r->>'claimed')::boolean, 'welcome claimed');
   r := public.phone_billing_email_claim('org_569phoneonexxxxxxxxxxxxxA', 'welcome', NULL, 'cron', 'one@phone.io');
@@ -192,14 +198,27 @@ BEGIN
   -- Paused once per pause; a failed send is released and due again.
   r := public.phone_billing_email_claim('org_569newxxxxxxxxxxxxxxxxxxA', 'paused', v_key, 'cron', NULL);
   v_id := (r->>'id')::uuid;
+  PERFORM contract_fixture.check((SELECT status = 'queued' AND next_attempt_at > now() + interval '9 minutes'
+    FROM public.phone_billing_emails WHERE id = v_id), 'a cron claim is queued and leased while the cron sends it');
+  PERFORM contract_fixture.check(NOT EXISTS (SELECT 1 FROM public.phone_billing_emails_queued(500, 600, true) q WHERE q.id = v_id),
+    'the queue does not take a cron claim inside its lease');
   PERFORM contract_fixture.check(NOT EXISTS (SELECT 1 FROM public.phone_billing_emails_due(500)
     WHERE organization_id = 'org_569newxxxxxxxxxxxxxxxxxxA'), 'claimed, not due');
   PERFORM public.phone_billing_email_release(v_id);
   PERFORM contract_fixture.check(EXISTS (SELECT 1 FROM public.phone_billing_emails_due(500)
     WHERE organization_id = 'org_569newxxxxxxxxxxxxxxxxxxA'), 'released, due again');
   r := public.phone_billing_email_claim('org_569newxxxxxxxxxxxxxxxxxxA', 'paused', v_key, 'cron', NULL);
-  PERFORM contract_fixture.check((public.phone_billing_email_claim('org_569newxxxxxxxxxxxxxxxxxxA', 'paused', v_key, 'payment_failed', NULL)->>'claimed')::boolean = false,
-    'one email per pause, whoever sends it');
+  v_id := (r->>'id')::uuid;
+  PERFORM contract_fixture.check(public.phone_billing_email_sent(v_id, 'sendgrid', 'sg-1'), 'marked sent');
+  PERFORM contract_fixture.check((SELECT status = 'sent' AND sent_at IS NOT NULL AND attempts = 1 AND provider = 'sendgrid'
+    AND provider_message_id = 'sg-1' AND next_attempt_at IS NULL FROM public.phone_billing_emails WHERE id = v_id), 'the sent row');
+  PERFORM contract_fixture.check(NOT public.phone_billing_email_sent(v_id, 'sendgrid', 'sg-2'), 'sent once');
+  PERFORM public.phone_billing_email_release(v_id);
+  PERFORM contract_fixture.check(EXISTS (SELECT 1 FROM public.phone_billing_emails WHERE id = v_id), 'a sent row is never released');
+  PERFORM contract_fixture.check((public.phone_billing_email_claim('org_569newxxxxxxxxxxxxxxxxxxA', 'paused', v_key, 'cron', NULL)->>'claimed')::boolean = false,
+    'one email per pause');
+  PERFORM contract_fixture.check(public.phone_billing_email_claim('org_569newxxxxxxxxxxxxxxxxxxA', 'paused', v_key, 'payment_failed', NULL)->>'reason' = 'invalid_request',
+    'Modal no longer claims for the failed payment path');
   -- A new pause is a new email.
   PERFORM contract_fixture.check((public.phone_billing_email_claim('org_569newxxxxxxxxxxxxxxxxxxA', 'paused', v_key + interval '1 day', 'cron', NULL)->>'claimed')::boolean,
     'a new pause, a new email');
@@ -215,19 +234,52 @@ BEGIN
   PERFORM contract_fixture.check(NOT EXISTS (SELECT 1 FROM public.phone_billing_emails_due(500)
     WHERE organization_id = 'org_569webxxxxxxxxxxxxxxxxxxA'), 'a web workspace gets no phone email');
 
-  -- Resend: 3 a day per workspace, then the limit; a released resend does not count.
+  -- Resend: queued, not sent; a second tap while it waits gives the same row.
+  r := public.phone_billing_email_claim('org_569newxxxxxxxxxxxxxxxxxxA', 'paused', v_key, 'resend', 'x@phone.io');
+  v_id := (r->>'id')::uuid;
+  PERFORM contract_fixture.check((r->>'claimed')::boolean AND (SELECT status = 'queued' AND next_attempt_at IS NULL
+    FROM public.phone_billing_emails WHERE id = v_id), 'a resend is queued, due at once');
+  r := public.phone_billing_email_claim('org_569newxxxxxxxxxxxxxxxxxxA', 'paused', v_key, 'resend', 'X@phone.io');
+  PERFORM contract_fixture.check((r->>'id')::uuid = v_id AND (r->>'already_queued')::boolean, 'a second tap: the same row, ' || r::text);
+  -- The queue: a peek leases nothing, a take leases the row so a second run does not take it.
+  PERFORM contract_fixture.check(EXISTS (SELECT 1 FROM public.phone_billing_emails_queued(500, 600, true) q
+    WHERE q.id = v_id AND q.kind = 'paused' AND q.email = 'x@phone.io' AND q.sent_by = 'resend' AND q.amount_usd IS NULL), 'peek');
+  PERFORM contract_fixture.check((SELECT next_attempt_at IS NULL FROM public.phone_billing_emails WHERE id = v_id), 'a peek leases nothing');
+  PERFORM contract_fixture.check(EXISTS (SELECT 1 FROM public.phone_billing_emails_queued(500, 600, false) q WHERE q.id = v_id), 'taken');
+  PERFORM contract_fixture.check(NOT EXISTS (SELECT 1 FROM public.phone_billing_emails_queued(500, 600, false) q WHERE q.id = v_id),
+    'leased: a second run does not take it');
+  -- A failed attempt is kept and tried again later; the fifth gives up and the failed one does not count.
+  r := public.phone_billing_email_failed(v_id, 'SendGrid 500: down');
+  PERFORM contract_fixture.check(r->>'status' = 'queued' AND (r->>'attempts')::int = 1 AND (SELECT last_error = 'SendGrid 500: down'
+    AND next_attempt_at > now() FROM public.phone_billing_emails WHERE id = v_id), 'first failure: queued again, ' || r::text);
+  FOR i IN 2..5 LOOP
+    UPDATE public.phone_billing_emails SET next_attempt_at = now() - interval '1 second' WHERE id = v_id;
+    PERFORM contract_fixture.check(EXISTS (SELECT 1 FROM public.phone_billing_emails_queued(500, 600, false) q WHERE q.id = v_id),
+      'its time came: taken again ' || i);
+    r := public.phone_billing_email_failed(v_id, 'SendGrid 500: down');
+  END LOOP;
+  PERFORM contract_fixture.check(r->>'status' = 'failed' AND (r->>'attempts')::int = 5, 'the fifth failure stops it, ' || r::text);
+  PERFORM contract_fixture.check(NOT EXISTS (SELECT 1 FROM public.phone_billing_emails_queued(500, 600, true) q WHERE q.id = v_id),
+    'a failed row leaves the queue');
+  PERFORM contract_fixture.check(NOT (public.phone_billing_email_failed(v_id, 'again')->>'recorded')::boolean, 'a failed row stays failed');
+  -- 3 a day per workspace, then the limit; a failed resend does not count.
   FOR i IN 1..3 LOOP
     r := public.phone_billing_email_claim('org_569newxxxxxxxxxxxxxxxxxxA', 'paused', v_key, 'resend', 'x@phone.io');
-    PERFORM contract_fixture.check((r->>'claimed')::boolean, 'resend ' || i);
-    IF i = 3 THEN PERFORM public.phone_billing_email_release((r->>'id')::uuid); END IF;
+    PERFORM contract_fixture.check((r->>'claimed')::boolean AND NOT coalesce((r->>'already_queued')::boolean, false), 'resend ' || i);
+    PERFORM contract_fixture.check(public.phone_billing_email_sent((r->>'id')::uuid, 'sendgrid', NULL), 'resend sent ' || i);
   END LOOP;
   r := public.phone_billing_email_claim('org_569newxxxxxxxxxxxxxxxxxxA', 'paused', v_key, 'resend', 'x@phone.io');
-  PERFORM contract_fixture.check((r->>'claimed')::boolean, 'the released one did not count');
-  r := public.phone_billing_email_claim('org_569newxxxxxxxxxxxxxxxxxxA', 'paused', v_key, 'resend', 'x@phone.io');
   PERFORM contract_fixture.check(NOT (r->>'claimed')::boolean AND r->>'reason' = 'limit', 'the fourth: limit, ' || r::text);
-  UPDATE public.phone_billing_emails SET sent_at = now() - interval '25 hours' WHERE organization_id = 'org_569newxxxxxxxxxxxxxxxxxxA' AND sent_by = 'resend';
-  PERFORM contract_fixture.check((public.phone_billing_email_claim('org_569newxxxxxxxxxxxxxxxxxxA', 'paused', v_key, 'resend', NULL)->>'claimed')::boolean,
-    'a day later: allowed again');
+  UPDATE public.phone_billing_emails SET created_at = now() - interval '25 hours' WHERE organization_id = 'org_569newxxxxxxxxxxxxxxxxxxA' AND sent_by = 'resend';
+  r := public.phone_billing_email_claim('org_569newxxxxxxxxxxxxxxxxxxA', 'paused', v_key, 'resend', NULL);
+  PERFORM contract_fixture.check((r->>'claimed')::boolean, 'a day later: allowed again');
+  -- An address that must not be mailed: stopped at once with the reason, no attempt counted.
+  r := public.phone_billing_email_failed((r->>'id')::uuid, 'suppressed: bounce', true);
+  PERFORM contract_fixture.check(r->>'status' = 'failed' AND (r->>'attempts')::int = 0, 'final: ' || r::text);
+  -- The welcome's facts come with the queued row.
+  r := public.phone_billing_email_claim('org_569phoneonexxxxxxxxxxxxxA', 'welcome', NULL, 'resend', 'one@phone.io');
+  PERFORM contract_fixture.check(EXISTS (SELECT 1 FROM public.phone_billing_emails_queued(500, 600, true) q
+    WHERE q.id = (r->>'id')::uuid AND q.amount_usd = 5 AND q.expires_at IS NOT NULL), 'a queued welcome carries the grant');
   PERFORM contract_fixture.check(public.phone_billing_email_claim('org_missing_569', 'paused', NULL, 'resend', NULL)->>'reason' = 'unknown_organization', 'no workspace');
   PERFORM contract_fixture.check(public.phone_billing_email_claim('org_569newxxxxxxxxxxxxxxxxxxA', 'other', NULL, 'cron', NULL)->>'reason' = 'invalid_request', 'bad kind');
 END $$;
