@@ -217,3 +217,4 @@ migrations/next-release/564_crm-backfill-progress-and-current-names.sql
 migrations/next-release/565_crm-timeline-choice-pull-filters.sql
 migrations/next-release/566_crm-review-fixes-signal-share-pipeline-stamp-names.sql
 migrations/next-release/567_workspace-delete-cascades-sixteen-tables.sql
+migrations/next-release/568_task-bulk-approval-jobs-replay-of-343.sql
