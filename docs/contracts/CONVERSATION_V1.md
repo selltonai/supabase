@@ -1,8 +1,27 @@
 <!-- Copy of sellton-planning lanes/CONTRACT_CONVERSATION_V1.md (D1-4). The planning repo is the source; change both in one go. -->
 
-# The conversation contract, v1.4
+# The conversation contract, v1.5
 
-**Current version: 1.4 (2026-12-14, D1), additive over 1.3.** Read against `sellton-new-engine` `stage` `b2c42294`,
+**Current version: 1.5 (2026-12-21, D1-29), additive over 1.4.** Read against
+`sellton-new-engine` `stage` `5496266`, cited as in 1.3. Everything marked **new 1.5** is either served there already
+and fixed here, or marked **not served yet** with the lane that builds it. Nothing in 1.4 changes.
+
+**Changes in 1.5:**
+
+- **`AskOut`, the answer of `POST /ask`** (D1-29, planning's ASK and W1's ASK of 2026-12-17, decision 71): its ten
+  fields, `people[]`, `taps[]`, `open`, `brief`, and its errors and limits, fixed as served (section 3.9), from E-AK1's
+  recordings (`service/tests/fixtures/web_mock/ask/`, the tenth set). An answer has no deal or list link: what a door
+  can open is in `open`, `people[]` and `taps[]` (GAP-1072).
+- **`open: {tab: crm_settings}`** (E-C1, decision 72, lane E's ASK of 2026-12-18 19:00; not served yet, behind
+  `ENGINE_CRM_SYNC_ANSWER`): "sync my HubSpot deals" opens the door's CRM settings; the engine never syncs.
+- **Next** (E-T1, lane E's ASKs of 2026-12-19; section 3.6): `/next/bulk` takes `dismiss` (proposals only);
+  `TaskAction.kind: unavailable` with a new `line`; `/do` closes a reminder with nothing to open; a reminder over a set is
+  its task only; `owner.initials` may be `""`; a dashboard count that doesn't exist yet is left out.
+- **The engine's rows in `tasks`** (decision 77, 552; section 6): `task_type` NULL and what else keeps every web
+  workflow off them.
+- **Versions renumbered:** what was 1.5 (D1-22, wave 2) is 1.6; what was 1.6 (D1-26, wave 3) is 1.7 (section 7).
+
+**Version 1.4 (2026-12-14, D1), additive over 1.3.** Read against `sellton-new-engine` `stage` `b2c42294`,
 cited as in 1.3. Everything marked **new 1.4** is **not served yet**: lane E builds it on what it has already merged
 (E-PH6b's store, E-PH6a's pause, E-PH6e's offers). Nothing in 1.3 changes.
 
@@ -20,7 +39,8 @@ cited as in 1.3. Everything marked **new 1.4** is **not served yet**: lane E bui
 - **S830, the billing pause, proposed only** (GAP-1066 (3)): `GET /me`'s `billing`, the 402 `workspace_paused`,
   `status.action: billing_resend` and `POST /billing/resend`, in section 8 until Modal serves `GET
   /billing/mobile/state` (the phone's Z1) and the resend (Z4), with D1-14.
-- **Versions renumbered:** what was 1.4 (D1-22, wave 2) is 1.5; what was 1.5 (D1-26, wave 3) is 1.6 (section 7).
+- **Versions renumbered:** what was 1.4 (D1-22, wave 2) is 1.5; what was 1.5 (D1-26, wave 3) is 1.6 (section 7);
+  at 1.5 they moved again, to 1.6 and 1.7.
 
 **Version 1.3 (2026-12-04, D1-11), additive over 1.2.** Read against `sellton-new-engine` `stage` `5db7c96`;
 every served fact cites the engine as `file:line` under `service/app/`. Everything marked **new 1.3** is either served
@@ -37,7 +57,7 @@ and goes at major 2.
   1, warned above 50; Autonomous at 5 approved; the away picker's 7, 1 to 90 days. **The engine refuses an Away end more
   than 90 days out**: 422 `until_too_far` (Zoran's decision).
 - **Language:** `Settings` has no language field at 1.3; the engine's language is `Accept-Language` (section 1). The
-  per-member field comes with 1.5 (D1-22; named 1.4 until 2026-12-14).
+  per-member field comes with 1.6 (D1-22; named 1.5 until 2026-12-21, 1.4 until 2026-12-14).
 - **W1's six points** (W1's INFO 2026-11-17): the 413 is `too_large` (`too_big` accepted, gone at major 2); the codes
   `plays_unavailable` (503), `too_late` (409), `too_large` (413) listed; a `say` sends its `text` back (`words` accepted,
   gone at major 2); the alternative kinds `open_play` and `one_reminder`; the `text` card; `status` is `draft | active
@@ -68,7 +88,7 @@ G-W37, G-W39, G-W41, G-W49, G-W50). Nothing in 1.0 is renamed or removed.
   **1.3, what the engine serves:** no setting carries a language yet (`Settings` has no language field,
   `api/settings.py:69`); every line is in the language of `Accept-Language`: `de` for a `de` or `de-*` tag of the highest
   weight, else `en` (`i18n/__init__.py:38`, `:41`). A door sends `Accept-Language` on every call. The per-member field
-  comes with 1.5 (D1-22); the header stays read until major 2.
+  comes with 1.6 (D1-22); the header stays read until major 2.
 - Reads carry `ETag`; the same read with `If-None-Match` answers `304`. A thread read with `?after=<message id>` returns only the newer lines and says so.
   **1.3, what the engine serves:** the ETag is on `GET /plays` and `GET /plays/{id}/messages` (`main.py:38`), with
   `Cache-Control: no-cache`; a 304 has no body (`main.py:183` to `:193`). `GET /next` and `GET /dashboard` carry it too
@@ -98,7 +118,7 @@ asks the person to give support (`main.py:221`; the 500 also carries it as `requ
 | `POST /plays/{id}/rename` | `{name}` | `PlayReply` | |
 | `POST /plays/{id}/undo` | | `PlayReply` | within the undo window after a confirm |
 | `POST /plays/clear` | | `{cleared}` | the caller's drafts |
-| `POST /ask` | `AskIn {text}` | `AskOut` | home's chat: an answer, or a play to open with words, or a new play |
+| `POST /ask` **1.5: shape fixed** | `AskIn {text}` (4,000 characters at most; past 1,000 read as a paste) | `AskOut` | home's chat: an answer, or a play to open with words, or a new play (section 3.9; `api/ask.py:106`) |
 | `GET /today` | | `Today {line, items[], older[], feedback?}` | no model call; 1.4: `status` with `action` (section 3.8) |
 | `POST /today/dismiss` **new 1.4, not served yet** | `DismissIn {id}` | `Dismissed` | a chat offer put away by its X, the caller's own (S762; section 3.8) |
 | `GET /plays/{id}/stats` | | `Stats` | |
@@ -115,7 +135,7 @@ asks the person to give support (`main.py:221`; the 500 also carries it as `requ
 | `POST /next/{id}/do` **new 1.3, not served yet** | | `TaskAction` | the prepared action (section 3.6) |
 | `POST /next/{id}/snooze` **new 1.3, not served yet** | `{until: tomorrow \| next_week \| <ISO day>}` | `Task` | 422 `bad_until` for a day not ahead |
 | `POST /next/{id}/done`, `/dismiss`, `/accept` **new 1.3, not served yet** | | `Task` | a second call answers the same; `accept` turns a proposal into a task, `dismiss` drops it (the engine keeps the proposal's own reason, spec 7.9); either on a task that isn't a proposal: 409 `not_a_proposal` |
-| `POST /next/bulk` **new 1.3, not served yet** | `{ids: [string], action: snooze \| done, until?}` (max 100) | `{changed: int}` | several at once ("snooze everything to Monday") |
+| `POST /next/bulk` **new 1.3, not served yet** | `{ids: [string], action: snooze \| done \| dismiss, until?}` (max 100; `dismiss` new 1.5) | `{changed: int}` | several at once ("snooze everything to Monday"); `dismiss` changes proposals only, a task that isn't one is left and not counted (no 409 in a bulk call) |
 | `GET /dashboard` **new 1.3, not served yet** | | `Dashboard` | ETag; the dashboard's rows 1 and 2 in one call (A13, W2-4), no model call (section 3.6) |
 | `GET /lists/{list_id}?status=&offset=0&limit=200` **new 1.3** | | `List` | a play's companies as rows; the list id is the play's id (section 3.7; `api/lists.py:85`) |
 | `GET /lists/{list_id}/export?status=` **new 1.3** | | CSV | `text/csv; charset=utf-8`, an attachment (section 3.7; `api/lists.py:98`) |
@@ -169,6 +189,12 @@ line}`, `main.py:156`). A door may offer Retry after that many seconds; it never
 `start_after_end`, `bad_days` (422, `model/work_hours.py:189`), `not_found` (404, while `ENGINE_OWN_HOURS` is off), and
 as on the other settings routes `no_active_org` (409) and `settings_unavailable` (503); on `POST /today/dismiss`,
 `not_a_chat_row` (422), `no_active_org` (409), `dismiss_unavailable` (503).
+
+**New 1.5, the codes of `POST /ask`** (served; E-AK1's recordings): `empty_text` (422), `no_active_org` (409),
+`play_store_unavailable` (503) carry no `line`, so the door says its own words; `database_unavailable` and
+`brain_unavailable` (503), `too_many_requests` and `limit_reached` (429) carry a `line` in the person's language; a 500
+is `{detail: internal_error, request_id, line}` (`main.py:233`). A 429 sends `Retry-After`; a door never retries on
+its own.
 
 ## 3. Shapes
 
@@ -523,7 +549,11 @@ Task:
   overdue: bool
   status: open | snoozed | done | dismissed
   snoozed_until: string | null      # ISO day
-  owner: {id, initials, mine: bool}
+  owner: {id, initials, mine: bool}  # 1.5: initials "" when the workspace knows no name for them (the door draws
+                                    # its placeholder); the name as the web reads it: user_profiles.display_name,
+                                    # else org_seats.user_name, else the email before the @; the initials the web's
+                                    # rule (src/features/people/initials.ts): the first letters of the first and last
+                                    # word, upper case, at most two
   proposed: bool                    # a proposal: Accept or Dismiss in place of Do and Done
   source: {kind: string, id: string}   # the row that caused it (spec 7.9: a task is a row with a source)
   prepared: {kind: draft | number | brief | thread | fix, id: string | null, line: string | null} | null
@@ -531,7 +561,11 @@ Task:
                                     # An unknown kind renders as "Open"
 
 TaskAction:                         # POST /next/{id}/do
-  kind: open_thread | open_play | call | open_brief | done
+  kind: open_thread | open_play | call | open_brief | done | unavailable
+                                    # 1.5 unavailable: the engine can't do it yet (a merge of two records); the task
+                                    # stays open and unchanged
+  line: string | null               # new 1.5: with unavailable, why, in the person's language ("Merging two records
+                                    # isn't ready yet; merge them in your CRM."); null on the other kinds
   path: string | null               # the engine read the door opens: /conversations/{play_id}/{contact_id} or
                                     # /plays/{id}/messages; a send still goes through that play's own yes
   number: string | null             # call: the number to dial
@@ -556,7 +590,16 @@ Tile:
 ```
 
 Rendering rules added: a `Task.prepared` of unknown kind renders as "Open"; a count with no `href` is text; the door
-never reorders groups, tasks, tiles or counts. The team view (`view=team`), assignment and the dashboard's rows 3 and 4
+never reorders groups, tasks, tiles or counts. **1.5:** a `TaskAction` of unknown kind shows its `line`, or nothing,
+and keeps the task as it is.
+
+**New 1.5, what the actions do** (lane E's ASK of 2026-12-19 22:00):
+- **`/do` on a chat reminder:** with nothing to open, it closes the reminder and answers `done` with the task as it is
+  now (`status: done`); with a person, a thread or a number, it answers that kind and the task stays open until Done.
+- **A reminder over a set** ("remind me Monday about these five"): on its day only its task, the walk as `prepared`
+  (`kind: brief`, `line` the walk's first line). No chat message, so it doesn't show twice; Today's line may count it.
+- **A dashboard count that doesn't exist yet** (`replies.answered_by_sellton`, `waiting.posts`) is left out, never 0:
+  the door draws the counts it gets. The team view (`view=team`), assignment and the dashboard's rows 3 and 4
 are not in 1.3 (section 8).
 
 ### 3.7 New 1.3: the list view (E-LV1, E-LV1b; spec A4, A9; `api/lists.py`, `plays/list_view.py`, `plays/list_actions.py`)
@@ -660,6 +703,85 @@ off at once and puts them back with the error line on a failure (the phone's A24
 `ENGINE_PLAY_FIXES_2` says: the switch decides only when an offer settles or lapses by itself (`plays/chat_tasks.py:173`,
 `:200`).
 
+### 3.9 New 1.5: the ask's answer (`POST /ask`; `api/ask.py:106`; E-AK1's recordings)
+
+Served. Every 200 answer carries all ten fields, null (or `[]`) when they don't apply. The door draws `messages`,
+`people` and `taps` in that order; at most one of `open`, `start` and `confirm` is set (so in every recording), and the
+door acts on it.
+
+```yaml
+AskOut:
+  messages: [{text: string}]        # what Sellton says, in the person's language; [] when the answer only opens
+  people: [AskPerson] | null        # a list of people ("who replied this week?", cold leads); null otherwise (S222)
+  taps: [AskTap]                    # in the engine's order; [] for none
+  open: AskOpen | null              # where the door goes, with `say` when it is a play
+  say: string | null                # with open.play_id only: the words the door sends that play once it is open
+                                    # (POST /plays/{id}/input), as the person's
+  start: string | null              # the words that start a new play: the door calls POST /plays {text: start}
+  confirm: {start: string} | null   # asked first ("Start a play for ...?", S230): "Start this play" comes back to
+                                    # /ask as words and its answer carries `start`
+  keep_file: {doc_id: string, name: string} | null
+                                    # the yes to "Keep it in your files?" after a document was read (S350): the file
+                                    # the door keeps in Your links and files; null otherwise
+  undo: {kind: never_write, path: string, until: string} | null
+                                    # an answer that can be undone for a moment (S673): POST `path` before `until` (ISO)
+  brief: AskBrief | null            # a calendar meeting's brief for the brief screen (S337); null otherwise
+
+AskPerson:                          # S222
+  contact_id: string
+  name: string
+  company: string | null
+  play_id: string | null
+  status: string                    # their label, as Conversations has them (meeting_requested, lead, ...); an
+                                    # unknown one is drawn as nothing
+  last: string | null               # what happened last, a key (emailed, replied, ...), never words
+  last_at: string | null            # ISO
+  line: string | null               # the words to show ("Emailed Thu 24 Sep."), in the person's language
+  draft: {subject: string, body: string, play_id: string} | null   # a draft waiting for them
+
+AskTap:
+  kind: say | open                  # an unknown kind: not drawn
+  text: string                      # the chip's words; a `say` sends them back to /ask as the person's words
+  company_id: string                # open only: the company the chip opens (ask_company.py:143)
+
+AskOpen:                            # exactly one key
+  play_id: string                   # the play (with `say`: send it there)
+  contact_id: string                # the person
+  company_id: string                # the company
+  review: drafts | replies          # Review all on that kind (S228)
+  tab: today | crm_settings         # a screen of the door's; crm_settings new 1.5, not served yet (E-C1, behind
+                                    # ENGINE_CRM_SYNC_ANSWER): the door's CRM settings, wherever it keeps them; an
+                                    # unknown tab: the door opens nothing and shows `messages`
+
+AskBrief:                           # S337; api/calendar_brief.py:491 (its code comment in ask.py is older)
+  event_id: string
+  play_id: string | null            # the play that has this meeting, if one does
+  start: string                     # ISO
+  end: string | null                # ISO
+  at: string                        # the start in the person's clock ("14:30")
+  company: string | null
+  domain: string | null
+  coming: [{name: string, email: string, domain: string}]   # "" when not known
+  facts: [string]
+  emails: [object]                  # the last three emails with them (to, on, subject)
+  mailed: object | null             # who emailed them last, and when
+  signals: [object]                 # their news (title, on, type)
+  moved_from: string | null         # ISO: the meeting was moved from then
+  spoken: [string]                  # drive mode's four lines at most
+  talking_points: [object]          # S459
+  asked: string | null              # what they asked for, in their words
+  join_url: string | null
+  recap: object | null              # S459: the recap draft inline, after the meeting
+  recap_draft_id: string | null
+  recap_play_id: string | null
+  open_with: [object]               # S623: the opening lines, when no play has the meeting
+                                    # The brief screen draws what it knows and ignores the rest: its inner shapes are
+                                    # fixed when a second door reads them (the phone's screen is the only one today)
+```
+
+Errors and limits: section 2's codes of `POST /ask`. A line's `card` never reaches the door (E-AK1). Not recorded,
+described here: the 500 and `brain_unavailable`; `Retry-After` on a 429.
+
 ## 4. Cards (by `card.kind`)
 
 Existing: `company`, `person`, `draft`, `followup_draft`, `reply_draft`, `readback`, `signal`, `offer`, `wait`, `roles`, `connect_mailbox`, `add_card`, `raise_cap`, `reminder`, `missed`, `start`, `one_reminder`, `sent`. Each card's fields are the engine's today (`checked` with `line` and `sources_line` on the three draft cards; `photo_url`, `mobile`, `mobile_status` on a person; `event` on a signal; `employees`, `match_reason`, `logo` on a company).
@@ -705,6 +827,20 @@ Fact:   {text, start: int, end: int, source: {kind, name, url: string | null, da
 
 The door never reads tables. The engine's stores are the contract between E and D: `engine_actions`, `engine_send_counters`, `play_messages` (exist); `play_members`, `person_events`, `member_settings`, `connections`, `signals`, `account_people`, `account_relations`, `play_templates`, `playbook_entries`, `play_steps`, `tool_log`, `engine_limits`, `engine_pacing`, `engine_workers`, `chat_lines`, `feedback`, `workspace_switch` (migration steps 0 to 5). Each lands with a contract test in the pg suite before the engine reads it.
 
+**New 1.5, the engine's rows in `tasks`** (decision 77, 552; behind `ENGINE_TASKS_ROWS`, off). The web reads `tasks`
+too, so the engine's rows keep every web workflow off (read against the web's `stage` `a96d8a54`):
+- `task_type` NULL. The column is an enum whose every value has a web path (`manual_outreach` sends on approve,
+  `crm_task` goes to the CRM outbox, `review_draft` and `meeting` have CHECKs, `call` its own handler); with NULL,
+  `PATCH /api/tasks/[id]` is a plain update, and the old Tasks list, its stats and the dashboard queue leave the row out.
+- No `metadata.channel` (`linkedin` alone takes the web's LinkedIn decline path); the engine's own fields under
+  `metadata.engine`.
+- `source_kind`, `source_id` set (552: `play_reply`, `chat_task`, ...); `proposed`, `prepared_kind`, `prepared_id`,
+  `snoozed_until` as `Task` says.
+- `assigned_to_user_id` the owner's Clerk id; `created_by_user_id` the same, or `engine` when no person asked.
+- No `deal_id` until deals (it is what the CRM push keys on).
+- `status` within the enum: `open` pending, `snoozed` pending with `snoozed_until`, `done` completed, `dismissed`
+  cancelled.
+
 ## 7. Versions
 
 | Version | Date | Change |
@@ -714,8 +850,9 @@ The door never reads tables. The engine's stores are the contract between E and 
 | 1.2 | 2026-11-16 (D1-4) | what the engine serves at `e64fea74`, fixed: the `PlayReply` fields `event`, `understood`, `delete`, `undo`, `signals`, `target_count`, `stopped_because`, `stopped_at`, `settings`; `refs.decided`; the card kinds `reply`, `add_link`, `called`, `cards`, `edit`, `skip_followup`, `attach`, `suggestion`; the card keys `close`, `fact`, `left_out`; `PATCH /plays/{id}/settings`; the play's `Stats` with `conversion.replies_by_kind`; `/plays/overview`, `/stats`; the onboarding routes and the sample; the mailbox routes; `/conversations` as built. All additive |
 | 1.3 | 2026-12-04 (D1-11) | read against `5db7c96`: the settings' shapes and routes (`Settings`, `SettingsIn`, `AwayIn`, `Learned`; `PUT`/`DELETE /settings/away`, `GET`/`DELETE /settings/learned`) and their codes; `limits` in `Settings` and the 422 `until_too_far` (not served yet, lane E); `too_large` as the 413 (`too_big` accepted to major 2); the codes `plays_unavailable`, `too_late`; a `say` sends its `text` (`words` accepted to major 2); the alternatives `one_reminder`, `open_play`; the `text` card; `status` without `done` (accepted to major 2); a POST's `after` and lines; `retry_after_seconds: null` at 10 seconds; the wait kind `grow`; the headers in and out; `retry_after_seconds` 30 and `Retry-After` on `database_unavailable` (not served yet, E-R2b); `/next`, its actions, `/dashboard` and the `Next`, `Task`, `TaskAction`, `Dashboard`, `Tile` shapes (not served yet, E-T1). All additive; 2026-12-14: the list view's routes, shapes and codes, read against `b2c42294` (section 3.7) |
 | 1.4 | 2026-12-14 (D1; E-PH6b, GAP-1068 (3)) | read against `b2c42294`, not served yet (lane E): `hours` on `Settings` and `PUT /settings/hours` with `Hours`, `HoursIn` and their codes, behind `ENGINE_OWN_HOURS`; `Today.status` fixed as served, with `action: resume_sending`; `POST /today/dismiss` with `DismissIn`, `Dismissed`; S830's billing pause proposed (section 8). All additive |
-| 1.5 | wave 2 (D1-22) | was "1.4" until 2026-12-14, "1.3" until 2026-12-04: the interpretation card's chips, the autonomy scope (with "yours to send" as the fourth sending answer, and the draft's "yours to send" state on the play), the per-member language field, the interviewer card, the takeover question kind, the batch digest line (spec 7.6.10) |
-| 1.6 | wave 3 (D1-26) | was "1.5" until 2026-12-14, "1.4" until 2026-12-04: the LinkedIn cards, the network list card, the extension's shapes |
+| 1.5 | 2026-12-21 (D1-29; draft) | read against `5496266`: `AskOut` and its shapes and codes fixed as served (section 3.9); `open.tab: crm_settings` (not served yet, E-C1); Next: `bulk` `dismiss`, `TaskAction.kind: unavailable` with `line`, the reminder and set rules, `owner.initials` may be `""`, dashboard counts left out until they exist (section 3.6); the engine's rows in `tasks` (section 6). All additive |
+| 1.6 | wave 2 (D1-22) | was "1.5" until 2026-12-21, "1.4" until 2026-12-14, "1.3" until 2026-12-04: the interpretation card's chips, the autonomy scope (with "yours to send" as the fourth sending answer, and the draft's "yours to send" state on the play), the per-member language field, the interviewer card, the takeover question kind, the batch digest line (spec 7.6.10) |
+| 1.7 | wave 3 (D1-26) | was "1.6" until 2026-12-21, "1.5" until 2026-12-14, "1.4" until 2026-12-04: the LinkedIn cards, the network list card, the extension's shapes |
 
 ## 8. Still proposed (planning session 2026-10-26; status 2026-12-14)
 
