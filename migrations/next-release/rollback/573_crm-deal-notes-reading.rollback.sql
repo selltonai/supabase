@@ -1,5 +1,8 @@
 -- ============================================================
 -- Rollback: 573_crm-deal-notes-reading
+-- Order:    first CRM_NOTES_READING_ENABLED=0 on the Modal server, then the Modal release before the notes, then this file. The Modal of
+--           the notes asks these tables and functions; without them it takes every deal for unread and writes no follow-up. Forward it
+--           is the other way round: 573 before Modal.
 -- Drops the readings and the lines (the notes themselves stay), and puts back 535's add_crm_deal_note, 511's crm_sync_timeline and
 -- 477's counter kinds. Texts already longer than the old limits stay as they are. Jobs and counters of the reading are deleted.
 -- ============================================================
@@ -21,7 +24,7 @@ DROP TRIGGER IF EXISTS trg_crm_note_deal_reopened ON public.deals;
 
 DROP FUNCTION IF EXISTS public.crm_last_contact(text, uuid[]);
 DROP FUNCTION IF EXISTS public.crm_set_note_line_task(text, uuid, uuid);
-DROP FUNCTION IF EXISTS public.crm_edit_deal_note_line(text, uuid, uuid, text, text, text, date);
+DROP FUNCTION IF EXISTS public.crm_edit_deal_note_line(text, uuid, uuid, text, text, text, date, boolean);
 DROP FUNCTION IF EXISTS public.crm_fail_note_reading(text, uuid, text);
 DROP FUNCTION IF EXISTS public.crm_save_note_reading(text, uuid, timestamptz, jsonb, jsonb);
 DROP FUNCTION IF EXISTS public.crm_note_lines_seen(uuid);

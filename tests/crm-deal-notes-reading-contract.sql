@@ -68,6 +68,10 @@ BEGIN
   INSERT INTO deal_activities (deal_id, organization_id, activity_type, title, metadata, created_at)
   VALUES (d, 'nr-a', 'note', 'Old', '{"content": "An imported note"}', now() - interval '40 days') RETURNING id INTO n;
   PERFORM pg_temp.expect('an old note waits for the follow-up', pg_temp.mark(d), 'later');
+  UPDATE deal_activities SET metadata = metadata || '{"content": "Somebody wrote it anew"}' WHERE id = n;
+  PERFORM pg_temp.expect('an old typed note changed now', pg_temp.mark(d), 'soon');
+  UPDATE deal_activities SET metadata = metadata || '{"source": "crm_connect", "content": "Changed there"}' WHERE id = n;
+  PERFORM pg_temp.expect('an old CRM note changed', pg_temp.mark(d), 'later');
   DELETE FROM deal_activities WHERE id = n;
   PERFORM pg_temp.expect('an old note deleted', pg_temp.mark(d), 'later');
   INSERT INTO deal_activities (deal_id, organization_id, activity_type, title, metadata) VALUES (d, 'nr-a', 'stage_change', 'Moved', '{}');
@@ -97,6 +101,21 @@ BEGIN
   PERFORM pg_temp.expect('pinned only', pg_temp.mark(d), 'read');
   UPDATE contact_notes SET content = 'Likes mail' WHERE id = n;
   PERFORM pg_temp.expect('a changed note of a person', pg_temp.mark(d), 'soon');
+  INSERT INTO contact_notes (organization_id, contact_id, content, created_at) VALUES ('nr-a', ann, 'Years ago', now() - interval '400 days') RETURNING id INTO n2;
+  PERFORM pg_temp.expect('an old note of a person', pg_temp.mark(d), 'later');
+  UPDATE contact_notes SET content = 'Still true' WHERE id = n2;
+  PERFORM pg_temp.expect('changed now', pg_temp.mark(d), 'soon');
+  DELETE FROM contact_notes WHERE id = n2;
+  -- a note typed on another deal of the same person: its copy at the person marks only that deal
+  INSERT INTO companies (organization_id, name) VALUES ('nr-a', 'Quill North') RETURNING id INTO f;
+  d2 := pg_temp.deal('nr-a', f, ann, 'Second deal');
+  PERFORM pg_temp.mark(d), pg_temp.mark(d2);
+  a := add_crm_deal_note(d2, 'nr-a', 'nr-u1', 'Of the second deal', ann);
+  PERFORM pg_temp.expect('the deal it was typed on', pg_temp.mark(d2), 'soon');
+  PERFORM pg_temp.expect('the other deal', pg_temp.mark(d), 'read');
+  DELETE FROM contact_notes WHERE id = (a.metadata->>'contact_note_id')::uuid;
+  PERFORM pg_temp.expect('its copy deleted', pg_temp.mark(d), 'read');
+  DELETE FROM deals WHERE id = d2;
   INSERT INTO contact_notes (organization_id, contact_id, content) VALUES ('nr-a', bob, 'Signs contracts') RETURNING id INTO n2;
   PERFORM pg_temp.expect('a person not on the deal', pg_temp.mark(d), 'read');
   INSERT INTO deal_people (deal_id, organization_id, contact_id, role) VALUES (d, 'nr-a', bob, 'other');
@@ -188,6 +207,12 @@ BEGIN
   PERFORM pg_temp.expect('edited', concat_ws('|', l.state, l.text, l.due_on, l.edited_by, l.edited_at IS NOT NULL), 'edited|Send the long offer|2027-01-04|nr-u1|t');
   SELECT * INTO l FROM crm_edit_deal_note_line('nr-a', d, l.id, 'nr-u1', 'edit', NULL, '2027-01-05');
   PERFORM pg_temp.expect('the date only', concat_ws('|', l.state, l.text, l.due_on), 'edited|Send the long offer|2027-01-05');
+  SELECT * INTO l FROM crm_edit_deal_note_line('nr-a', d, l.id, 'nr-u1', 'edit', p_clear_due_on => true);
+  PERFORM pg_temp.expect('the date taken off', concat_ws('|', l.state, l.text, COALESCE(l.due_on::text, 'none')), 'edited|Send the long offer|none');
+  SELECT * INTO l FROM crm_edit_deal_note_line('nr-a', d, l.id, 'nr-u1', 'edit', 'Send the long offer', '2027-01-05', false);
+  PERFORM pg_temp.expect('and set again', l.due_on::text, '2027-01-05');
+  PERFORM pg_temp.refused('a date and none', format('SELECT crm_edit_deal_note_line(%L, %L, %L, %L, %L, NULL, %L, true)', 'nr-a', d, l.id, 'nr-u1', 'edit', '2027-01-05'), 'input_invalid');
+  PERFORM pg_temp.refused('off with another action', format('SELECT crm_edit_deal_note_line(%L, %L, %L, %L, %L, NULL, NULL, true)', 'nr-a', d, l.id, 'nr-u1', 'done'), 'input_invalid');
   SELECT * INTO l FROM crm_edit_deal_note_line('nr-a', d, l.id, 'nr-u1', 'done');
   PERFORM pg_temp.expect('done', l.state, 'done');
   SELECT * INTO l FROM crm_edit_deal_note_line('nr-a', d, l.id, 'nr-u1', 'restore');
@@ -316,6 +341,22 @@ BEGIN
   PERFORM pg_temp.expect('last contact', (SELECT string_agg(concat_ws('|', k.kind, now() - k.at, k.provider), ',' ORDER BY k.kind)
     FROM crm_last_contact('nr-a', ARRAY[ann, bob, cy, ann]) k), 'call|5 days|acme_crm,note|7 days|acme_crm');
   PERFORM pg_temp.expect('of another workspace', (SELECT count(*)::text FROM crm_last_contact('nr-b', ARRAY[ann])), '0');
+  -- a call or meeting that stands on the deal only and names the person; a note there, an open call and one to come do not count
+  UPDATE crm_external_ids SET private_remote_at = NULL, remote_deleted_at = NULL, tombstoned_at = NULL, sellton_id = bob WHERE connection_id = c AND object = 'person' AND remote_id = '1';
+  IF NOT FOUND THEN INSERT INTO crm_external_ids (organization_id, connection_id, object, sellton_id, remote_id) VALUES ('nr-a', c, 'person', bob, '1'); END IF;
+  FOR x IN SELECT * FROM (VALUES ('m1', 'activity', 'meeting', true, interval '4 days'), ('m2', 'activity', 'call', false, interval '3 days'),
+                                 ('m3', 'activity', 'task', true, interval '2 days'), ('m4', 'note', NULL, NULL, interval '1 day')) q(k, obj, kind, done, ago) LOOP
+    INSERT INTO crm_timeline_items (connection_id, object, remote_id, organization_id) VALUES (c, x.obj, x.k, 'nr-a');
+    INSERT INTO crm_timeline_names (connection_id, object, remote_id, named) VALUES (c, x.obj, x.k, 'deal:1'), (c, x.obj, x.k, 'person:1');
+    INSERT INTO deal_activities (id, deal_id, organization_id, activity_type, title, created_at, metadata)
+    VALUES (crm_timeline_id(c, x.obj, x.k, 'deal'), d, 'nr-a', 'note', 'x', now() - x.ago,
+            jsonb_strip_nulls(jsonb_build_object('source', 'crm_connect', 'crm_connection_id', c, 'crm_object', x.obj, 'crm_remote_id', x.k, 'kind', x.kind, 'done', x.done, 'content', 'x')));
+  END LOOP;
+  PERFORM pg_temp.expect('a meeting on the deal', (SELECT concat_ws('|', k.kind, now() - k.at, k.provider) FROM crm_last_contact('nr-a', ARRAY[bob]) k), 'meeting|4 days|acme_crm');
+  UPDATE deal_activities SET created_at = now() - interval '20 days' WHERE id = crm_timeline_id(c, 'activity', 'm1', 'deal');
+  PERFORM pg_temp.expect('the newer of the two places', (SELECT concat_ws('|', k.kind, now() - k.at) FROM crm_last_contact('nr-a', ARRAY[bob]) k), 'note|7 days');
+  UPDATE deal_activities SET created_at = now() + interval '1 day' WHERE id = crm_timeline_id(c, 'activity', 'm1', 'deal');
+  PERFORM pg_temp.expect('one to come', (SELECT k.kind FROM crm_last_contact('nr-a', ARRAY[bob]) k), 'note');
   PERFORM pg_temp.refused('too many people', 'SELECT * FROM crm_last_contact(''nr-a'', ARRAY(SELECT gen_random_uuid() FROM generate_series(1, 1001)))', 'input_invalid');
 
   -- the job and the counter

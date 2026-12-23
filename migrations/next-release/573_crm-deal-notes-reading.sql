@@ -18,6 +18,7 @@
 --            deal's "What we know").
 -- Contract:  Additive, but for the longer texts of 5. The signatures of the replaced functions are unchanged.
 -- Depends:   350, 367, 459, 477, 480, 486, 511, 535, 540.
+-- Order:     this first, then selltonai-modal, then selltonai. Back: see the rollback file.
 -- Rollback:  rollback/573_crm-deal-notes-reading.rollback.sql
 -- ============================================================
 
@@ -117,7 +118,8 @@ IMMUTABLE
 AS $$ SELECT p_metadata->>'crm_object' IS DISTINCT FROM 'activity' OR COALESCE(p_metadata->>'done', '') = 'true' $$;
 
 -- The deals p_deal_ids[i] have something new, dated p_dates[i]. Within 2 days: read 10 minutes from now, so a burst of notes is
--- read once; older (an import): when the next follow-up is due. A deal marked in this transaction already is left as it is.
+-- read once; older (an import): when the next follow-up is due. A typed note that somebody
+-- changes is dated now, however old it is. A deal marked in this transaction already is left as it is.
 CREATE OR REPLACE FUNCTION public.crm_mark_note_readings(
   p_deal_ids uuid[],
   p_dates    timestamptz[]
@@ -161,7 +163,7 @@ AS $$
     LEFT JOIN LATERAL (
       SELECT max(GREATEST(
                (SELECT max(n.created_at) FROM public.contact_notes n
-                 WHERE n.contact_id = w.contact_id AND n.organization_id = d.organization_id),
+                 WHERE n.contact_id = w.contact_id AND n.organization_id = d.organization_id AND n.note_type IS DISTINCT FROM 'deal'),
                (SELECT max(a.occurred_at) FROM public.contact_activities a
                  WHERE a.contact_id = w.contact_id AND a.organization_id = d.organization_id AND a.activity_type::text = 'note'
                    AND a.metadata->>'source' = 'crm_connect' AND public.crm_note_readable(a.metadata)))) AS newest
@@ -198,15 +200,18 @@ BEGIN
   ELSIF TG_TABLE_NAME = 'company_activities' THEN
     SELECT array_agg(o.company_id), array_agg(o.created_at), array_agg(o.id), bool_or(o.metadata->>'source' = 'crm_connect')
       INTO v_firms, v_dates, v_gone, v_crm FROM old_rows o WHERE o.activity_type::text = 'note_added';
-  ELSIF TG_TABLE_NAME = 'contact_notes' THEN
+  ELSIF TG_TABLE_NAME = 'contact_notes' THEN      -- note_type deal: the copy of a deal's note or a task's instruction, never read here
     IF TG_OP = 'INSERT' THEN
-      SELECT array_agg(n.contact_id), array_agg(n.created_at) INTO v_people, v_dates FROM new_rows n;
+      SELECT array_agg(n.contact_id), array_agg(n.created_at) INTO v_people, v_dates FROM new_rows n
+       WHERE n.note_type IS DISTINCT FROM 'deal';
     ELSIF TG_OP = 'DELETE' THEN
-      SELECT array_agg(o.contact_id), array_agg(o.created_at), array_agg(o.id) INTO v_people, v_dates, v_gone FROM old_rows o;
+      SELECT array_agg(o.contact_id), array_agg(o.created_at), array_agg(o.id) INTO v_people, v_dates, v_gone FROM old_rows o
+       WHERE o.note_type IS DISTINCT FROM 'deal';
     ELSE
-      SELECT array_agg(x.contact_id), array_agg(n.created_at) INTO v_people, v_dates
+      SELECT array_agg(x.contact_id), array_agg(CASE WHEN n.content IS DISTINCT FROM o.content THEN now() ELSE n.created_at END)
+        INTO v_people, v_dates
         FROM new_rows n JOIN old_rows o ON o.id = n.id CROSS JOIN LATERAL (VALUES (n.contact_id), (o.contact_id)) x(contact_id)
-       WHERE n.content IS DISTINCT FROM o.content OR n.contact_id <> o.contact_id;
+       WHERE (n.content IS DISTINCT FROM o.content OR n.contact_id <> o.contact_id) AND n.note_type IS DISTINCT FROM 'deal';
     END IF;
   ELSIF TG_TABLE_NAME = 'deal_files' THEN
     IF TG_OP = 'INSERT' THEN
@@ -300,6 +305,8 @@ BEGIN
         AND n->v_parent IS NOT DISTINCT FROM o->v_parent
         AND public.crm_note_readable(NEW.metadata) = public.crm_note_readable(OLD.metadata) THEN
     RETURN NULL;
+  ELSIF n->'metadata'->>'source' IS DISTINCT FROM 'crm_connect' THEN   -- typed here, changed by somebody now
+    v_at := now();
   END IF;
   v_parents := ARRAY[(n->>v_parent)::uuid, (o->>v_parent)::uuid];
   IF TG_TABLE_NAME = 'deal_activities' THEN
@@ -588,8 +595,8 @@ AS $$
 $$;
 
 -- 4. The owner's corrections and the step's task ------------------------------------------------------------------------------
--- edit: the owner's text and date (one that is NULL stays as it is); remove, done; restore: active again, or edited when the text is
--- the owner's.
+-- edit: the owner's text and date (one that is NULL stays as it is; p_clear_due_on takes the date off); remove, done; restore:
+-- active again, or edited when the text is the owner's.
 CREATE OR REPLACE FUNCTION public.crm_edit_deal_note_line(
   p_organization_id text,
   p_deal_id         uuid,
@@ -597,27 +604,32 @@ CREATE OR REPLACE FUNCTION public.crm_edit_deal_note_line(
   p_actor_user_id   text,
   p_action          text,
   p_text            text DEFAULT NULL,
-  p_due_on          date DEFAULT NULL
+  p_due_on          date DEFAULT NULL,
+  p_clear_due_on    boolean DEFAULT false
 ) RETURNS SETOF public.deal_note_lines
 LANGUAGE plpgsql
 SECURITY DEFINER
 SET search_path = public, pg_temp
 AS $$
 DECLARE
-  v_text text := NULLIF(btrim(p_text), '');
+  v_text  text := NULLIF(btrim(p_text), '');
+  v_clear boolean := COALESCE(p_clear_due_on, false);
 BEGIN
   IF p_action IS NULL OR p_action NOT IN ('edit', 'remove', 'done', 'restore') THEN
     RAISE EXCEPTION 'crm_edit_deal_note_line: edit, remove, done or restore' USING ERRCODE = '22023', DETAIL = 'input_invalid';
   END IF;
-  IF p_action = 'edit' AND ((v_text IS NULL AND (p_text IS NOT NULL OR p_due_on IS NULL)) OR length(v_text) > 400) THEN
+  IF p_action = 'edit' AND ((v_text IS NULL AND (p_text IS NOT NULL OR (p_due_on IS NULL AND NOT v_clear))) OR length(v_text) > 400) THEN
     RAISE EXCEPTION 'crm_edit_deal_note_line: a text of 1 to 400 characters' USING ERRCODE = '22023', DETAIL = 'input_invalid';
+  END IF;
+  IF v_clear AND (p_action <> 'edit' OR p_due_on IS NOT NULL) THEN
+    RAISE EXCEPTION 'crm_edit_deal_note_line: a date, or no date' USING ERRCODE = '22023', DETAIL = 'input_invalid';
   END IF;
   RETURN QUERY
   UPDATE public.deal_note_lines l
      SET state = CASE p_action WHEN 'edit' THEN 'edited' WHEN 'remove' THEN 'removed' WHEN 'done' THEN 'done'
                                ELSE CASE WHEN l.edited_at IS NOT NULL THEN 'edited' ELSE 'active' END END,
          text = CASE WHEN p_action = 'edit' THEN COALESCE(v_text, l.text) ELSE l.text END,
-         due_on = CASE WHEN p_action = 'edit' THEN COALESCE(p_due_on, l.due_on) ELSE l.due_on END,
+         due_on = CASE WHEN v_clear THEN NULL WHEN p_action = 'edit' THEN COALESCE(p_due_on, l.due_on) ELSE l.due_on END,
          edited_by = CASE WHEN p_action = 'edit' THEN p_actor_user_id ELSE l.edited_by END,
          edited_at = CASE WHEN p_action = 'edit' THEN now() ELSE l.edited_at END,
          updated_at = now()
@@ -644,7 +656,8 @@ BEGIN
 END;
 $$;
 
--- The newest past note, call, meeting or email of a CRM on each person. An activity that is open there, a task, and one dated in the
+-- The newest past note, call, meeting or email of a CRM on each person, and the newest call or meeting that stands on a deal and names
+-- the person (a connection may show a record at its first place only). An activity that is open there, a task, and one dated in the
 -- future do not count.
 CREATE OR REPLACE FUNCTION public.crm_last_contact(p_organization_id text, p_contact_ids uuid[])
 RETURNS TABLE (contact_id uuid, kind text, at timestamptz, provider text)
@@ -663,13 +676,24 @@ BEGIN
          (SELECT c.provider FROM public.crm_connections c WHERE c.id::text = n.connection_id AND c.organization_id = p_organization_id)
     FROM (SELECT DISTINCT unnest(p_contact_ids) AS id) p
     CROSS JOIN LATERAL (
-      SELECT CASE WHEN a.metadata->>'crm_object' = 'activity' THEN a.metadata->>'kind' ELSE 'note' END AS kind, a.occurred_at,
+      SELECT u.kind, u.occurred_at, u.connection_id FROM (
+      (SELECT CASE WHEN a.metadata->>'crm_object' = 'activity' THEN a.metadata->>'kind' ELSE 'note' END AS kind, a.occurred_at,
              a.metadata->>'crm_connection_id' AS connection_id
         FROM public.contact_activities a
        WHERE a.contact_id = p.id AND a.organization_id = p_organization_id AND a.metadata->>'source' = 'crm_connect'
          AND a.occurred_at <= now() AND public.crm_note_readable(a.metadata)
          AND (a.metadata->>'crm_object' IS DISTINCT FROM 'activity' OR a.metadata->>'kind' IN ('call', 'meeting', 'email'))
-       ORDER BY a.occurred_at DESC, a.id LIMIT 1) n;
+       ORDER BY a.occurred_at DESC, a.id LIMIT 1)
+      UNION ALL
+      (SELECT a.metadata->>'kind', a.created_at, a.metadata->>'crm_connection_id'
+        FROM public.crm_external_ids x
+        JOIN public.crm_timeline_names m ON m.connection_id = x.connection_id AND m.object = 'activity' AND m.named = 'person:' || x.remote_id
+        JOIN public.deal_activities a ON a.id = public.crm_timeline_id(x.connection_id, 'activity', m.remote_id, 'deal')
+       WHERE x.organization_id = p_organization_id AND x.object = 'person' AND x.sellton_id = p.id
+         AND a.organization_id = p_organization_id AND a.activity_type = 'note' AND a.created_at <= now()
+         AND public.crm_note_readable(a.metadata) AND a.metadata->>'kind' IN ('call', 'meeting')
+       ORDER BY a.created_at DESC, a.id LIMIT 1)) u
+       ORDER BY u.occurred_at DESC LIMIT 1) n;
 END;
 $$;
 
@@ -1086,7 +1110,7 @@ BEGIN
     'public.crm_note_lines_seen(uuid)',
     'public.crm_save_note_reading(text, uuid, timestamptz, jsonb, jsonb)',
     'public.crm_fail_note_reading(text, uuid, text)',
-    'public.crm_edit_deal_note_line(text, uuid, uuid, text, text, text, date)',
+    'public.crm_edit_deal_note_line(text, uuid, uuid, text, text, text, date, boolean)',
     'public.crm_set_note_line_task(text, uuid, uuid)',
     'public.crm_last_contact(text, uuid[])'] LOOP
     EXECUTE format('REVOKE ALL ON FUNCTION %s FROM PUBLIC, anon, authenticated', f);
