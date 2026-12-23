@@ -1,6 +1,6 @@
 \set ON_ERROR_STOP on
 
--- 573: public_holidays, workspace_days_off and the two holiday settings. A disposable database only; everything rolls back.
+-- 574: public_holidays, workspace_days_off and the two holiday settings. A disposable database only; everything rolls back.
 BEGIN;
 
 CREATE FUNCTION pg_temp.is(p_ok BOOLEAN, p_what TEXT) RETURNS VOID LANGUAGE plpgsql AS $$
@@ -24,14 +24,14 @@ $$;
 SELECT pg_temp.is((SELECT count(*) FROM public.public_holidays) = 0, 'no holiday is seeded');
 SELECT pg_temp.is((SELECT count(*) FROM public.workspace_days_off) = 0, 'no day off is seeded');
 SELECT pg_temp.is((SELECT bool_and(NOT holidays_enabled AND holiday_countries = '{}') AND count(*) = 2
-                     FROM public.organization_settings WHERE organization_id LIKE 'org_h573_%'),
+                     FROM public.organization_settings WHERE organization_id LIKE 'org_h574_%'),
                   'workspaces from before the migration: switch off, no country');
 
 -- ---------- the settings ----------
 UPDATE public.organization_settings SET holidays_enabled = TRUE, holiday_countries = ARRAY['DE','AT']
- WHERE organization_id = 'org_h573_a';
+ WHERE organization_id = 'org_h574_a';
 SELECT pg_temp.is((SELECT holiday_countries = ARRAY['DE','AT'] FROM public.organization_settings
-                    WHERE organization_id = 'org_h573_a'), 'two countries are kept in order');
+                    WHERE organization_id = 'org_h574_a'), 'two countries are kept in order');
 SELECT pg_temp.is(pg_temp.refused($q$UPDATE public.organization_settings SET holiday_countries = ARRAY['de']$q$, '23514'),
                   'small letters refused');
 SELECT pg_temp.is(pg_temp.refused($q$UPDATE public.organization_settings SET holiday_countries = ARRAY['Germany']$q$, '23514'),
@@ -66,22 +66,22 @@ SELECT pg_temp.is(pg_temp.refused($q$INSERT INTO public.public_holidays (country
 
 -- ---------- workspace_days_off ----------
 INSERT INTO public.workspace_days_off (organization_id, start_date, end_date, name, created_by)
-VALUES ('org_h573_a', '2026-12-24', '2027-01-03', 'Christmas break', 'user_1'),
-       ('org_h573_a', '2027-05-07', '2027-05-07', 'Offsite', NULL),
-       ('org_h573_b', '2027-05-07', '2027-05-07', 'Company day', NULL);
+VALUES ('org_h574_a', '2026-12-24', '2027-01-03', 'Christmas break', 'user_1'),
+       ('org_h574_a', '2027-05-07', '2027-05-07', 'Offsite', NULL),
+       ('org_h574_b', '2027-05-07', '2027-05-07', 'Company day', NULL);
 SELECT pg_temp.is((SELECT bool_and(source = 'manual' AND created_at IS NOT NULL AND updated_at IS NOT NULL)
                      FROM public.workspace_days_off), 'source and times have defaults');
-SELECT pg_temp.is((SELECT string_agg(name, ',') FROM public.workspace_days_off WHERE organization_id = 'org_h573_a'
+SELECT pg_temp.is((SELECT string_agg(name, ',') FROM public.workspace_days_off WHERE organization_id = 'org_h574_a'
                      AND start_date <= '2027-01-01' AND end_date >= '2027-01-01') = 'Christmas break',
                   'a range over the year end holds New Year');
 SELECT pg_temp.is(pg_temp.refused($q$INSERT INTO public.workspace_days_off (organization_id, start_date, end_date, name)
-  VALUES ('org_h573_a', '2027-05-07', '2027-05-06', 'x')$q$, '23514'), 'an end before the start refused');
+  VALUES ('org_h574_a', '2027-05-07', '2027-05-06', 'x')$q$, '23514'), 'an end before the start refused');
 SELECT pg_temp.is(pg_temp.refused($q$INSERT INTO public.workspace_days_off (organization_id, start_date, end_date, name)
-  VALUES ('org_h573_a', '2027-05-07', '2027-05-07', '  ')$q$, '23514'), 'a blank name refused');
+  VALUES ('org_h574_a', '2027-05-07', '2027-05-07', '  ')$q$, '23514'), 'a blank name refused');
 SELECT pg_temp.is(pg_temp.refused($q$INSERT INTO public.workspace_days_off (organization_id, start_date, end_date, name, source)
-  VALUES ('org_h573_a', '2027-05-07', '2027-05-07', 'x', 'crm')$q$, '23514'), 'another source refused');
+  VALUES ('org_h574_a', '2027-05-07', '2027-05-07', 'x', 'crm')$q$, '23514'), 'another source refused');
 SELECT pg_temp.is(pg_temp.refused($q$INSERT INTO public.workspace_days_off (organization_id, start_date, end_date, name)
-  VALUES ('org_h573_missing', '2027-05-07', '2027-05-07', 'x')$q$, '23503'), 'the workspace must exist');
+  VALUES ('org_h574_missing', '2027-05-07', '2027-05-07', 'x')$q$, '23503'), 'the workspace must exist');
 UPDATE public.workspace_days_off SET updated_at = '2020-01-01Z', name = 'Team offsite' WHERE name = 'Offsite';
 SELECT pg_temp.is((SELECT updated_at > '2026-01-01Z' FROM public.workspace_days_off WHERE name = 'Team offsite'),
                   'updated_at is the database''s');
@@ -100,7 +100,7 @@ SELECT pg_temp.is(pg_temp.refused($q$DELETE FROM public.public_holidays$q$, '425
 SELECT pg_temp.is(pg_temp.refused($q$SELECT 1 FROM public.workspace_days_off$q$, '42501'),
                   'the browser key reads no days off');
 SELECT pg_temp.is(pg_temp.refused($q$INSERT INTO public.workspace_days_off (organization_id, start_date, end_date, name)
-  VALUES ('org_h573_a', '2027-05-07', '2027-05-07', 'x')$q$, '42501'), 'the browser key adds no day off');
+  VALUES ('org_h574_a', '2027-05-07', '2027-05-07', 'x')$q$, '42501'), 'the browser key adds no day off');
 SET LOCAL ROLE anon;
 SELECT pg_temp.is(pg_temp.refused($q$SELECT 1 FROM public.public_holidays$q$, '42501'), 'signed out: no holidays');
 SELECT pg_temp.is(pg_temp.refused($q$SELECT 1 FROM public.workspace_days_off$q$, '42501'), 'signed out: no days off');
@@ -110,9 +110,9 @@ SELECT pg_temp.is((SELECT count(*) FROM public.workspace_days_off) = 3, 'the ser
 RESET ROLE;
 
 -- ---------- a deleted workspace ----------
-DELETE FROM public.organization WHERE id = 'org_h573_a';
-SELECT pg_temp.is((SELECT string_agg(organization_id, ',') FROM public.workspace_days_off) = 'org_h573_b',
+DELETE FROM public.organization WHERE id = 'org_h574_a';
+SELECT pg_temp.is((SELECT string_agg(organization_id, ',') FROM public.workspace_days_off) = 'org_h574_b',
                   'days off go with their workspace, the other keeps its own');
 
 ROLLBACK;
-\echo 'public_holidays and workspace_days_off contract (573) passed.'
+\echo 'public_holidays and workspace_days_off contract (574) passed.'

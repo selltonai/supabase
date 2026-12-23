@@ -1,7 +1,7 @@
 -- ============================================================
--- Rollback: 573_public-holidays-and-workspace-days-off
--- Reverses 573: both tables are dropped with their rows (the days off customers typed are lost) and the two settings
--- columns go. Readers treat a missing table or column as "no day off", so sends go on as before 573. The app's days-off
+-- Rollback: 574_public-holidays-and-workspace-days-off
+-- Reverses 574: both tables are dropped with their rows (the days off customers typed are lost) and the two settings
+-- columns go. Readers treat a missing table or column as "no day off", so sends go on as before 574. The app's days-off
 -- list and holiday switch must be rolled back first: their saves would fail.
 -- ============================================================
 SET LOCAL lock_timeout = '10s';

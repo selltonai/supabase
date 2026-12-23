@@ -1,5 +1,5 @@
 -- ============================================================
--- Migration: 573_public-holidays-and-workspace-days-off
+-- Migration: 574_public-holidays-and-workspace-days-off
 -- Date:      2026-12-23
 -- Purpose:   Public holidays and the workspace's own days off (PLAN_PUBLIC_HOLIDAYS_2026_12_18.md, "Confirmed and
 --            contract", Borce 2026-12-19 "Build on defaults"):
@@ -15,7 +15,7 @@
 --            Every reader treats a missing table or column as "no day off".
 -- Depends:   organization, organization_settings, public.update_updated_at_column(). Additive: no existing row,
 --            function or policy is changed. Application code can follow later.
--- Rollback:  rollback/573_public-holidays-and-workspace-days-off.rollback.sql (drops both tables with their rows and
+-- Rollback:  rollback/574_public-holidays-and-workspace-days-off.rollback.sql (drops both tables with their rows and
 --            both columns).
 -- ============================================================
 

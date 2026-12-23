@@ -1,4 +1,4 @@
--- Migration 573's fixture, on a disposable database: Supabase's roles and default privileges (new tables open to anon,
+-- Migration 574's fixture, on a disposable database: Supabase's roles and default privileges (new tables open to anon,
 -- authenticated and service_role, as on the servers), the workspace table, a small organization_settings with two rows
 -- from before the migration, and the shared updated_at trigger function (release_1.0.0).
 DO $$ BEGIN
@@ -23,6 +23,6 @@ BEGIN
 END;
 $$;
 
-INSERT INTO public.organization (id, name) VALUES ('org_h573_a', 'H573 A'), ('org_h573_b', 'H573 B') ON CONFLICT DO NOTHING;
+INSERT INTO public.organization (id, name) VALUES ('org_h574_a', 'H574 A'), ('org_h574_b', 'H574 B') ON CONFLICT DO NOTHING;
 INSERT INTO public.organization_settings (organization_id, timezone)
-VALUES ('org_h573_a', 'Europe/Berlin'), ('org_h573_b', NULL) ON CONFLICT DO NOTHING;
+VALUES ('org_h574_a', 'Europe/Berlin'), ('org_h574_b', NULL) ON CONFLICT DO NOTHING;
