@@ -280,6 +280,17 @@ BEGIN
   PERFORM pg_temp.expect('a CRM note marks', pg_temp.mark(d), 'soon');
   PERFORM crm_sync_timeline('nr-a', c, 'note', r, (SELECT settings FROM crm_connections WHERE id = c));
   PERFORM pg_temp.expect('read again there', pg_temp.mark(d), 'read');
+  PERFORM crm_sync_timeline('nr-a', c, 'note', jsonb_set(r, '{0,content}', '"Other words"'), (SELECT settings FROM crm_connections WHERE id = c));
+  PERFORM pg_temp.expect('other words there', pg_temp.mark(d), 'soon');
+  -- an open call shows nothing to read, a done one does
+  r := r || jsonb_build_array(jsonb_build_object('key', 'c1', 'names', '["deal:1"]'::jsonb, 'title', 'Call', 'content', 'Asked for a date', 'at', now(),
+    'meta', '{"kind": "call"}'::jsonb, 'deal_id', d)) - 0;
+  PERFORM crm_sync_timeline('nr-a', c, 'activity', r, (SELECT settings FROM crm_connections WHERE id = c));
+  PERFORM pg_temp.expect('an open call there', pg_temp.mark(d), 'read');
+  PERFORM crm_sync_timeline('nr-a', c, 'activity', jsonb_set(r, '{0,meta}', '{"kind": "call", "done": true}'), (SELECT settings FROM crm_connections WHERE id = c));
+  PERFORM pg_temp.expect('a call done there', pg_temp.mark(d), 'soon');
+  -- the switch of the page is off again
+  PERFORM pg_temp.expect('the page is over', COALESCE(current_setting('app.crm_note_page', true), ''), '');
   r := jsonb_build_array(jsonb_build_object('key', 't1', 'names', '["deal:1"]'::jsonb, 'title', 'Task', 'content', 'x', 'task', jsonb_build_object('title', 'Task',
     'description', repeat('w', 100100), 'due_at', '2027-01-09', 'assigned_to_user_id', 'nr-u1', 'deal_id', d)));
   PERFORM crm_sync_timeline('nr-a', c, 'activity', r, (SELECT settings FROM crm_connections WHERE id = c));
@@ -288,9 +299,10 @@ BEGIN
   -- a CRM record that turns private there leaves no word: not in the lines either
   UPDATE deal_note_readings SET dirty_at = now() WHERE deal_id = d;
   PERFORM crm_save_note_reading('nr-a', d, now(), jsonb_build_array(pg_temp.line('p1', 'fact', 'From the CRM', 'crm_person_note',
-    (SELECT id FROM contact_activities WHERE metadata->>'crm_remote_id' = 'n1'))), '{}');
+    (SELECT id FROM contact_activities WHERE metadata->>'crm_remote_id' = 'n1' AND metadata->>'crm_object' = 'note'))), '{}');
   PERFORM pg_temp.expect('a line of it', pg_temp.lines(d), 'p1:active:From the CRM');
-  UPDATE crm_external_ids SET private_remote_at = now() WHERE connection_id = c AND object = 'person';
+  PERFORM crm_leave_out_links('nr-a', c, 'person', ARRAY['1']);
+  SET CONSTRAINTS ALL IMMEDIATE;   -- 511 takes the words off at the commit
   PERFORM pg_temp.expect('private there', pg_temp.lines(d), '');
 
   -- the last contact: a note, a done call later, a task and an open call do not count, nor what is to come

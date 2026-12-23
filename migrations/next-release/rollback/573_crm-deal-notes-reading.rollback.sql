@@ -30,7 +30,10 @@ DROP FUNCTION IF EXISTS public.crm_claim_note_readings(text, timestamptz, intege
 DROP FUNCTION IF EXISTS public.crm_due_note_readings(timestamptz, integer);
 DROP FUNCTION IF EXISTS public.crm_note_deal_reopened();
 DROP FUNCTION IF EXISTS public.crm_note_sources_changed();
+DROP FUNCTION IF EXISTS public.crm_note_row_changed();
 DROP FUNCTION IF EXISTS public.crm_deal_notes_newest(uuid[]);
+DROP FUNCTION IF EXISTS public.crm_mark_note_page(uuid, text, jsonb, jsonb);
+DROP FUNCTION IF EXISTS public.crm_note_page(uuid, text, jsonb);
 DROP FUNCTION IF EXISTS public.crm_mark_note_readings(uuid[], timestamptz[]);
 DROP FUNCTION IF EXISTS public.crm_note_readable(jsonb);
 DROP TABLE IF EXISTS public.deal_note_lines;

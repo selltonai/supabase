@@ -188,21 +188,16 @@ DECLARE
   v_crm    boolean := false;
   v_state  text;
 BEGIN
-  IF TG_TABLE_NAME = 'deal_activities' THEN
-    IF TG_OP = 'INSERT' THEN
-      SELECT array_agg(n.deal_id), array_agg(n.created_at), bool_or(n.metadata->>'source' = 'crm_connect') INTO v_deals, v_dates, v_crm
-        FROM new_rows n WHERE n.activity_type = 'note' AND public.crm_note_readable(n.metadata);
-    ELSIF TG_OP = 'DELETE' THEN
-      SELECT array_agg(o.deal_id), array_agg(o.created_at), array_agg(o.id), bool_or(o.metadata->>'source' = 'crm_connect')
-        INTO v_deals, v_dates, v_gone, v_crm FROM old_rows o WHERE o.activity_type = 'note';
-    ELSE
-      SELECT array_agg(x.deal_id), array_agg(n.created_at), bool_or(n.metadata->>'source' = 'crm_connect') INTO v_deals, v_dates, v_crm
-        FROM new_rows n JOIN old_rows o ON o.id = n.id CROSS JOIN LATERAL (VALUES (n.deal_id), (o.deal_id)) x(deal_id)
-       WHERE n.activity_type = 'note'
-         AND (n.metadata->>'content' IS DISTINCT FROM o.metadata->>'content' OR n.deal_id <> o.deal_id
-              OR n.contact_id IS DISTINCT FROM o.contact_id
-              OR public.crm_note_readable(n.metadata) <> public.crm_note_readable(o.metadata));
-    END IF;
+  IF TG_TABLE_NAME = 'deal_activities' THEN       -- these three: deletes only, the rest is crm_note_row_changed
+    SELECT array_agg(o.deal_id), array_agg(o.created_at), array_agg(o.id), bool_or(o.metadata->>'source' = 'crm_connect')
+      INTO v_deals, v_dates, v_gone, v_crm FROM old_rows o WHERE o.activity_type = 'note';
+  ELSIF TG_TABLE_NAME = 'contact_activities' THEN
+    SELECT array_agg(o.contact_id), array_agg(o.occurred_at), array_agg(o.id) INTO v_people, v_dates, v_gone FROM old_rows o
+     WHERE o.activity_type::text = 'note' AND o.metadata->>'source' = 'crm_connect';
+    v_crm := true;
+  ELSIF TG_TABLE_NAME = 'company_activities' THEN
+    SELECT array_agg(o.company_id), array_agg(o.created_at), array_agg(o.id), bool_or(o.metadata->>'source' = 'crm_connect')
+      INTO v_firms, v_dates, v_gone, v_crm FROM old_rows o WHERE o.activity_type::text = 'note_added';
   ELSIF TG_TABLE_NAME = 'contact_notes' THEN
     IF TG_OP = 'INSERT' THEN
       SELECT array_agg(n.contact_id), array_agg(n.created_at) INTO v_people, v_dates FROM new_rows n;
@@ -212,35 +207,6 @@ BEGIN
       SELECT array_agg(x.contact_id), array_agg(n.created_at) INTO v_people, v_dates
         FROM new_rows n JOIN old_rows o ON o.id = n.id CROSS JOIN LATERAL (VALUES (n.contact_id), (o.contact_id)) x(contact_id)
        WHERE n.content IS DISTINCT FROM o.content OR n.contact_id <> o.contact_id;
-    END IF;
-  ELSIF TG_TABLE_NAME = 'contact_activities' THEN
-    IF TG_OP = 'INSERT' THEN
-      SELECT array_agg(n.contact_id), array_agg(n.occurred_at) INTO v_people, v_dates FROM new_rows n
-       WHERE n.activity_type::text = 'note' AND n.metadata->>'source' = 'crm_connect' AND public.crm_note_readable(n.metadata);
-    ELSIF TG_OP = 'DELETE' THEN
-      SELECT array_agg(o.contact_id), array_agg(o.occurred_at), array_agg(o.id) INTO v_people, v_dates, v_gone FROM old_rows o
-       WHERE o.activity_type::text = 'note' AND o.metadata->>'source' = 'crm_connect';
-    ELSE
-      SELECT array_agg(x.contact_id), array_agg(n.occurred_at) INTO v_people, v_dates
-        FROM new_rows n JOIN old_rows o ON o.id = n.id CROSS JOIN LATERAL (VALUES (n.contact_id), (o.contact_id)) x(contact_id)
-       WHERE n.activity_type::text = 'note' AND n.metadata->>'source' = 'crm_connect'
-         AND (n.description IS DISTINCT FROM o.description OR n.contact_id <> o.contact_id
-              OR public.crm_note_readable(n.metadata) <> public.crm_note_readable(o.metadata));
-    END IF;
-    v_crm := true;
-  ELSIF TG_TABLE_NAME = 'company_activities' THEN
-    IF TG_OP = 'INSERT' THEN
-      SELECT array_agg(n.company_id), array_agg(n.created_at), bool_or(n.metadata->>'source' = 'crm_connect') INTO v_firms, v_dates, v_crm
-        FROM new_rows n WHERE n.activity_type::text = 'note_added' AND public.crm_note_readable(n.metadata);
-    ELSIF TG_OP = 'DELETE' THEN
-      SELECT array_agg(o.company_id), array_agg(o.created_at), array_agg(o.id), bool_or(o.metadata->>'source' = 'crm_connect')
-        INTO v_firms, v_dates, v_gone, v_crm FROM old_rows o WHERE o.activity_type::text = 'note_added';
-    ELSE
-      SELECT array_agg(x.company_id), array_agg(n.created_at), bool_or(n.metadata->>'source' = 'crm_connect') INTO v_firms, v_dates, v_crm
-        FROM new_rows n JOIN old_rows o ON o.id = n.id CROSS JOIN LATERAL (VALUES (n.company_id), (o.company_id)) x(company_id)
-       WHERE n.activity_type::text = 'note_added'
-         AND (n.description IS DISTINCT FROM o.description OR n.company_id <> o.company_id
-              OR public.crm_note_readable(n.metadata) <> public.crm_note_readable(o.metadata));
     END IF;
   ELSIF TG_TABLE_NAME = 'deal_files' THEN
     IF TG_OP = 'INSERT' THEN
@@ -307,6 +273,120 @@ BEGIN
 END;
 $$;
 
+-- A note written or changed on one of the three timelines. Per row and with a condition, so that the many rows there that are no note,
+-- and the pages of a sync, cost nothing.
+CREATE OR REPLACE FUNCTION public.crm_note_row_changed()
+RETURNS trigger
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = public, pg_temp
+AS $$
+DECLARE
+  n jsonb := to_jsonb(NEW);
+  o jsonb := CASE WHEN TG_OP = 'UPDATE' THEN to_jsonb(OLD) END;
+  v_parent text := CASE TG_TABLE_NAME WHEN 'deal_activities' THEN 'deal_id' WHEN 'contact_activities' THEN 'contact_id' ELSE 'company_id' END;
+  v_at timestamptz := (CASE TG_TABLE_NAME WHEN 'contact_activities' THEN n->>'occurred_at' ELSE n->>'created_at' END)::timestamptz;
+  v_parents uuid[];
+  v_deals uuid[];
+  v_state text;
+BEGIN
+  IF o IS NULL THEN
+    IF NOT public.crm_note_readable(NEW.metadata) THEN
+      RETURN NULL;
+    END IF;
+  ELSIF (CASE TG_TABLE_NAME WHEN 'deal_activities' THEN n->'metadata'->>'content' IS NOT DISTINCT FROM o->'metadata'->>'content'
+                                                      AND n->'contact_id' IS NOT DISTINCT FROM o->'contact_id'
+                           ELSE n->'description' IS NOT DISTINCT FROM o->'description' END)   -- in brackets: plpgsql ends at the first THEN
+        AND n->v_parent IS NOT DISTINCT FROM o->v_parent
+        AND public.crm_note_readable(NEW.metadata) = public.crm_note_readable(OLD.metadata) THEN
+    RETURN NULL;
+  END IF;
+  v_parents := ARRAY[(n->>v_parent)::uuid, (o->>v_parent)::uuid];
+  IF TG_TABLE_NAME = 'deal_activities' THEN
+    v_deals := v_parents;
+  ELSIF TG_TABLE_NAME = 'contact_activities' THEN
+    v_deals := ARRAY(SELECT dp.deal_id FROM public.deal_people dp WHERE dp.contact_id = ANY (v_parents)
+                     UNION SELECT d.id FROM public.deals d WHERE d.primary_contact_id = ANY (v_parents));
+  ELSE
+    v_deals := ARRAY(SELECT d.id FROM public.deals d WHERE d.company_id = ANY (v_parents) AND d.closed_at IS NULL);
+  END IF;
+  PERFORM public.crm_mark_note_readings(v_deals, array_fill(v_at, ARRAY[GREATEST(cardinality(v_deals), 1)]));
+  RETURN NULL;
+EXCEPTION WHEN OTHERS THEN
+  GET STACKED DIAGNOSTICS v_state = RETURNED_SQLSTATE;
+  IF v_state IN ('40P01', '40001') AND n->'metadata'->>'source' = 'crm_connect' THEN
+    RAISE;
+  END IF;
+  RAISE WARNING '573: marking the notes of % failed (%)', TG_TABLE_NAME, v_state;
+  RETURN NULL;
+END;
+$$;
+
+-- crm_sync_timeline writes a page of 500 records row by row; the insert and update triggers are switched off for it (their WHEN, below),
+-- and the page is compared as a whole: what it showed before (this function), and what it shows after (crm_mark_note_page).
+CREATE OR REPLACE FUNCTION public.crm_note_page(p_connection_id uuid, p_object text, p_rows jsonb)
+RETURNS TABLE (id uuid, place text, parent uuid, at timestamptz, words text)
+LANGUAGE sql
+STABLE
+SECURITY DEFINER
+SET search_path = public, pg_temp
+AS $$
+  WITH keys AS MATERIALIZED (   -- a record never seen shows nothing
+    SELECT DISTINCT e->>'key' AS k FROM jsonb_array_elements(p_rows) e
+      JOIN public.crm_timeline_items i ON i.connection_id = p_connection_id AND i.object = p_object AND i.remote_id = e->>'key'
+  )
+  SELECT a.id, 'deal', a.deal_id, a.created_at, md5(a.metadata->>'content')
+    FROM keys JOIN public.deal_activities a ON a.id = public.crm_timeline_id(p_connection_id, p_object, keys.k, 'deal')
+   WHERE public.crm_note_readable(a.metadata)
+  UNION ALL
+  SELECT a.id, 'person', a.contact_id, a.occurred_at, md5(a.description)
+    FROM keys JOIN public.contact_activities a ON a.id = public.crm_timeline_id(p_connection_id, p_object, keys.k, 'person')
+   WHERE public.crm_note_readable(a.metadata)
+  UNION ALL
+  SELECT a.id, 'company', a.company_id, a.created_at, md5(a.description)
+    FROM keys JOIN public.company_activities a ON a.id = public.crm_timeline_id(p_connection_id, p_object, keys.k, 'company')
+   WHERE public.crm_note_readable(a.metadata)
+$$;
+
+CREATE OR REPLACE FUNCTION public.crm_mark_note_page(p_connection_id uuid, p_object text, p_rows jsonb, p_was jsonb)
+RETURNS void
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = public, pg_temp
+AS $$
+DECLARE
+  v_deals uuid[]; v_dates timestamptz[]; v_state text;
+BEGIN
+  WITH was AS (
+    SELECT w.* FROM jsonb_to_recordset(COALESCE(p_was, '[]'::jsonb)) w(id uuid, place text, parent uuid, at timestamptz, words text)
+  ), shown AS (
+    SELECT * FROM public.crm_note_page(p_connection_id, p_object, p_rows)
+  ), changed AS (
+    SELECT s.place, s.parent, s.at FROM shown s LEFT JOIN was w ON w.id = s.id
+     WHERE w.id IS NULL OR w.words IS DISTINCT FROM s.words OR w.parent IS DISTINCT FROM s.parent
+    UNION ALL
+    SELECT w.place, w.parent, w.at FROM was w LEFT JOIN shown s ON s.id = w.id WHERE s.id IS NULL OR s.parent IS DISTINCT FROM w.parent
+  ), parents AS MATERIALIZED (
+    SELECT c.place, c.parent, max(c.at) AS at FROM changed c GROUP BY c.place, c.parent
+  ), found AS (
+    SELECT p.parent AS deal_id, p.at FROM parents p WHERE p.place = 'deal'
+    UNION ALL SELECT dp.deal_id, p.at FROM parents p JOIN public.deal_people dp ON dp.contact_id = p.parent WHERE p.place = 'person'
+    UNION ALL SELECT d.id, p.at FROM parents p JOIN public.deals d ON d.primary_contact_id = p.parent WHERE p.place = 'person'
+    UNION ALL SELECT d.id, p.at FROM parents p JOIN public.deals d ON d.company_id = p.parent WHERE p.place = 'company'
+  )
+  SELECT array_agg(f.deal_id), array_agg(f.at) INTO v_deals, v_dates
+    FROM (SELECT x.deal_id, max(x.at) AS at FROM found x GROUP BY x.deal_id) f;
+  IF v_deals IS NOT NULL THEN
+    PERFORM public.crm_mark_note_readings(v_deals, v_dates);
+  END IF;
+EXCEPTION WHEN deadlock_detected OR serialization_failure OR query_canceled THEN
+  RAISE;
+WHEN OTHERS THEN
+  GET STACKED DIAGNOSTICS v_state = RETURNED_SQLSTATE;
+  RAISE WARNING '573: marking the notes of a page failed (%)', v_state;
+END;
+$$;
+
 -- A reopened deal: read again when it has anything to read.
 CREATE OR REPLACE FUNCTION public.crm_note_deal_reopened()
 RETURNS trigger
@@ -330,18 +410,29 @@ $$;
 DO $$
 DECLARE
   t text;
+  v_note text;
 BEGIN
   FOREACH t IN ARRAY ARRAY['deal_activities', 'contact_notes', 'contact_activities', 'company_activities', 'deal_files', 'deal_people'] LOOP
     EXECUTE format('DROP TRIGGER IF EXISTS trg_crm_note_sources_insert ON public.%I', t);
-    EXECUTE format('CREATE TRIGGER trg_crm_note_sources_insert AFTER INSERT ON public.%I REFERENCING NEW TABLE AS new_rows '
-                   'FOR EACH STATEMENT EXECUTE FUNCTION public.crm_note_sources_changed()', t);
+    EXECUTE format('DROP TRIGGER IF EXISTS trg_crm_note_sources_update ON public.%I', t);
     EXECUTE format('DROP TRIGGER IF EXISTS trg_crm_note_sources_delete ON public.%I', t);
     EXECUTE format('CREATE TRIGGER trg_crm_note_sources_delete AFTER DELETE ON public.%I REFERENCING OLD TABLE AS old_rows '
                    'FOR EACH STATEMENT EXECUTE FUNCTION public.crm_note_sources_changed()', t);
-    IF t <> 'deal_people' THEN
-      EXECUTE format('DROP TRIGGER IF EXISTS trg_crm_note_sources_update ON public.%I', t);
-      EXECUTE format('CREATE TRIGGER trg_crm_note_sources_update AFTER UPDATE ON public.%I REFERENCING OLD TABLE AS old_rows '
-                     'NEW TABLE AS new_rows FOR EACH STATEMENT EXECUTE FUNCTION public.crm_note_sources_changed()', t);
+    IF t LIKE '%activities' THEN
+      v_note := 'current_setting(''app.crm_note_page'', true) IS DISTINCT FROM ''on'' AND NEW.activity_type = '
+                || CASE t WHEN 'company_activities' THEN '''note_added''' ELSE '''note''' END
+                || CASE t WHEN 'contact_activities' THEN ' AND NEW.metadata->>''source'' = ''crm_connect''' ELSE '' END;
+      EXECUTE format('CREATE TRIGGER trg_crm_note_sources_insert AFTER INSERT ON public.%I '
+                     'FOR EACH ROW WHEN (%s) EXECUTE FUNCTION public.crm_note_row_changed()', t, v_note);
+      EXECUTE format('CREATE TRIGGER trg_crm_note_sources_update AFTER UPDATE ON public.%I '
+                     'FOR EACH ROW WHEN (%s) EXECUTE FUNCTION public.crm_note_row_changed()', t, v_note);
+    ELSE
+      EXECUTE format('CREATE TRIGGER trg_crm_note_sources_insert AFTER INSERT ON public.%I REFERENCING NEW TABLE AS new_rows '
+                     'FOR EACH STATEMENT EXECUTE FUNCTION public.crm_note_sources_changed()', t);
+      IF t <> 'deal_people' THEN
+        EXECUTE format('CREATE TRIGGER trg_crm_note_sources_update AFTER UPDATE ON public.%I REFERENCING OLD TABLE AS old_rows '
+                       'NEW TABLE AS new_rows FOR EACH STATEMENT EXECUTE FUNCTION public.crm_note_sources_changed()', t);
+      END IF;
     END IF;
   END LOOP;
 END;
@@ -684,7 +775,7 @@ DECLARE
   v_names text[]; v_all boolean; v_other boolean; v_keep boolean; v_synced jsonb; v_words jsonb; v_off boolean;
   v_key text; v_deal uuid; v_contact uuid; v_company uuid; v_task uuid; v_first uuid; v_count integer; v_n integer;
   v_at timestamptz; v_title text; v_content text; v_author text; v_keeper text; v_meta jsonb; v_removed boolean; v_done boolean;
-  v_state text; v_detail text;
+  v_state text; v_detail text; v_was jsonb;
 BEGIN
   IF p_object IS NULL OR p_object NOT IN ('note', 'activity') THEN
     RAISE EXCEPTION 'crm_sync_timeline: note or activity' USING ERRCODE = '22023';
@@ -712,6 +803,9 @@ BEGIN
   v_other := v_conn.status = 'disconnected'
              OR public.crm_timeline_choice(v_conn.settings) IS DISTINCT FROM public.crm_timeline_choice(COALESCE(p_choice, '{}'::jsonb));
   PERFORM set_config('app.crm_suppress_notifications', 'true', true);
+  -- 573: the page marks its deals as a whole, at the end
+  SELECT jsonb_agg(to_jsonb(w)) INTO v_was FROM public.crm_note_page(p_connection_id, p_object, p_rows) w;
+  PERFORM set_config('app.crm_note_page', 'on', true);
   FOR r IN SELECT value FROM jsonb_array_elements(p_rows) LOOP
     v_key := r->>'key'; v_first := NULL; v_task := NULL; v_count := 0;
     BEGIN
@@ -921,6 +1015,8 @@ BEGIN
       RETURN NEXT;
     END;
   END LOOP;
+  PERFORM set_config('app.crm_note_page', '', true);
+  PERFORM public.crm_mark_note_page(p_connection_id, p_object, p_rows, v_was);
   PERFORM set_config('app.crm_suppress_notifications', COALESCE(v_old_suppress, ''), true);
 END;
 $$;
@@ -977,6 +1073,9 @@ DECLARE
 BEGIN
   FOREACH f IN ARRAY ARRAY[
     'public.crm_note_readable(jsonb)',
+    'public.crm_note_page(uuid, text, jsonb)',
+    'public.crm_note_row_changed()',
+    'public.crm_mark_note_page(uuid, text, jsonb, jsonb)',
     'public.crm_mark_note_readings(uuid[], timestamptz[])',
     'public.crm_deal_notes_newest(uuid[])',
     'public.crm_note_sources_changed()',
