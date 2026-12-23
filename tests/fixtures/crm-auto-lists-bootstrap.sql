@@ -39,3 +39,27 @@ CREATE UNIQUE INDEX IF NOT EXISTS idx_crm_list_members_unique_company
   ON public.crm_list_members (list_id, organization_id, company_id) WHERE company_id IS NOT NULL;
 CREATE UNIQUE INDEX IF NOT EXISTS idx_crm_list_members_unique_contact
   ON public.crm_list_members (list_id, organization_id, contact_id) WHERE contact_id IS NOT NULL;
+
+-- What 400's crm_list_delete_preview and crm_list_delete_batch read and the CRM fixtures lack (the R2 control case of
+-- the 571 suite calls them on a hand-made list): the columns and tables, simplified, as on stage (migrations 400, 330).
+ALTER TABLE public.campaigns ADD COLUMN IF NOT EXISTS status text;
+ALTER TABLE public.campaign_contacts
+  ADD COLUMN IF NOT EXISTS journey_state text,
+  ADD COLUMN IF NOT EXISTS next_action_at timestamptz,
+  ADD COLUMN IF NOT EXISTS updated_at timestamptz,
+  ADD COLUMN IF NOT EXISTS state_metadata jsonb;
+CREATE TABLE IF NOT EXISTS public.campaign_sequence_actions (
+  id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+  campaign_contact_id uuid,
+  status text,
+  updated_at timestamptz,
+  metadata jsonb
+);
+CREATE TABLE IF NOT EXISTS public.reply_drafts (
+  id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+  organization_id text,
+  contact_id uuid,
+  status text,
+  updated_at timestamptz
+);
+ALTER TABLE public.crm_raw_records ADD COLUMN IF NOT EXISTS extracted_person_id uuid;

@@ -16,12 +16,17 @@
 --            5. crm_all_list_refresh: the everything list of one connection made, kept in step with the connection's live
 --               links (crm_external_ids: not deleted, merged, private, archived or tombstoned) as a set (L3: the companies,
 --               and the people who belong to none of them), frozen while the connection is disconnected, taken up again by
---               a new connection to the same account (L13), removed when the switch is off. No CRM call.
+--               a new connection to the same account (L13), frozen while the switch is off and taken up again (the
+--               same list id) when it is turned on. No CRM call.
 --            6. crm_import_list_make: one list per finished CRM file import, "Import: {file name}, {date}", holding the
 --               companies and people the file created or matched (L16); it does not change after. An undo removes it
 --               (trigger on crm_imports, as 521's lookups).
 --            7. Deleting an everything list turns its switch off, so the next sync does not make it again (L9).
 --            8. crm_list_copy: "Copy to a new list", a manual list with the CRM list's members as they are (L8).
+--            9. A connection that turns disconnected freezes its everything list at once, on every disconnect path
+--               (trigger on crm_connections.status); back to active, the next refresh keeps it in step again (R1).
+--           10. crm_list_delete_preview and crm_list_delete_batch (400) return at once for a list of source crm: the
+--               preview counts 0 and 0, the batch removes only the list row; every other list exactly as before (R2).
 --            One layer: no vendor name in this file; the list's provider word is crm_provider_display_name.
 -- Rollback:  rollback/571_crm-auto-lists.rollback.sql (removes the CRM lists and their member rows, never a record).
 -- ============================================================
@@ -218,11 +223,16 @@ BEGIN
   SELECT * INTO v_list FROM public.crm_lists l
    WHERE l.connection_id = p_connection_id AND l.auto_kind = 'crm_all' FOR UPDATE;
 
-  -- L9, L14: off means no list. Removing it removes the list and its member rows only.
+  -- L14 (R4 of the merge plan, Borce O8): off keeps the list, frozen with its last members, so a signals watch or a play
+  -- that points at it keeps the same id; on again takes up the same list. Only a hand delete removes it (section 7).
   IF NOT public.crm_switch_on(v_conn.settings, 'list_everything') THEN
     IF v_list.id IS NOT NULL THEN
-      DELETE FROM public.crm_lists l WHERE l.id = v_list.id;
-      RETURN jsonb_build_object('list_id', v_list.id, 'removed', true);
+      IF v_list.frozen_at IS NULL OR v_list.sync_error IS DISTINCT FROM 'switched_off' THEN
+        UPDATE public.crm_lists l
+           SET frozen_at = COALESCE(l.frozen_at, now()), sync_error = 'switched_off', updated_at = now()
+         WHERE l.id = v_list.id;
+      END IF;
+      RETURN jsonb_build_object('list_id', v_list.id, 'frozen', true, 'reason', 'switched_off');
     END IF;
     RETURN jsonb_build_object('skipped', 'switched_off');
   END IF;
@@ -479,6 +489,328 @@ BEGIN
 END;
 $$;
 
+
+-- ------------------------------------------------------------
+-- 9. A disconnect freezes the everything list at once (R1)
+-- ------------------------------------------------------------
+CREATE OR REPLACE FUNCTION public.crm_all_list_follow_connection()
+RETURNS trigger
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = public, pg_temp
+AS $$
+BEGIN
+  -- Every disconnect path (the disconnect route, crm_close_connection, a hand UPDATE) sets the status; the list says so
+  -- at once and keeps its last members. Back to active, the next crm_all_list_refresh keeps it in step again.
+  UPDATE public.crm_lists l
+     SET frozen_at = now(), sync_error = 'disconnected', updated_at = now()
+   WHERE l.connection_id = NEW.id AND l.organization_id = NEW.organization_id AND l.auto_kind = 'crm_all'
+     AND l.frozen_at IS NULL;
+  RETURN NULL;
+END;
+$$;
+DROP TRIGGER IF EXISTS trg_crm_all_list_follow_connection ON public.crm_connections;
+CREATE TRIGGER trg_crm_all_list_follow_connection
+  AFTER UPDATE OF status ON public.crm_connections
+  FOR EACH ROW WHEN (NEW.status = 'disconnected' AND OLD.status IS DISTINCT FROM NEW.status)
+  EXECUTE FUNCTION public.crm_all_list_follow_connection();
+
+-- ------------------------------------------------------------
+-- 10. Deleting a CRM list deletes no record (R2): 400's two functions, same signatures, one early return each
+-- ------------------------------------------------------------
+CREATE OR REPLACE FUNCTION public.crm_list_delete_batch(
+  p_organization_id text,
+  p_list_id uuid,
+  p_limit integer
+)
+RETURNS jsonb
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = public, pg_temp
+AS $$
+DECLARE
+  v_companies uuid[] := '{}';
+  v_contacts uuid[] := '{}';
+  v_deleted_companies integer := 0;
+  v_deleted_contacts integer := 0;
+  v_journeys integer := 0;
+  v_actions integer := 0;
+  v_drafts integer := 0;
+  v_tasks integer := 0;
+BEGIN
+  IF NULLIF(btrim(p_organization_id), '') IS NULL OR p_list_id IS NULL THEN
+    RAISE EXCEPTION 'Organization and list are required' USING ERRCODE = '22023';
+  END IF;
+  IF p_limit IS NULL OR p_limit < 1 OR p_limit > 1000 THEN
+    RAISE EXCEPTION 'Batch limit must be between 1 and 1000' USING ERRCODE = '22023';
+  END IF;
+
+  IF NOT EXISTS (
+    SELECT 1 FROM public.crm_lists WHERE id = p_list_id AND organization_id = p_organization_id
+  ) THEN
+    RETURN jsonb_build_object('list_found', false, 'deleted_companies', 0, 'deleted_contacts', 0);
+  END IF;
+
+  -- 571 (R2): a list kept in step with a CRM holds its members only in crm_list_members. Its delete removes the list row
+  -- (the member rows go with it) and never a company or a person, whatever else points at the list.
+  IF EXISTS (
+    SELECT 1 FROM public.crm_lists WHERE id = p_list_id AND organization_id = p_organization_id AND source = 'crm'
+  ) THEN
+    DELETE FROM public.crm_lists WHERE id = p_list_id AND organization_id = p_organization_id;
+    RETURN jsonb_build_object('list_found', true, 'deleted_companies', 0, 'deleted_contacts', 0, 'list_removed', true);
+  END IF;
+
+  -- The list's companies: owned by it, or extracted from one of its rows.
+  SELECT coalesce(array_agg(s.id), '{}')
+  INTO v_companies
+  FROM (
+    SELECT u.id
+    FROM (
+      SELECT c.id
+      FROM public.companies c
+      WHERE c.organization_id = p_organization_id
+        AND c.crm_list_id = p_list_id::text
+      UNION
+      SELECT r.extracted_company_id
+      FROM public.crm_raw_records r
+      WHERE r.list_id = p_list_id
+        AND r.organization_id = p_organization_id
+        AND r.extracted_company_id IS NOT NULL
+    ) u
+    JOIN public.companies c2 ON c2.id = u.id AND c2.organization_id = p_organization_id
+    ORDER BY u.id
+    LIMIT p_limit
+  ) s;
+
+  IF cardinality(v_companies) > 0 THEN
+    -- People at these companies or extracted with them, who belong to no company outside this batch.
+    SELECT coalesce(array_agg(DISTINCT p.contact_id), '{}')
+    INTO v_contacts
+    FROM (
+      SELECT cc.contact_id
+      FROM public.company_contacts cc
+      WHERE cc.organization_id = p_organization_id
+        AND cc.company_id = ANY (v_companies)
+      UNION
+      SELECT r.extracted_person_id
+      FROM public.crm_raw_records r
+      WHERE r.list_id = p_list_id
+        AND r.organization_id = p_organization_id
+        AND r.extracted_person_id IS NOT NULL
+        AND r.extracted_company_id = ANY (v_companies)
+    ) p
+    WHERE NOT EXISTS (
+      SELECT 1
+      FROM public.company_contacts other
+      WHERE other.contact_id = p.contact_id
+        AND NOT (other.company_id = ANY (v_companies))
+    );
+  ELSE
+    -- No company left: the list's people that belong to no company.
+    SELECT coalesce(array_agg(s.contact_id), '{}')
+    INTO v_contacts
+    FROM (
+      SELECT DISTINCT r.extracted_person_id AS contact_id
+      FROM public.crm_raw_records r
+      WHERE r.list_id = p_list_id
+        AND r.organization_id = p_organization_id
+        AND r.extracted_person_id IS NOT NULL
+        AND NOT EXISTS (
+          SELECT 1 FROM public.company_contacts cc WHERE cc.contact_id = r.extracted_person_id
+        )
+      ORDER BY 1
+      LIMIT p_limit
+    ) s;
+  END IF;
+
+  IF cardinality(v_companies) = 0 AND cardinality(v_contacts) = 0 THEN
+    RETURN jsonb_build_object('list_found', true, 'deleted_companies', 0, 'deleted_contacts', 0);
+  END IF;
+
+  -- LinkedIn journeys and their open actions have no foreign key to contacts: end them here.
+  IF cardinality(v_contacts) > 0 THEN
+    UPDATE public.campaign_sequence_actions a
+    SET status = 'cancelled',
+        updated_at = now(),
+        metadata = coalesce(a.metadata, '{}'::jsonb) || jsonb_build_object('cancel_reason', 'contact_deleted')
+    FROM public.campaign_contacts j
+    WHERE a.campaign_contact_id = j.id
+      AND j.organization_id = p_organization_id
+      AND j.contact_id = ANY (v_contacts)
+      AND a.status IN ('pending', 'ready_for_review', 'approved');
+    GET DIAGNOSTICS v_actions = ROW_COUNT;
+
+    UPDATE public.campaign_contacts j
+    SET journey_state = 'cancelled',
+        next_action_at = NULL,
+        updated_at = now(),
+        state_metadata = coalesce(j.state_metadata, '{}'::jsonb)
+          || jsonb_build_object('cancel_reason', 'contact_deleted', 'cancelled_at', now())
+    WHERE j.organization_id = p_organization_id
+      AND j.contact_id = ANY (v_contacts)
+      AND j.journey_state NOT IN ('completed', 'cancelled', 'failed', 'declined');
+    GET DIAGNOSTICS v_journeys = ROW_COUNT;
+
+    UPDATE public.reply_drafts d
+    SET status = 'rejected',
+        updated_at = now()
+    WHERE d.organization_id = p_organization_id
+      AND d.status = 'draft'
+      AND d.contact_id = ANY (v_contacts);
+    GET DIAGNOSTICS v_drafts = ROW_COUNT;
+  END IF;
+
+  -- Open tasks would otherwise stay pending with company_id / contact_id set to NULL.
+  -- Calls are left to their own trigger and to delete_crm_deal, which cancel them on deletion.
+  UPDATE public.tasks t
+  SET status = 'cancelled'::public.task_status,
+      updated_at = now(),
+      metadata = coalesce(t.metadata, '{}'::jsonb) || jsonb_build_object(
+        'cancelled_reason', CASE WHEN t.company_id = ANY (v_companies) THEN 'company_deleted' ELSE 'contact_deleted' END,
+        'cancelled_by', 'crm_list_delete',
+        'crm_list_id', p_list_id,
+        'cancelled_at', now()
+      )
+  WHERE t.organization_id = p_organization_id
+    AND (t.company_id = ANY (v_companies) OR t.contact_id = ANY (v_contacts))
+    AND t.task_type IS DISTINCT FROM 'call'::public.task_type
+    AND t.status IN (
+      'pending'::public.task_status,
+      'in_progress'::public.task_status,
+      'scheduled'::public.task_status,
+      'in_review'::public.task_status
+    );
+  GET DIAGNOSTICS v_tasks = ROW_COUNT;
+
+  IF cardinality(v_contacts) > 0 THEN
+    DELETE FROM public.contacts
+    WHERE organization_id = p_organization_id
+      AND id = ANY (v_contacts);
+    GET DIAGNOSTICS v_deleted_contacts = ROW_COUNT;
+  END IF;
+
+  IF cardinality(v_companies) > 0 THEN
+    DELETE FROM public.companies
+    WHERE organization_id = p_organization_id
+      AND id = ANY (v_companies);
+    GET DIAGNOSTICS v_deleted_companies = ROW_COUNT;
+  END IF;
+
+  RETURN jsonb_build_object(
+    'list_found', true,
+    'deleted_companies', v_deleted_companies,
+    'deleted_contacts', v_deleted_contacts,
+    'cancelled_journeys', v_journeys,
+    'cancelled_actions', v_actions,
+    'rejected_drafts', v_drafts,
+    'cancelled_tasks', v_tasks
+  );
+END;
+$$;
+
+COMMENT ON FUNCTION public.crm_list_delete_batch(text, uuid, integer) IS
+  'KAN-334: one transaction of a CRM list delete. Called by the Modal job delete_crm_list until it returns 0 deleted. Never deletes outside the list.';
+
+CREATE OR REPLACE FUNCTION public.crm_list_delete_preview(
+  p_organization_id text,
+  p_list_id uuid
+)
+RETURNS jsonb
+LANGUAGE plpgsql
+STABLE
+SECURITY DEFINER
+SET search_path = public, pg_temp
+AS $$
+DECLARE
+  v_result jsonb;
+BEGIN
+  IF NULLIF(btrim(p_organization_id), '') IS NULL OR p_list_id IS NULL THEN
+    RAISE EXCEPTION 'Organization and list are required' USING ERRCODE = '22023';
+  END IF;
+
+  IF NOT EXISTS (
+    SELECT 1 FROM public.crm_lists WHERE id = p_list_id AND organization_id = p_organization_id
+  ) THEN
+    RETURN jsonb_build_object('list_found', false);
+  END IF;
+
+  -- 571 (R2): deleting a list kept in step with a CRM deletes no company and no person.
+  IF EXISTS (
+    SELECT 1 FROM public.crm_lists WHERE id = p_list_id AND organization_id = p_organization_id AND source = 'crm'
+  ) THEN
+    RETURN jsonb_build_object('list_found', true, 'companies', 0, 'contacts', 0, 'companies_in_campaigns', 0,
+                              'companies_with_deals', 0, 'contacts_in_sequences', 0);
+  END IF;
+
+  WITH list_companies AS (
+    SELECT c.id
+    FROM public.companies c
+    WHERE c.organization_id = p_organization_id
+      AND c.crm_list_id = p_list_id::text
+    UNION
+    SELECT r.extracted_company_id
+    FROM public.crm_raw_records r
+    JOIN public.companies c ON c.id = r.extracted_company_id AND c.organization_id = p_organization_id
+    WHERE r.list_id = p_list_id
+      AND r.organization_id = p_organization_id
+  ),
+  candidate_contacts AS (
+    SELECT cc.contact_id
+    FROM public.company_contacts cc
+    JOIN list_companies lc ON lc.id = cc.company_id
+    WHERE cc.organization_id = p_organization_id
+    UNION
+    SELECT r.extracted_person_id
+    FROM public.crm_raw_records r
+    WHERE r.list_id = p_list_id
+      AND r.organization_id = p_organization_id
+      AND r.extracted_person_id IS NOT NULL
+  ),
+  list_contacts AS (
+    SELECT p.contact_id
+    FROM candidate_contacts p
+    WHERE NOT EXISTS (
+      SELECT 1
+      FROM public.company_contacts other
+      WHERE other.contact_id = p.contact_id
+        AND other.company_id NOT IN (SELECT id FROM list_companies)
+    )
+  )
+  SELECT jsonb_build_object(
+    'list_found', true,
+    'companies', (SELECT count(*) FROM list_companies),
+    'contacts', (SELECT count(*) FROM list_contacts),
+    'companies_in_campaigns', (
+      SELECT count(DISTINCT cc.company_id)
+      FROM public.campaign_companies cc
+      JOIN public.campaigns cp ON cp.id = cc.campaign_id
+      WHERE cc.organization_id = p_organization_id
+        AND cc.company_id IN (SELECT id FROM list_companies)
+        AND cp.status::text IN ('draft', 'active', 'paused', 'discovery_completed')
+    ),
+    'companies_with_deals', (
+      SELECT count(DISTINCT d.company_id)
+      FROM public.deals d
+      WHERE d.organization_id = p_organization_id
+        AND d.company_id IN (SELECT id FROM list_companies)
+    ),
+    'contacts_in_sequences', (
+      SELECT count(DISTINCT j.contact_id)
+      FROM public.campaign_contacts j
+      WHERE j.organization_id = p_organization_id
+        AND j.contact_id IN (SELECT contact_id FROM list_contacts)
+        AND j.journey_state NOT IN ('completed', 'cancelled', 'failed', 'declined')
+    )
+  )
+  INTO v_result;
+
+  RETURN v_result;
+END;
+$$;
+
+COMMENT ON FUNCTION public.crm_list_delete_preview(text, uuid) IS
+  'KAN-334: counts for the CRM list delete confirmation (companies, people, companies in live campaigns, companies with deals, people in sequences).';
+
 REVOKE ALL ON FUNCTION public.crm_list_members_crm_only() FROM PUBLIC, anon, authenticated;
 REVOKE ALL ON FUNCTION public.crm_auto_list_apply(text, uuid, uuid[], uuid[], uuid[], uuid[]) FROM PUBLIC, anon, authenticated;
 REVOKE ALL ON FUNCTION public.crm_all_list_refresh(text, uuid) FROM PUBLIC, anon, authenticated;
@@ -490,3 +822,8 @@ GRANT EXECUTE ON FUNCTION public.crm_auto_list_apply(text, uuid, uuid[], uuid[],
 GRANT EXECUTE ON FUNCTION public.crm_all_list_refresh(text, uuid) TO service_role;
 GRANT EXECUTE ON FUNCTION public.crm_import_list_make(text, uuid) TO service_role;
 GRANT EXECUTE ON FUNCTION public.crm_list_copy(text, uuid, text, text) TO service_role;
+REVOKE ALL ON FUNCTION public.crm_all_list_follow_connection() FROM PUBLIC, anon, authenticated;
+REVOKE ALL ON FUNCTION public.crm_list_delete_batch(text, uuid, integer) FROM PUBLIC, anon, authenticated;
+GRANT EXECUTE ON FUNCTION public.crm_list_delete_batch(text, uuid, integer) TO service_role;
+REVOKE ALL ON FUNCTION public.crm_list_delete_preview(text, uuid) FROM PUBLIC, anon, authenticated;
+GRANT EXECUTE ON FUNCTION public.crm_list_delete_preview(text, uuid) TO service_role;

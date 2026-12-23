@@ -154,8 +154,9 @@ BEGIN
   PERFORM pg_temp.expect('on again', (SELECT row_count FROM crm_lists WHERE id = l)::text, '4');
   PERFORM crm_set_connection_switch('al-a', c, 'list_everything', false, 'al-u1');
   got := crm_all_list_refresh('al-a', c);
-  PERFORM pg_temp.expect('off removes', got->>'removed', 'true');
-  PERFORM pg_temp.expect('off: no list left', (SELECT count(*) FROM crm_lists WHERE connection_id = c)::text, '0');
+  -- R4 (merge plan 2026-12-19, Borce O8): off keeps the list, frozen; it no longer removes it
+  PERFORM pg_temp.expect('off freezes', got->>'list_id' || '/' || (got->>'frozen'), l || '/true');
+  PERFORM pg_temp.expect('off: the list stays', (SELECT count(*) FROM crm_lists WHERE connection_id = c)::text, '1');
   PERFORM crm_set_connection_switch('al-a', c, 'list_everything', true, 'al-u1');
   l := (crm_all_list_refresh('al-a', c)->>'list_id')::uuid;
 
@@ -252,6 +253,135 @@ BEGIN
   UPDATE crm_imports SET status = 'undoing' WHERE id = imp;
   PERFORM pg_temp.expect('undo removes it', (SELECT count(*) FROM crm_lists WHERE id = l)::text, '0');
   PERFORM pg_temp.expect('records stay', (SELECT count(*) FROM companies WHERE id IN (k1, k2, k3))::text, '3');
+END $$;
+
+-- 5. R1 (merge plan 2026-12-19): a disconnect by an UPDATE of the status alone freezes the list; back to active, one
+--    refresh keeps the same list in step again ---------------------------------------------------------------------------
+DO $$
+DECLARE
+  c uuid; d uuid; l uuid; ld uuid; co uuid; co2 uuid; p uuid; got jsonb;
+BEGIN
+  INSERT INTO organization (id, name) VALUES ('al-c', 'C'), ('al-c2', 'C2');
+  INSERT INTO crm_connections (organization_id, provider, status, auth_type, remote_account_id, created_by)
+  VALUES ('al-c', 'pipedrive', 'active', 'api_token', 'acct-c', 'al-u1') RETURNING id INTO c;
+  INSERT INTO crm_connections (organization_id, provider, status, auth_type, remote_account_id, created_by)
+  VALUES ('al-c2', 'pipedrive', 'active', 'api_token', 'acct-c2', 'al-u1') RETURNING id INTO d;
+  INSERT INTO companies (organization_id, name) VALUES ('al-c', 'R1 company') RETURNING id INTO co;
+  INSERT INTO companies (organization_id, name) VALUES ('al-c', 'R1 later') RETURNING id INTO co2;
+  INSERT INTO contacts (organization_id, name) VALUES ('al-c', 'R1 person') RETURNING id INTO p;
+  INSERT INTO crm_external_ids (organization_id, connection_id, object, sellton_id, remote_id)
+  VALUES ('al-c', c, 'company', co, 'r1-c'), ('al-c', c, 'person', p, 'r1-p');
+  l := (crm_all_list_refresh('al-c', c)->>'list_id')::uuid;
+  ld := (crm_all_list_refresh('al-c2', d)->>'list_id')::uuid;
+  PERFORM pg_temp.expect('R1 made', (SELECT row_count || '/' || (frozen_at IS NULL) FROM crm_lists WHERE id = l), '2/true');
+
+  -- the disconnect: no refresh is called
+  UPDATE crm_connections SET status = 'disconnected' WHERE id = c;
+  PERFORM pg_temp.expect('R1 frozen by the status alone',
+                         (SELECT (frozen_at IS NOT NULL)::text || '/' || sync_error || '/' || row_count FROM crm_lists WHERE id = l),
+                         'true/disconnected/2');
+  PERFORM pg_temp.expect('R1 members kept', (SELECT count(*) FROM crm_list_members WHERE list_id = l)::text, '2');
+  PERFORM pg_temp.expect('R1 another workspace untouched', (SELECT (frozen_at IS NULL)::text FROM crm_lists WHERE id = ld), 'true');
+
+  -- back to active, a new link, one refresh: the same list, kept in step
+  UPDATE crm_connections SET status = 'active' WHERE id = c;
+  INSERT INTO crm_external_ids (organization_id, connection_id, object, sellton_id, remote_id)
+  VALUES ('al-c', c, 'company', co2, 'r1-c2');
+  got := crm_all_list_refresh('al-c', c);
+  PERFORM pg_temp.expect('R1 same list', got->>'list_id', l::text);
+  PERFORM pg_temp.expect('R1 kept in step again',
+                         (SELECT (frozen_at IS NULL)::text || '/' || coalesce(sync_error, '-') || '/' || row_count FROM crm_lists WHERE id = l),
+                         'true/-/3');
+  PERFORM pg_temp.expect('R1 one list', (SELECT count(*) FROM crm_lists WHERE connection_id = c)::text, '1');
+END $$;
+
+-- 6. R2: crm_list_delete_preview and crm_list_delete_batch count and delete no record of a CRM list, even with a company
+--    planted with it as its home list; a hand-made list is counted and deleted as before ------------------------------
+DO $$
+DECLARE
+  c uuid; l uuid; m uuid; co uuid; co2 uuid; p uuid; got jsonb; companies_before integer; contacts_before integer;
+BEGIN
+  INSERT INTO organization (id, name) VALUES ('al-d', 'D');
+  INSERT INTO crm_connections (organization_id, provider, status, auth_type, remote_account_id, created_by)
+  VALUES ('al-d', 'hubspot', 'active', 'oauth', 'portal-d', 'al-u1') RETURNING id INTO c;
+  INSERT INTO companies (organization_id, name) VALUES ('al-d', 'R2 company') RETURNING id INTO co;
+  INSERT INTO contacts (organization_id, name) VALUES ('al-d', 'R2 person') RETURNING id INTO p;
+  INSERT INTO company_contacts (organization_id, company_id, contact_id) VALUES ('al-d', co, p);
+  INSERT INTO crm_external_ids (organization_id, connection_id, object, sellton_id, remote_id)
+  VALUES ('al-d', c, 'company', co, 'r2-c'), ('al-d', c, 'person', p, 'r2-p');
+  l := (crm_all_list_refresh('al-d', c)->>'list_id')::uuid;
+  UPDATE companies SET crm_list_id = l::text WHERE id = co;   -- planted: no caller writes this for a CRM list
+
+  got := crm_list_delete_preview('al-d', l);
+  PERFORM pg_temp.expect('R2 preview', (got->>'list_found') || '/' || (got->>'companies') || '/' || (got->>'contacts'), 'true/0/0');
+  SELECT count(*) INTO companies_before FROM companies WHERE organization_id = 'al-d';
+  SELECT count(*) INTO contacts_before FROM contacts WHERE organization_id = 'al-d';
+  got := crm_list_delete_batch('al-d', l, 100);
+  PERFORM pg_temp.expect('R2 batch', (got->>'deleted_companies') || '/' || (got->>'deleted_contacts') || '/' || (got->>'list_removed'), '0/0/true');
+  PERFORM pg_temp.expect('R2 list gone', (SELECT count(*) FROM crm_lists WHERE id = l)::text, '0');
+  PERFORM pg_temp.expect('R2 companies kept', (SELECT count(*) FROM companies WHERE organization_id = 'al-d')::text, companies_before::text);
+  PERFORM pg_temp.expect('R2 people kept', (SELECT count(*) FROM contacts WHERE organization_id = 'al-d')::text, contacts_before::text);
+  PERFORM pg_temp.expect('R2 a second batch finds no list', crm_list_delete_batch('al-d', l, 100)->>'list_found', 'false');
+
+  -- control: a hand-made list is the 400 behaviour, unchanged
+  INSERT INTO crm_lists (organization_id, name, source) VALUES ('al-d', 'Hand made', 'csv_import') RETURNING id INTO m;
+  INSERT INTO companies (organization_id, name, crm_list_id) VALUES ('al-d', 'R2 home list', m::text) RETURNING id INTO co2;
+  PERFORM pg_temp.expect('R2 control preview', crm_list_delete_preview('al-d', m)->>'companies', '1');
+  PERFORM pg_temp.expect('R2 control batch', crm_list_delete_batch('al-d', m, 100)->>'deleted_companies', '1');
+  PERFORM pg_temp.expect('R2 control deleted', (SELECT count(*) FROM companies WHERE id = co2)::text, '0');
+END $$;
+
+-- 7. R4: off keeps the same list frozen (a signals watch keeps finding it); on takes it up; a hand delete still deletes
+--    it and turns the switch off --------------------------------------------------------------------------------------
+DO $$
+DECLARE
+  c uuid; l uuid; co uuid; co2 uuid; got jsonb; companies_before integer;
+BEGIN
+  INSERT INTO organization (id, name) VALUES ('al-e', 'E');
+  INSERT INTO user_organizations (user_id, organization_id, role) VALUES ('al-u1', 'al-e', 'org:admin');
+  INSERT INTO crm_connections (organization_id, provider, status, auth_type, remote_account_id, created_by)
+  VALUES ('al-e', 'hubspot', 'active', 'oauth', 'portal-e', 'al-u1') RETURNING id INTO c;
+  INSERT INTO companies (organization_id, name) VALUES ('al-e', 'R4 company') RETURNING id INTO co;
+  INSERT INTO companies (organization_id, name) VALUES ('al-e', 'R4 joins while off') RETURNING id INTO co2;
+  INSERT INTO crm_external_ids (organization_id, connection_id, object, sellton_id, remote_id)
+  VALUES ('al-e', c, 'company', co, 'r4-c');
+  l := (crm_all_list_refresh('al-e', c)->>'list_id')::uuid;
+  INSERT INTO organization_settings (organization_id) VALUES ('al-e') ON CONFLICT (organization_id) DO NOTHING;
+  UPDATE organization_settings
+     SET general_settings = jsonb_build_object('signals', jsonb_build_object('enabled', true, 'list_ids', jsonb_build_array(l::text)))
+   WHERE organization_id = 'al-e';
+  PERFORM pg_temp.expect('R4 watched', (SELECT count(*) FROM signal_scope_companies('al-e', true) s WHERE s.company_id = co)::text, '1');
+
+  -- off: the same list, frozen, its members kept; a link made while off does not join
+  PERFORM crm_set_connection_switch('al-e', c, 'list_everything', false, 'al-u1');
+  got := crm_all_list_refresh('al-e', c);
+  PERFORM pg_temp.expect('R4 off freezes', (got->>'list_id') || '/' || (got->>'frozen'), l || '/true');
+  INSERT INTO crm_external_ids (organization_id, connection_id, object, sellton_id, remote_id)
+  VALUES ('al-e', c, 'company', co2, 'r4-c2');
+  got := crm_all_list_refresh('al-e', c);
+  PERFORM pg_temp.expect('R4 off: frozen, last members',
+                         (SELECT (frozen_at IS NOT NULL)::text || '/' || sync_error || '/' || row_count FROM crm_lists WHERE id = l),
+                         'true/switched_off/1');
+  PERFORM pg_temp.expect('R4 off: still watched', (SELECT count(*) FROM signal_scope_companies('al-e', true) s WHERE s.company_id = co)::text, '1');
+
+  -- on: the same id, the members right again, still found by the watch
+  PERFORM crm_set_connection_switch('al-e', c, 'list_everything', true, 'al-u1');
+  got := crm_all_list_refresh('al-e', c);
+  PERFORM pg_temp.expect('R4 on: same list', got->>'list_id', l::text);
+  PERFORM pg_temp.expect('R4 on: kept in step',
+                         (SELECT (frozen_at IS NULL)::text || '/' || coalesce(sync_error, '-') || '/' || row_count FROM crm_lists WHERE id = l),
+                         'true/-/2');
+  PERFORM pg_temp.expect('R4 on: one list', (SELECT count(*) FROM crm_lists WHERE connection_id = c)::text, '1');
+  PERFORM pg_temp.expect('R4 on: both watched',
+                         (SELECT count(*) FROM signal_scope_companies('al-e', true) s WHERE s.company_id IN (co, co2))::text, '2');
+
+  -- a hand delete still deletes the list (never a record) and turns the switch off
+  SELECT count(*) INTO companies_before FROM companies WHERE organization_id = 'al-e';
+  DELETE FROM crm_lists WHERE id = l;
+  PERFORM pg_temp.expect('R4 hand delete', (SELECT count(*) FROM crm_lists WHERE connection_id = c)::text, '0');
+  PERFORM pg_temp.expect('R4 hand delete: switch off', (SELECT crm_switch_on(settings, 'list_everything')::text FROM crm_connections WHERE id = c), 'false');
+  PERFORM pg_temp.expect('R4 hand delete: companies kept', (SELECT count(*) FROM companies WHERE organization_id = 'al-e')::text, companies_before::text);
+  PERFORM pg_temp.expect('R4 off and no list: none made', crm_all_list_refresh('al-e', c)->>'skipped', 'switched_off');
 END $$;
 
 ROLLBACK;
