@@ -221,3 +221,4 @@ migrations/next-release/568_task-bulk-approval-jobs-replay-of-343.sql
 migrations/next-release/569_phone-billing-start-grant-and-state.sql
 migrations/next-release/570_crm-push-final-refusal.sql
 migrations/next-release/572_one-first-email-draft-per-person-per-play.sql
+migrations/next-release/573_crm-deal-notes-reading.sql
