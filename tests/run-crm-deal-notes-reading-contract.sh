@@ -24,7 +24,7 @@ BASE=(
   tests/fixtures/crm-signal-notes-bootstrap.sql
   migrations/next-release/441_brain-signals-finished-plays-scope.sql
 )
-SKIP=" 522 530 531 532 543 548 549 550 551 554 555 567 569 "
+SKIP=" 522 530 531 532 543 548 549 550 551 554 555 567 569 575 "
 mapfile -t STACK < <(awk 'NF && $0 !~ /^#/' operations/hetzner-migrations/deploy-manifest.txt \
   | sed -n '/\/456_/,$p' | while read -r f; do n=$(basename "$f" | cut -c1-3); [[ "$SKIP" == *" $n "* ]] || echo "$f"; done)
 SUITES=(
