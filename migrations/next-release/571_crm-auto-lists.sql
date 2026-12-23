@@ -210,7 +210,7 @@ DECLARE
   v_list public.crm_lists;
   v_word text;
   v_owner text;
-  v_added integer := 0; v_more integer := 0; v_removed integer := 0; v_gone integer := 0;
+  v_added integer := 0; v_more integer := 0; v_removed integer := 0;
 BEGIN
   SELECT * INTO v_conn FROM public.crm_connections c
    WHERE c.id = p_connection_id AND c.organization_id = p_organization_id;
@@ -297,20 +297,22 @@ BEGIN
   -- step 4 of the merge plan: without statistics the planner takes the temp table for about a hundred rows and loops
   ANALYZE pg_temp._crm_all_want;
 
+  -- the members it has, read once and counted: the statistics of crm_list_members do not know a list just filled (the
+  -- planner takes it for one row), and comparing against the table itself looped over every pair (4 s for 7,000 on stage)
+  CREATE TEMP TABLE IF NOT EXISTS _crm_all_have (member_id uuid, object text, id uuid) ON COMMIT DROP;
+  DELETE FROM pg_temp._crm_all_have;
+  INSERT INTO pg_temp._crm_all_have (member_id, object, id)
+  SELECT m.id, CASE WHEN m.company_id IS NOT NULL THEN 'company' ELSE 'person' END, COALESCE(m.company_id, m.contact_id)
+    FROM public.crm_list_members m WHERE m.list_id = v_list.id;
+  ANALYZE pg_temp._crm_all_have;
+
   DELETE FROM public.crm_list_members m
-   WHERE m.list_id = v_list.id AND m.company_id IS NOT NULL
-     AND NOT EXISTS (SELECT 1 FROM pg_temp._crm_all_want w WHERE w.object = 'company' AND w.id = m.company_id);
+   WHERE m.id IN (SELECT h.member_id FROM pg_temp._crm_all_have h
+                   WHERE NOT EXISTS (SELECT 1 FROM pg_temp._crm_all_want w WHERE w.object = h.object AND w.id = h.id));
   GET DIAGNOSTICS v_removed = ROW_COUNT;
-  DELETE FROM public.crm_list_members m
-   WHERE m.list_id = v_list.id AND m.contact_id IS NOT NULL
-     AND NOT EXISTS (SELECT 1 FROM pg_temp._crm_all_want w WHERE w.object = 'person' AND w.id = m.contact_id);
-  GET DIAGNOSTICS v_gone = ROW_COUNT;
   -- only the missing members are offered (a row offered and skipped by ON CONFLICT still fires the read-only trigger);
   -- the members already there leave the temp table first, in a statement of its own
-  DELETE FROM pg_temp._crm_all_want w USING public.crm_list_members m
-   WHERE m.list_id = v_list.id AND w.object = 'company' AND m.company_id = w.id;
-  DELETE FROM pg_temp._crm_all_want w USING public.crm_list_members m
-   WHERE m.list_id = v_list.id AND w.object = 'person' AND m.contact_id = w.id;
+  DELETE FROM pg_temp._crm_all_want w USING pg_temp._crm_all_have h WHERE h.object = w.object AND h.id = w.id;
   INSERT INTO public.crm_list_members (list_id, organization_id, company_id, source)
   SELECT v_list.id, p_organization_id, w.id, 'crm' FROM pg_temp._crm_all_want w WHERE w.object = 'company'
   ON CONFLICT (list_id, organization_id, company_id) WHERE company_id IS NOT NULL DO NOTHING;
@@ -320,12 +322,13 @@ BEGIN
   ON CONFLICT (list_id, organization_id, contact_id) WHERE contact_id IS NOT NULL DO NOTHING;
   GET DIAGNOSTICS v_more = ROW_COUNT;
   DELETE FROM pg_temp._crm_all_want;
+  DELETE FROM pg_temp._crm_all_have;
 
   UPDATE public.crm_lists l
      SET row_count = (SELECT count(*) FROM public.crm_list_members m WHERE m.list_id = v_list.id),
          synced_at = now(), sync_error = NULL, frozen_at = NULL, updated_at = now()
    WHERE l.id = v_list.id;
-  RETURN jsonb_build_object('list_id', v_list.id, 'added', v_added + v_more, 'removed', v_removed + v_gone);
+  RETURN jsonb_build_object('list_id', v_list.id, 'added', v_added + v_more, 'removed', v_removed);
 END;
 $$;
 
