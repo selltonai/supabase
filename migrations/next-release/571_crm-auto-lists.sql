@@ -14,8 +14,9 @@
 --            4. crm_auto_list_apply: adds and removes members of a CRM list in one transaction, sets row_count and
 --               synced_at (for the mirrors of build 2; build 1 calls it nowhere but proves it).
 --            5. crm_all_list_refresh: the everything list of one connection made, kept in step with the connection's live
---               links (crm_external_ids: not deleted, merged, private, archived or tombstoned) as a set (L3: the companies,
---               and the people who belong to none of them), frozen while the connection is disconnected, taken up again by
+--               links (crm_external_ids: not deleted, merged, private, archived or tombstoned) as a set (L3, changed by
+--               Borce 2026-12-23: the companies and every person, also one at a company of the list, so the list says
+--               who is on it, which Modal #834 reads), frozen while the connection is disconnected, taken up again by
 --               a new connection to the same account (L13), frozen while the switch is off and taken up again (the
 --               same list id) when it is turned on. No CRM call.
 --            6. crm_import_list_make: one list per finished CRM file import, "Import: {file name}, {date}", holding the
@@ -285,8 +286,6 @@ BEGIN
      AND x.remote_deleted_at IS NULL AND x.merged_into_remote_id IS NULL AND x.private_remote_at IS NULL
      AND x.archived_remote_at IS NULL AND x.tombstoned_at IS NULL
   GROUP BY c.id;
-  -- step 4 of the merge plan: without statistics the planner takes the temp table for about a hundred rows and loops
-  ANALYZE pg_temp._crm_all_want;
   INSERT INTO pg_temp._crm_all_want (object, id)
   SELECT 'person', p.id
     FROM public.crm_external_ids x
@@ -294,10 +293,8 @@ BEGIN
    WHERE x.connection_id = p_connection_id AND x.organization_id = p_organization_id AND x.object = 'person'
      AND x.remote_deleted_at IS NULL AND x.merged_into_remote_id IS NULL AND x.private_remote_at IS NULL
      AND x.archived_remote_at IS NULL AND x.tombstoned_at IS NULL
-     AND NOT EXISTS (SELECT 1 FROM public.company_contacts cc
-                       JOIN pg_temp._crm_all_want w ON w.object = 'company' AND w.id = cc.company_id
-                      WHERE cc.contact_id = p.id AND cc.organization_id = p_organization_id)
   GROUP BY p.id;
+  -- step 4 of the merge plan: without statistics the planner takes the temp table for about a hundred rows and loops
   ANALYZE pg_temp._crm_all_want;
 
   DELETE FROM public.crm_list_members m
@@ -391,9 +388,6 @@ BEGIN
     JOIN public.contacts p ON p.id = x.sellton_id AND p.organization_id = p_organization_id
    WHERE s.run_id = v_import.run_id AND s.object = 'person'
      AND s.outcome IN ('created', 'matched', 'updated', 'unchanged') AND x.tombstoned_at IS NULL
-     AND NOT EXISTS (SELECT 1 FROM public.company_contacts cc
-                       JOIN pg_temp._crm_import_want w ON w.object = 'company' AND w.id = cc.company_id
-                      WHERE cc.contact_id = p.id AND cc.organization_id = p_organization_id)
   GROUP BY p.id;
   INSERT INTO public.crm_list_members (list_id, organization_id, company_id, source)
   SELECT v_list, p_organization_id, w.id, 'crm' FROM pg_temp._crm_import_want w WHERE w.object = 'company';

@@ -71,17 +71,17 @@ BEGIN
 
   got := crm_all_list_refresh('al-a', c);
   l := (got->>'list_id')::uuid;
-  PERFORM pg_temp.expect('first refresh adds', got->>'added', '5');
+  PERFORM pg_temp.expect('first refresh adds', got->>'added', '6');
   PERFORM pg_temp.expect('the name', (SELECT name FROM crm_lists WHERE id = l), 'HubSpot: everything');
   PERFORM pg_temp.expect('the kind', (SELECT source || '/' || auto_kind FROM crm_lists WHERE id = l), 'crm/crm_all');
   PERFORM pg_temp.expect('the person', (SELECT user_id FROM crm_lists WHERE id = l), 'al-u1');
-  PERFORM pg_temp.expect('row_count', (SELECT row_count FROM crm_lists WHERE id = l)::text, '5');
+  PERFORM pg_temp.expect('row_count', (SELECT row_count FROM crm_lists WHERE id = l)::text, '6');
   PERFORM pg_temp.expect('synced', (SELECT (synced_at IS NOT NULL)::text FROM crm_lists WHERE id = l), 'true');
-  -- the live companies, the person of no company and the person of a company that left; not the person at a member company
+  -- the live companies and every live person, also the one at a member company: the list names who is on it (Modal #834)
   PERFORM pg_temp.expect('members', (SELECT string_agg(coalesce(c2.name, p.name), ',' ORDER BY coalesce(c2.name, p.name))
                                        FROM crm_list_members m LEFT JOIN companies c2 ON c2.id = m.company_id
                                        LEFT JOIN contacts p ON p.id = m.contact_id WHERE m.list_id = l),
-                         'Also live,At a deleted one,Live,No company,Third');
+                         'Also live,At Live,At a deleted one,Live,No company,Third');
   PERFORM pg_temp.expect('member source', (SELECT string_agg(DISTINCT source, ',') FROM crm_list_members WHERE list_id = l), 'crm');
   PERFORM pg_temp.expect('never a home list', (SELECT count(*) FROM companies WHERE crm_list_id = l::text)::text, '0');
 
@@ -101,7 +101,7 @@ BEGIN
   DELETE FROM companies WHERE id = co3;
   got := crm_all_list_refresh('al-a', c);
   PERFORM pg_temp.expect('a Sellton delete', (got->>'added') || '/' || (got->>'removed'), '0/0');
-  PERFORM pg_temp.expect('row_count after', (SELECT row_count FROM crm_lists WHERE id = l)::text, '4');
+  PERFORM pg_temp.expect('row_count after', (SELECT row_count FROM crm_lists WHERE id = l)::text, '5');
 
   -- no hand edit lands in it, and a crm row lands in no other list
   BEGIN
@@ -121,9 +121,9 @@ BEGIN
 
   -- the copy: a manual list with the same members, editable; nothing else is copied here
   got := crm_list_copy('al-a', l, '  My copy  ', 'al-u1');
-  PERFORM pg_temp.expect('copy count', got->>'row_count', '4');
+  PERFORM pg_temp.expect('copy count', got->>'row_count', '5');
   PERFORM pg_temp.expect('copy list', (SELECT name || '/' || source || '/' || row_count || '/' || coalesce(auto_kind, '-')
-                                         FROM crm_lists WHERE id = (got->>'list_id')::uuid), 'My copy/manual/4/-');
+                                         FROM crm_lists WHERE id = (got->>'list_id')::uuid), 'My copy/manual/5/-');
   INSERT INTO crm_list_members (list_id, organization_id, company_id, source)
   VALUES ((got->>'list_id')::uuid, 'al-a', co6, 'manual');
   BEGIN
@@ -151,7 +151,7 @@ BEGIN
   PERFORM crm_set_connection_switch('al-a', c, 'list_everything', true, 'al-u1');
   got := crm_all_list_refresh('al-a', c);
   l := (got->>'list_id')::uuid;
-  PERFORM pg_temp.expect('on again', (SELECT row_count FROM crm_lists WHERE id = l)::text, '4');
+  PERFORM pg_temp.expect('on again', (SELECT row_count FROM crm_lists WHERE id = l)::text, '5');
   PERFORM crm_set_connection_switch('al-a', c, 'list_everything', false, 'al-u1');
   got := crm_all_list_refresh('al-a', c);
   -- R4 (merge plan 2026-12-19, Borce O8): off keeps the list, frozen; it no longer removes it
@@ -164,7 +164,7 @@ BEGIN
   UPDATE crm_connections SET status = 'disconnected', disconnected_at = now() WHERE id = c;
   got := crm_all_list_refresh('al-a', c);
   PERFORM pg_temp.expect('frozen', (SELECT (frozen_at IS NOT NULL)::text || '/' || sync_error || '/' || row_count FROM crm_lists WHERE id = l),
-                         'true/disconnected/4');
+                         'true/disconnected/5');
   INSERT INTO crm_connections (organization_id, provider, status, auth_type, remote_account_id, created_by)
   VALUES ('al-a', 'hubspot', 'active', 'oauth', 'portal-1', 'al-u1') RETURNING id INTO c2;
   INSERT INTO crm_external_ids (organization_id, connection_id, object, sellton_id, remote_id)
@@ -244,9 +244,9 @@ BEGIN
   UPDATE crm_imports SET status = 'done', finished_at = '2026-12-18T10:00:00Z', undo_until = now() + interval '7 days' WHERE id = imp;
   got := crm_import_list_make('al-a', imp);
   l := (got->>'list_id')::uuid;
-  PERFORM pg_temp.expect('import list counts', (got->>'companies') || '/' || (got->>'people'), '2/1');
+  PERFORM pg_temp.expect('import list counts', (got->>'companies') || '/' || (got->>'people'), '2/2');
   PERFORM pg_temp.expect('import list', (SELECT name || '/' || auto_kind || '/' || remote_list_id || '/' || remote_kind || '/' || row_count || '/' || user_id
-                                          FROM crm_lists WHERE id = l), 'Import: leads.csv, 18 Dec 2026/crm_import/' || imp || '/person/3/al-u1');
+                                          FROM crm_lists WHERE id = l), 'Import: leads.csv, 18 Dec 2026/crm_import/' || imp || '/person/4/al-u1');
   PERFORM pg_temp.expect('import again', crm_import_list_make('al-a', imp)->>'made', 'false');
   PERFORM pg_temp.expect('one import list', (SELECT count(*) FROM crm_lists WHERE auto_kind = 'crm_import' AND remote_list_id = imp::text)::text, '1');
   -- the undo removes the list, never through it a record
@@ -386,6 +386,68 @@ BEGIN
   PERFORM pg_temp.expect('R4 hand delete: switch off', (SELECT crm_switch_on(settings, 'list_everything')::text FROM crm_connections WHERE id = c), 'false');
   PERFORM pg_temp.expect('R4 hand delete: companies kept', (SELECT count(*) FROM companies WHERE organization_id = 'al-e')::text, companies_before::text);
   PERFORM pg_temp.expect('R4 off and no list: none made', crm_all_list_refresh('al-e', c)->>'skipped', 'switched_off');
+END $$;
+
+-- 8. Who is on a list, for a play that writes only to the people a list names (Modal #834 reads crm_list_members.contact_id):
+--    a list of companies names nobody, a list of people names them all, a mixed list names every person of the CRM, also
+--    those at a company of the list; a colleague the CRM does not have is never named. The same for a file and a copy. ------
+CREATE FUNCTION pg_temp.named(p_list uuid) RETURNS text LANGUAGE sql AS $$
+  SELECT (SELECT count(*) FROM crm_list_members WHERE list_id = p_list AND company_id IS NOT NULL) || ' companies: '
+         || COALESCE((SELECT string_agg(p.name, ',' ORDER BY p.name) FROM crm_list_members m JOIN contacts p ON p.id = m.contact_id
+                       WHERE m.list_id = p_list), '-')
+$$;
+DO $$
+DECLARE
+  c uuid; l uuid; got jsonb; co uuid; co2 uuid; a uuid; b uuid; d uuid; e uuid; conn uuid; run uuid; imp uuid; w text;
+BEGIN
+  INSERT INTO organization (id, name) VALUES ('al-w1', 'W1'), ('al-w2', 'W2'), ('al-w3', 'W3');
+  -- only companies (al-w1), only people (al-w2), both (al-w3)
+  FOREACH w IN ARRAY ARRAY['al-w1', 'al-w2', 'al-w3'] LOOP
+    INSERT INTO crm_connections (organization_id, provider, status, auth_type, remote_account_id, created_by)
+    VALUES (w, 'hubspot', 'active', 'oauth', 'acct-' || w, 'al-u1') RETURNING id INTO c;
+    INSERT INTO companies (organization_id, name) VALUES (w, 'Acme') RETURNING id INTO co;
+    INSERT INTO companies (organization_id, name) VALUES (w, 'Globex') RETURNING id INTO co2;
+    INSERT INTO contacts (organization_id, name) VALUES (w, 'Ann at Acme') RETURNING id INTO a;
+    INSERT INTO contacts (organization_id, name) VALUES (w, 'Ben at Acme and Globex') RETURNING id INTO b;
+    INSERT INTO contacts (organization_id, name) VALUES (w, 'Cleo alone') RETURNING id INTO d;
+    INSERT INTO contacts (organization_id, name) VALUES (w, 'Dan, a colleague not in the CRM') RETURNING id INTO e;
+    INSERT INTO company_contacts (organization_id, company_id, contact_id) VALUES (w, co, a), (w, co, b), (w, co2, b), (w, co, e);
+    IF w <> 'al-w2' THEN
+      INSERT INTO crm_external_ids (organization_id, connection_id, object, sellton_id, remote_id)
+      VALUES (w, c, 'company', co, 'c1'), (w, c, 'company', co2, 'c2');
+    END IF;
+    IF w <> 'al-w1' THEN
+      INSERT INTO crm_external_ids (organization_id, connection_id, object, sellton_id, remote_id)
+      VALUES (w, c, 'person', a, 'p1'), (w, c, 'person', b, 'p2'), (w, c, 'person', d, 'p3');
+    END IF;
+    l := (crm_all_list_refresh(w, c)->>'list_id')::uuid;
+    PERFORM pg_temp.expect(w || ' names', pg_temp.named(l),
+      CASE w WHEN 'al-w1' THEN '2 companies: -'
+             WHEN 'al-w2' THEN '0 companies: Ann at Acme,Ben at Acme and Globex,Cleo alone'
+             ELSE '2 companies: Ann at Acme,Ben at Acme and Globex,Cleo alone' END);
+    PERFORM pg_temp.expect(w || ' again', (SELECT (x->>'added') || '/' || (x->>'removed') FROM crm_all_list_refresh(w, c) x), '0/0');
+  END LOOP;
+
+  -- the mixed list: a company leaves and its people stay named; a person leaves and their company stays; the copy is the same
+  got := crm_list_copy('al-w3', l, 'Copy', 'al-u1');
+  PERFORM pg_temp.expect('copy names', pg_temp.named((got->>'list_id')::uuid), pg_temp.named(l));
+  UPDATE crm_external_ids SET remote_deleted_at = now() WHERE connection_id = c AND remote_id IN ('c1', 'p2');
+  PERFORM crm_all_list_refresh('al-w3', c);
+  PERFORM pg_temp.expect('one company and one person left', pg_temp.named(l), '1 companies: Ann at Acme,Cleo alone');
+
+  -- a file of people brings their companies too: the import list names every person of the file, not a colleague
+  SELECT id INTO conn FROM crm_ensure_csv_connection('al-w3');
+  INSERT INTO crm_sync_runs (organization_id, connection_id, mode, objects) VALUES ('al-w3', conn, 'first_import', ARRAY['company', 'person'])
+  RETURNING id INTO run;
+  INSERT INTO crm_imports (organization_id, kind, object, status, run_id, file_path, file_name, created_by, finished_at)
+  VALUES ('al-w3', 'import', 'person', 'done', run, 'f.csv', 'people.csv', 'al-u1', now()) RETURNING id INTO imp;
+  INSERT INTO crm_external_ids (organization_id, connection_id, object, sellton_id, remote_id)
+  VALUES ('al-w3', conn, 'company', co, 'n:acme'), ('al-w3', conn, 'person', a, 'e:ann'), ('al-w3', conn, 'person', d, 'e:cleo');
+  INSERT INTO crm_sync_records (organization_id, connection_id, run_id, object, remote_id, outcome, resolved_at)
+  VALUES ('al-w3', conn, run, 'company', 'n:acme', 'created', now()), ('al-w3', conn, run, 'person', 'e:ann', 'created', now()),
+         ('al-w3', conn, run, 'person', 'e:cleo', 'matched', now());
+  got := crm_import_list_make('al-w3', imp);
+  PERFORM pg_temp.expect('file names', pg_temp.named((got->>'list_id')::uuid), '1 companies: Ann at Acme,Cleo alone');
 END $$;
 
 ROLLBACK;
