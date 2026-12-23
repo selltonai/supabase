@@ -1,13 +1,13 @@
--- Contract of 574: one web email per event, the address, the facts in the queue, the phone untouched, the terms record.
+-- Contract of 575: one web email per event, the address, the facts in the queue, the phone untouched, the terms record.
 BEGIN;
 INSERT INTO public.organization (id, name) VALUES
-  ('org_574webxxxxxxxxxxxxxxxxxxxA', 'Web A'), ('org_574webxxxxxxxxxxxxxxxxxxxB', 'Web B');
-INSERT INTO public.billing_customers (organization_id, billing_email) VALUES ('org_574webxxxxxxxxxxxxxxxxxxxA', 'pay@web.io');
+  ('org_575webxxxxxxxxxxxxxxxxxxxA', 'Web A'), ('org_575webxxxxxxxxxxxxxxxxxxxB', 'Web B');
+INSERT INTO public.billing_customers (organization_id, billing_email) VALUES ('org_575webxxxxxxxxxxxxxxxxxxxA', 'pay@web.io');
 
 DO $$
 DECLARE
-  a constant text := 'org_574webxxxxxxxxxxxxxxxxxxxA';
-  b constant text := 'org_574webxxxxxxxxxxxxxxxxxxxB';
+  a constant text := 'org_575webxxxxxxxxxxxxxxxxxxxA';
+  b constant text := 'org_575webxxxxxxxxxxxxxxxxxxxB';
   r jsonb; v_id uuid; q record; n integer;
 BEGIN
   r := public.web_billing_email_queue(a, 'web_suspension', 'in_1', '{"outstanding_usd": 24.18}');

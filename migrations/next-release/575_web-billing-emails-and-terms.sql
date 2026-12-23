@@ -1,5 +1,5 @@
 -- ============================================================
--- Migration: 574_web-billing-emails-and-terms (stage: next-release/574; renumber at promotion if 574 is taken)
+-- Migration: 575_web-billing-emails-and-terms (stage: next-release/575; renumber at promotion if 575 is taken)
 -- Date:      2026-12-23
 -- Ticket:    Failed payment gaps (Borce 23 Dec: "build this on stage")
 -- Purpose:   1. The queue of 569 (phone_billing_emails) also carries the three web billing emails: web_suspension,
@@ -15,7 +15,7 @@
 --            the extra column. The phone's kinds, claims and limits do not change. Service role only.
 -- Deploy:    The back office before Modal: the back office of 569 drops a kind it does not know.
 -- Depends:   569.
--- Rollback:  rollback/574_web-billing-emails-and-terms.rollback.sql
+-- Rollback:  rollback/575_web-billing-emails-and-terms.rollback.sql
 -- ============================================================
 
 SET LOCAL lock_timeout = '10s';
@@ -42,9 +42,9 @@ CREATE UNIQUE INDEX IF NOT EXISTS uq_phone_billing_emails_event
   ON public.phone_billing_emails (organization_id, kind, event_key) WHERE sent_by = 'event';
 
 COMMENT ON COLUMN public.phone_billing_emails.event_key IS
-  '574: what a web billing email is about (the unpaid Stripe invoice, or the month and the limit): one email per event.';
+  '575: what a web billing email is about (the unpaid Stripe invoice, or the month and the limit): one email per event.';
 COMMENT ON COLUMN public.phone_billing_emails.facts IS
-  '574: the amounts a web billing email needs (outstanding_usd, current_usd, limit_usd, percent).';
+  '575: the amounts a web billing email needs (outstanding_usd, current_usd, limit_usd, percent).';
 
 -- Queue one web billing email. The address: the billing email, else the workspace's first admin.
 -- Answers {status: queued | already_queued, id} or {status: no_address | unknown_organization | invalid_request}.
@@ -155,7 +155,7 @@ ALTER TABLE public.billing_terms_acceptances ENABLE ROW LEVEL SECURITY;
 REVOKE ALL ON TABLE public.billing_terms_acceptances FROM PUBLIC, anon, authenticated, service_role;
 GRANT SELECT, INSERT ON TABLE public.billing_terms_acceptances TO service_role;
 COMMENT ON TABLE public.billing_terms_acceptances IS
-  '574: who accepted which version of the payment terms, for which workspace, when and where. Never changed or deleted; no key to organization on purpose.';
+  '575: who accepted which version of the payment terms, for which workspace, when and where. Never changed or deleted; no key to organization on purpose.';
 
 -- 3. Grants -----------------------------------------------------------------------------------------------
 

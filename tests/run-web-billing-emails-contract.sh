@@ -1,13 +1,13 @@
 #!/usr/bin/env bash
-# Migration 574 (web billing emails, payment terms): a disposable local Postgres only; never connects to any deployed
-# environment. The setup of run-phone-billing-contract.sh, then 569, 574 twice (re-runnable), both contracts, the
-# rollback against the schema before 574, then 574 again.
+# Migration 575 (web billing emails, payment terms): a disposable local Postgres only; never connects to any deployed
+# environment. The setup of run-phone-billing-contract.sh, then 569, 575 twice (re-runnable), both contracts, the
+# rollback against the schema before 575, then 575 again.
 # PG_BIN, PG_TEST_PORT and PG_TEST_DIR may be set, as in run-payment-lock-contract.sh.
 set -euo pipefail
 export LC_ALL="${LC_ALL:-C}"
 cd "$(dirname "$0")/.."
 PG_BIN="${PG_BIN:-$(dirname "$(command -v postgres || echo /opt/homebrew/opt/postgresql@15/bin/postgres)")}"
-port="${PG_TEST_PORT:-55574}"
+port="${PG_TEST_PORT:-55575}"
 base="${PG_TEST_DIR:-${TMPDIR:-/tmp}}"
 data="$(mktemp -d "$base/pgd.XXXX")"
 if command -v cygpath >/dev/null 2>&1; then
@@ -42,10 +42,10 @@ run migrations/next-release/532_free-workspaces-and-staff-domains.sql
 run tests/fixtures/phone-billing-bootstrap.sql
 run migrations/next-release/569_phone-billing-start-grant-and-state.sql
 psql_ -c 'CREATE TABLE contract_fixture.schema_before AS SELECT * FROM contract_fixture.schema_items'
-run migrations/next-release/574_web-billing-emails-and-terms.sql
-run migrations/next-release/574_web-billing-emails-and-terms.sql
+run migrations/next-release/575_web-billing-emails-and-terms.sql
+run migrations/next-release/575_web-billing-emails-and-terms.sql
 for t in phone-billing web-billing-emails; do echo "Checking tests/$t-contract.sql"; psql_ -f "tests/$t-contract.sql" >/dev/null; done
-run migrations/next-release/rollback/574_web-billing-emails-and-terms.rollback.sql
+run migrations/next-release/rollback/575_web-billing-emails-and-terms.rollback.sql
 psql_ <<'SQL'
 DO $$
 DECLARE extra text; missing text;
@@ -59,5 +59,5 @@ BEGIN
 END $$;
 SQL
 echo 'Checking the rollback: passed'
-run migrations/next-release/574_web-billing-emails-and-terms.sql
+run migrations/next-release/575_web-billing-emails-and-terms.sql
 echo 'Web billing emails contract passed.'

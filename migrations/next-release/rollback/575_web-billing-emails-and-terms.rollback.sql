@@ -1,4 +1,4 @@
--- Reverses 574. Web emails still in the queue go with their kinds. The acceptances of the payment terms are a legal
+-- Reverses 575. Web emails still in the queue go with their kinds. The acceptances of the payment terms are a legal
 -- record: this refuses to run while there is one. Export them and empty the table first.
 SET LOCAL lock_timeout = '10s';
 
