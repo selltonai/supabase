@@ -285,6 +285,8 @@ BEGIN
      AND x.remote_deleted_at IS NULL AND x.merged_into_remote_id IS NULL AND x.private_remote_at IS NULL
      AND x.archived_remote_at IS NULL AND x.tombstoned_at IS NULL
   GROUP BY c.id;
+  -- step 4 of the merge plan: without statistics the planner takes the temp table for about a hundred rows and loops
+  ANALYZE pg_temp._crm_all_want;
   INSERT INTO pg_temp._crm_all_want (object, id)
   SELECT 'person', p.id
     FROM public.crm_external_ids x
@@ -296,6 +298,7 @@ BEGIN
                        JOIN pg_temp._crm_all_want w ON w.object = 'company' AND w.id = cc.company_id
                       WHERE cc.contact_id = p.id AND cc.organization_id = p_organization_id)
   GROUP BY p.id;
+  ANALYZE pg_temp._crm_all_want;
 
   DELETE FROM public.crm_list_members m
    WHERE m.list_id = v_list.id AND m.company_id IS NOT NULL
@@ -305,6 +308,12 @@ BEGIN
    WHERE m.list_id = v_list.id AND m.contact_id IS NOT NULL
      AND NOT EXISTS (SELECT 1 FROM pg_temp._crm_all_want w WHERE w.object = 'person' AND w.id = m.contact_id);
   GET DIAGNOSTICS v_gone = ROW_COUNT;
+  -- only the missing members are offered (a row offered and skipped by ON CONFLICT still fires the read-only trigger);
+  -- the members already there leave the temp table first, in a statement of its own
+  DELETE FROM pg_temp._crm_all_want w USING public.crm_list_members m
+   WHERE m.list_id = v_list.id AND w.object = 'company' AND m.company_id = w.id;
+  DELETE FROM pg_temp._crm_all_want w USING public.crm_list_members m
+   WHERE m.list_id = v_list.id AND w.object = 'person' AND m.contact_id = w.id;
   INSERT INTO public.crm_list_members (list_id, organization_id, company_id, source)
   SELECT v_list.id, p_organization_id, w.id, 'crm' FROM pg_temp._crm_all_want w WHERE w.object = 'company'
   ON CONFLICT (list_id, organization_id, company_id) WHERE company_id IS NOT NULL DO NOTHING;

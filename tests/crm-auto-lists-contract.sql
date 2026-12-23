@@ -374,6 +374,10 @@ BEGIN
   PERFORM pg_temp.expect('R4 on: one list', (SELECT count(*) FROM crm_lists WHERE connection_id = c)::text, '1');
   PERFORM pg_temp.expect('R4 on: both watched',
                          (SELECT count(*) FROM signal_scope_companies('al-e', true) s WHERE s.company_id IN (co, co2))::text, '2');
+  -- A4 of the merge plan: each turn of the switch writes one audit row with who turned it
+  PERFORM pg_temp.expect('A4 audit', (SELECT string_agg(field || ':' || before_value || '>' || split_part(after_value, ' ', 1) || ':' || actor_user_id, ';' ORDER BY id)
+                                        FROM crm_sync_audit WHERE connection_id = c),
+    'switch:list_everything:on>off:al-u1;switch:list_everything:off>on:al-u1');
 
   -- a hand delete still deletes the list (never a record) and turns the switch off
   SELECT count(*) INTO companies_before FROM companies WHERE organization_id = 'al-e';
