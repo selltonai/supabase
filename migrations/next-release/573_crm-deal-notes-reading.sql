@@ -40,9 +40,9 @@ CREATE TABLE IF NOT EXISTS public.deal_note_readings (
   error_code       text,
   lines_gone       boolean NOT NULL DEFAULT false,
   updated_at       timestamptz NOT NULL DEFAULT now()
-);
+) WITH (fillfactor = 70);   -- an import marks the same deals again and again: dirty_at stands in no index, so that it is changed in place
 CREATE INDEX IF NOT EXISTS idx_deal_note_readings_due
-  ON public.deal_note_readings (read_after) WHERE dirty_at IS NOT NULL AND read_after IS NOT NULL;
+  ON public.deal_note_readings (read_after) WHERE read_after IS NOT NULL;
 CREATE INDEX IF NOT EXISTS idx_deal_note_readings_org ON public.deal_note_readings (organization_id);
 
 CREATE TABLE IF NOT EXISTS public.deal_note_lines (

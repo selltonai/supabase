@@ -47,6 +47,7 @@ for sql in "${BASE[@]}" "${STACK[@]}"; do
     */520_*) docker exec -i "$container" psql -X -q -U postgres -d "$db" -v ON_ERROR_STOP=1 < tests/fixtures/companies-by-hand-scope-before.sql >/dev/null ;;
     */521_*) docker exec -i "$container" psql -X -q -U postgres -d "$db" -v ON_ERROR_STOP=1 < tests/fixtures/crm-company-data-bootstrap.sql >/dev/null ;;
     */524_*) docker exec -i "$container" psql -X -q -U postgres -d "$db" -v ON_ERROR_STOP=1 < tests/fixtures/crm-owner-cut1-bootstrap.sql >/dev/null ;;
+    */574_*) docker exec -i "$container" psql -X -q -U postgres -d "$db" -v ON_ERROR_STOP=1 <<< 'CREATE OR REPLACE FUNCTION public.update_updated_at_column() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN NEW.updated_at := now(); RETURN NEW; END; $$;' >/dev/null ;;   # the shared trigger function (release_1.0.0)
   esac
   docker exec -i "$container" psql -X -q -U postgres -d "$db" -v ON_ERROR_STOP=1 < "$sql" >/dev/null
 done
