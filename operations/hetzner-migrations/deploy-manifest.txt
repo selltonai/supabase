@@ -122,4 +122,11 @@ migrations/next-release/532_free-workspaces-and-staff-domains.sql
 migrations/next-release/542_linkedin-account-holds-and-queue.sql
 migrations/next-release/543_linkedin-profile-connections.sql
 migrations/next-release/544_linkedin-queue-counts-linkedin-plays-only.sql
+migrations/next-release/545_outreach-email-suppressions.sql
+migrations/next-release/547_outreach-email-unsubscribes.sql
 migrations/next-release/555_backoffice-cs-agent-counts-from-tasks.sql
+migrations/next-release/558_contacts-reply-insight.sql
+migrations/next-release/559_organization-files-can-send-to-prospects.sql
+migrations/next-release/563_email-reply-intake.sql
+migrations/next-release/572_one-first-email-draft-per-person-per-play.sql
+migrations/next-release/574_public-holidays-and-workspace-days-off.sql
