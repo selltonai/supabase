@@ -5,7 +5,7 @@
 This document provides comprehensive documentation of the Sellton database schema managed by the supabase project. It serves as the **source of truth** for all database tables, columns, relationships, indexes, and constraints across all Sellton services.
 
 The database uses **PostgreSQL 15** with **Supabase** enhancements, including:
-- Row Level Security (RLS) on all public tables
+- Row Level Security (RLS) on public tables, except `organization`, `user_organizations` and `org_seats` (open security gap, see "RLS Policies")
 - Real-time subscriptions
 - JSONB for flexible data storage
 - Custom enum types
@@ -43,6 +43,8 @@ or `users` relations.
 **Primary Readers**: All services  
 **Purpose**: Top-level tenant isolation
 
+> **Open security gap.** `organization`, `user_organizations` and `org_seats` still have row level security off with `anon` rights. The RLS column and the policies below are the target, not what runs today: no migration in this repository enables RLS or creates a policy on these three tables. Migration 530 closes only part of it: a trigger refuses `anon` and `authenticated` changes to the access columns of `organization` (list in `docs/contracts/PAYMENT_LOCK_V1.md`). Everything else on the three tables is still open to the anon key. Fixing it is not part of 530.
+
 | Column | Type | Constraints | Description | RLS |
 |--------|------|-------------|-------------|-----|
 | `id` | text | PK | Organization ID (Clerk org ID) | ✅ |
@@ -56,6 +58,9 @@ or `users` relations.
 | `dispatch_suspended` | boolean | | Legacy dispatch suspension flag | ✅ |
 | `dispatch_suspended_reason` | text | | Reason for suspension | ✅ |
 | `dispatch_suspended_at` | timestamptz | | When suspended | ✅ |
+| `payment_lock` | text | CHECK NULL or `not_paid`, `grant_ended`, `card_required` | 530: why the workspace may not work. Its own column, not a dispatch reason. A running `force_allow` beats it | ⚠️ see the security gap |
+| `payment_locked_at` | timestamptz | | 530: when the lock holds from (while a Grant runs, the Grant's end) | ⚠️ see the security gap |
+| `payment_lock_by` | text | | 530: a person's email, or `system:...` | ⚠️ see the security gap |
 | `created_at` | timestamptz | DEFAULT now() | Creation timestamp | ✅ |
 | `updated_at` | timestamptz | DEFAULT now() | Last update timestamp | ✅ |
 
@@ -107,6 +112,8 @@ columns on the canonical `user` identity table.
 **Primary Writer**: sellton-onboard (via Clerk webhook)  
 **Primary Readers**: All services  
 **Purpose**: User-org membership mapping
+
+> **Open security gap.** This table still has row level security off with `anon` rights (see `organization` above). The RLS column and policies below are not what runs today.
 
 | Column | Type | Constraints | Description | RLS |
 |--------|------|-------------|-------------|-----|
@@ -753,6 +760,52 @@ columns on the canonical `user` identity table.
 
 Seeded keys: `activation_fee_tier1_usd` 500, `activation_fee_tier2_usd` 1500, `infrastructure_fee_4w_usd` 33, `seat_web_4w_usd` 15, `seat_mobile_4w_usd` 6, `trial_web_days` 7, `trial_web_credit_usd` 40, `trial_mobile_days` 7, `trial_mobile_credit_usd` 10, `referral_credit_usd` 10, `referral_max` 5.
 
+Key `lock_new_workspaces` (530): unit `count`, 1 on, 0 or missing off. Written by the backoffice only (Billing > Settings, audited). The trigger `organization_lock_new_workspace` reads it when a workspace is inserted. It is not one of the 11 seeded keys and it has no price form.
+
+---
+
+### package_codes
+
+**Primary Writer**: backoffice (create, deactivate); the database functions (redeem)  
+**Primary Readers**: backoffice; the app through `redeem_package_code`  
+**Purpose**: Activation codes, one use, bound to a company domain or an exact email, valid 30 days. Migration 453 made the table, 530 added the kinds.
+
+| Column | Type | Constraints | Description |
+|--------|------|-------------|-------------|
+| `kind` | text | NOT NULL DEFAULT `package`, CHECK IN (package, grant, card_only) | 530: `package` a deal paid by invoice, `grant` an amount and days (usage only, no fees), `card_only` activates and opens when a card is added |
+| `allowance_id` | uuid | no key | 530: the `workspace_allowances` row the redemption started |
+| `invoice_ref` | text | nullable since 530 | Needed for `package` only |
+| `package_id`, `grant_usd`, `validity_days` | | `package_codes_terms_check` | `package`: invoice reference and a package or its own grant and days. `grant`: amount and days, no package. `card_only`: none of them |
+
+Other columns are as in 453 (`code`, `price_usd`, `email_domain`, `email_exact`, `note`, `expires_at`, `active`, `created_by`, `redeemed_*`). Refused redemptions are written to `package_code_attempts`.
+
+---
+
+### Server-only tables
+
+`discount_codes`, `activation_fees` and `discount_code_redemptions` (when it exists) are for the servers only: 530 revokes all rights from PUBLIC, `anon` and `authenticated` and gives them to `service_role`. A browser cannot read or write them. The old stage code `STAGEFREE100` (100 percent off the activation fee, from `release_1.2.0/create_stage_activation_discount_code.sql`) lives in `discount_codes`; it is switched off there by hand (`is_active = false`), or from the back office's Discount codes page.
+
+---
+
+### Payment lock and Grant functions
+
+All are `SECURITY DEFINER`, `service_role` only, one transaction under the workspace's row lock. Arguments and answers in full: `docs/contracts/PAYMENT_LOCK_V1.md`.
+
+| Function | Arguments | Answers (`status` unless said) |
+|---|---|---|
+| `start_workspace_grant` | org, amount USD, days, reason, actor, dedupe key, by staff, recommendation id | started, already_done, unknown_organization, archived, invalid_request, paying, payment_failed, blocked_by_admin, already_open, grant_running |
+| `extend_workspace_grant` | allowance id, add USD, add days, actor | extended, not_running, invalid_request |
+| `end_workspace_grant` | allowance id, spent / expired / ended, actor, spent USD, expected amount, expected end | ended (locked, card_on_file), not_running, invalid_request |
+| `payment_lock_card_added` | org | `{cleared, payment_lock}`; never clears `not_paid` for a workspace never activated |
+| `payment_lock_card_removed` | org | `{grant_running}`; arms `grant_ended` again while a Grant runs |
+| `activate_with_discount_code` | org, code, user, discounted cents | activated, already_activated, archived, unknown_organization |
+| `lock_unpaid_workspace` | org, actor | locked, already_locked, card_on_file, grant_running, paying, archived, unknown_organization |
+| `redeem_package_code` | code, org, email, user | `{ok, kind, blocked, package_id, grant_usd, validity_days, allowance_id, expires_at}` or `{ok: false, reason}` |
+| `activate_package_checkout` | session, org, package, amount cents, currency, payment intent, user | as 454; also clears the lock |
+| `workspace_card_on_file`, `workspace_is_archived`, `close_past_workspace_grant`, `open_web_seats` | helpers | boolean, boolean, nothing, nothing |
+
+Triggers on `organization`: `organization_guard_access_columns` (refuses browser changes to the access columns) and `organization_lock_new_workspace` (locks a new Clerk-id workspace as `not_paid` when the switch is on).
+
 ---
 
 ### billing_credits
@@ -1266,6 +1319,10 @@ CREATE POLICY "Users can delete their organization's data"
   ON table_name FOR DELETE
   USING (organization_id = current_setting('app.current_org_id', true));
 ```
+
+### Open security gap (noted 3 Dec 2026)
+
+`organization`, `user_organizations` and `org_seats` still have row level security off with `anon` rights, so the policy template above does not protect them today. No migration in this repository enables RLS or creates a policy on them. Migration 530 only adds a trigger that refuses `anon` and `authenticated` changes to the access columns of `organization` (`payment_lock`, `activation_paid_at`, the work-access and dispatch columns, `billing_cohort`, `signup_source` and others; the list is in `docs/contracts/PAYMENT_LOCK_V1.md`). Reads, and writes to every other column of these three tables, are still open to the anon key. Treat this as an open item; do not rely on the anon key being safe to expose for these tables until it is closed.
 
 ### Custom Policies
 
