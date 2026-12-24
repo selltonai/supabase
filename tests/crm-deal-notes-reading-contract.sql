@@ -45,7 +45,7 @@ CREATE FUNCTION pg_temp.lines(p_deal uuid) RETURNS text LANGUAGE sql AS $$
 DO $$
 DECLARE
   co uuid; co2 uuid; ann uuid; bob uuid; cy uuid; d uuid; d2 uuid; shut uuid; n uuid; n2 uuid; note uuid; f uuid; c uuid;
-  seen timestamptz; r jsonb; l deal_note_lines; a deal_activities; t uuid := gen_random_uuid(); x record;
+  bad jsonb; act text; seen timestamptz; r jsonb; l deal_note_lines; a deal_activities; t uuid := gen_random_uuid(); x record;
 BEGIN
   INSERT INTO companies (organization_id, name) VALUES ('nr-a', 'Quill') RETURNING id INTO co;
   INSERT INTO companies (organization_id, name) VALUES ('nr-a', 'Other') RETURNING id INTO co2;
@@ -278,6 +278,46 @@ BEGIN
     PERFORM crm_save_note_reading('nr-a', d, now(), jsonb_build_array(pg_temp.line('k', 'fact', 'x', 'deal_note', note, '{"channel": "email"}')), '{}');
     RAISE EXCEPTION 'a fact with a channel was kept';
   EXCEPTION WHEN check_violation THEN NULL; END;
+  -- stops_writing: a timing line without a day only; false when the reading says nothing; the owner's words keep it, a date ends it
+  FOREACH bad IN ARRAY ARRAY['{"stops_writing": true, "due_on": "2027-01-11"}', '{"stops_writing": true, "kind": "fact"}']::jsonb[] LOOP
+    BEGIN
+      PERFORM crm_save_note_reading('nr-a', d, now(), jsonb_build_array(pg_temp.line('s1', 'timing', 'Go through Mark', 'deal_note', note, bad)), '{}');
+      RAISE EXCEPTION 'a line that cannot stop the writing did';
+    EXCEPTION WHEN check_violation THEN NULL; END;
+  END LOOP;
+  UPDATE deal_note_readings SET dirty_at = seen WHERE deal_id = d;
+  PERFORM crm_save_note_reading('nr-a', d, seen, jsonb_build_array(pg_temp.line('s1', 'timing', 'Go through Mark', 'deal_note', note, jsonb_build_object('about_contact_id', ann))), '{}');
+  SELECT * INTO l FROM deal_note_lines WHERE deal_id = d AND line_key = 's1';
+  PERFORM pg_temp.expect('unsaid is false', l.stops_writing::text, 'false');
+  UPDATE deal_note_readings SET dirty_at = seen WHERE deal_id = d;
+  r := crm_save_note_reading('nr-a', d, seen, jsonb_build_array(pg_temp.line('s1', 'timing', 'Go through Mark', 'deal_note', note, jsonb_build_object('about_contact_id', ann, 'stops_writing', true))), '{}');
+  SELECT * INTO l FROM deal_note_lines WHERE deal_id = d AND line_key = 's1';
+  PERFORM pg_temp.expect('said, and seen as a change', concat_ws('|', l.stops_writing, r->>'changed'), 't|true');
+  SELECT * INTO l FROM crm_edit_deal_note_line('nr-a', d, l.id, 'nr-u1', 'edit', 'Go through Mark Hale');
+  PERFORM pg_temp.expect('kept with other words', concat_ws('|', l.state, l.text, l.stops_writing), 'edited|Go through Mark Hale|t');
+  FOREACH act IN ARRAY ARRAY['done', 'restore', 'remove', 'restore'] LOOP
+    SELECT * INTO l FROM crm_edit_deal_note_line('nr-a', d, l.id, 'nr-u1', act);
+    PERFORM pg_temp.expect('kept after ' || act, l.stops_writing::text, 'true');
+  END LOOP;
+  SELECT * INTO l FROM crm_edit_deal_note_line('nr-a', d, l.id, 'nr-u1', 'edit', NULL, '2027-01-11');
+  PERFORM pg_temp.expect('a date makes it a wait', concat_ws('|', l.due_on, l.stops_writing), '2027-01-11|f');
+  DELETE FROM deal_note_lines WHERE id = l.id;
+  -- answers_question: a step of ours only, and through the same doors
+  UPDATE deal_note_readings SET dirty_at = seen WHERE deal_id = d;
+  BEGIN
+    PERFORM crm_save_note_reading('nr-a', d, seen, jsonb_build_array(pg_temp.line('q1', 'fact', 'Leo asked about SAP', 'deal_note', note, '{"answers_question": true}')), '{}');
+    RAISE EXCEPTION 'a fact answers a question';
+  EXCEPTION WHEN check_violation THEN NULL; END;
+  PERFORM crm_save_note_reading('nr-a', d, seen, jsonb_build_array(pg_temp.line('q1', 'our_step', 'Get back to Leo about SAP', 'deal_note', note)), '{}');
+  PERFORM pg_temp.expect('unsaid is false', (SELECT answers_question::text FROM deal_note_lines WHERE deal_id = d AND line_key = 'q1'), 'false');
+  UPDATE deal_note_readings SET dirty_at = seen WHERE deal_id = d;
+  r := crm_save_note_reading('nr-a', d, seen, jsonb_build_array(pg_temp.line('q1', 'our_step', 'Get back to Leo about SAP', 'deal_note', note, '{"answers_question": true}')), '{}');
+  SELECT * INTO l FROM deal_note_lines WHERE deal_id = d AND line_key = 'q1';
+  PERFORM pg_temp.expect('an answer, and seen as a change', concat_ws('|', l.answers_question, l.stops_writing, r->>'changed'), 't|f|true');
+  SELECT * INTO l FROM crm_edit_deal_note_line('nr-a', d, l.id, 'nr-u1', 'edit', 'Tell Leo about SAP', '2027-01-11');
+  PERFORM pg_temp.expect('kept with other words and a day', concat_ws('|', l.state, l.due_on, l.answers_question), 'edited|2027-01-11|t');
+  DELETE FROM deal_note_lines WHERE id = l.id;
+  UPDATE deal_note_readings SET dirty_at = seen WHERE deal_id = d;
   PERFORM pg_temp.refused('no mark', format('SELECT crm_save_note_reading(%L, %L, NULL, %L, %L)', 'nr-a', d, '[]', '{}'), 'input_invalid');
 
   -- 100,000 characters of a typed note, not one more

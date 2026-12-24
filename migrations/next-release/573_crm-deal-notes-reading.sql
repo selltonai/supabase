@@ -62,6 +62,8 @@ CREATE TABLE IF NOT EXISTS public.deal_note_lines (
   said_by_contact_id uuid REFERENCES public.contacts(id) ON DELETE SET NULL,
   due_on             date,
   channel            text,
+  stops_writing      boolean NOT NULL DEFAULT false,
+  answers_question   boolean NOT NULL DEFAULT false,
   state              text NOT NULL DEFAULT 'active',
   edited_by          text,
   edited_at          timestamptz,
@@ -78,6 +80,8 @@ CREATE TABLE IF NOT EXISTS public.deal_note_lines (
   CONSTRAINT deal_note_lines_said_by_check CHECK (said_by IN ('us', 'contact', 'other')),
   CONSTRAINT deal_note_lines_channel_check CHECK (
     channel IS NULL OR (kind = 'our_step' AND channel IN ('email', 'linkedin', 'call', 'none'))),
+  CONSTRAINT deal_note_lines_stops_writing_check CHECK (NOT stops_writing OR (kind = 'timing' AND due_on IS NULL)),
+  CONSTRAINT deal_note_lines_answers_question_check CHECK (NOT answers_question OR kind = 'our_step'),
   CONSTRAINT deal_note_lines_state_check CHECK (state IN ('active', 'edited', 'removed', 'done'))
 );
 CREATE INDEX IF NOT EXISTS idx_deal_note_lines_source ON public.deal_note_lines (source_id);
@@ -94,6 +98,10 @@ COMMENT ON TABLE public.deal_note_lines IS
   '573: what the notes of a deal say, one short line each, with the quote and the source it stands on. internal is never said to a customer.';
 COMMENT ON COLUMN public.deal_note_readings.lines_gone IS
   'Lines were deleted with their source since the last reading; the next save answers changed.';
+COMMENT ON COLUMN public.deal_note_lines.stops_writing IS
+  'A timing line without a day: this person wants no more messages, or is no longer the one to talk to for the deal. A day set on it takes it off.';
+COMMENT ON COLUMN public.deal_note_lines.answers_question IS
+  'A step of ours that gives them an answer they asked for; its draft must not invent the answer.';
 COMMENT ON COLUMN public.deal_note_lines.line_key IS
   'The line''s name inside its deal; the reading keeps it when it finds the same line again.';
 
@@ -512,7 +520,7 @@ SECURITY DEFINER
 SET search_path = public, pg_temp
 AS $$
   SELECT COALESCE(jsonb_agg(jsonb_build_array(l.line_key, l.kind, l.text, l.due_on, l.channel, l.about_contact_id, l.said_by,
-                                              l.said_by_contact_id) ORDER BY l.line_key), '[]'::jsonb)
+                                              l.said_by_contact_id, l.stops_writing, l.answers_question) ORDER BY l.line_key), '[]'::jsonb)
     FROM public.deal_note_lines l WHERE l.deal_id = p_deal_id AND l.state IN ('active', 'edited')
 $$;
 
@@ -553,20 +561,22 @@ BEGIN
   DELETE FROM public.deal_note_lines l WHERE l.deal_id = p_deal_id AND l.state = 'active' AND l.line_key <> ALL (v_keys);
 
   INSERT INTO public.deal_note_lines AS l (deal_id, organization_id, line_key, kind, text, quote, source_kind, source_id, source_at,
-                                           source_author, about_contact_id, said_by, said_by_contact_id, due_on, channel)
+                                           source_author, about_contact_id, said_by, said_by_contact_id, due_on, channel, stops_writing, answers_question)
   SELECT p_deal_id, p_organization_id, e->>'line_key', e->>'kind', e->>'text', e->>'quote', e->>'source_kind',
          (e->>'source_id')::uuid, (e->>'source_at')::timestamptz, NULLIF(e->>'source_author', ''),
          (SELECT c.id FROM public.contacts c WHERE c.id = NULLIF(e->>'about_contact_id', '')::uuid AND c.organization_id = p_organization_id),
          e->>'said_by',
          (SELECT c.id FROM public.contacts c WHERE c.id = NULLIF(e->>'said_by_contact_id', '')::uuid AND c.organization_id = p_organization_id),
-         NULLIF(e->>'due_on', '')::date, NULLIF(e->>'channel', '')
+         NULLIF(e->>'due_on', '')::date, NULLIF(e->>'channel', ''),
+         COALESCE((e->>'stops_writing')::boolean, false), COALESCE((e->>'answers_question')::boolean, false)
     FROM (SELECT DISTINCT ON (x->>'line_key') x AS e FROM jsonb_array_elements(p_lines) x ORDER BY x->>'line_key') u
    WHERE public.crm_note_source_there(p_deal_id, e->>'source_kind', (e->>'source_id')::uuid)
   ON CONFLICT (deal_id, line_key) DO UPDATE
      SET kind = EXCLUDED.kind, text = EXCLUDED.text, quote = EXCLUDED.quote, source_kind = EXCLUDED.source_kind,
          source_id = EXCLUDED.source_id, source_at = EXCLUDED.source_at, source_author = EXCLUDED.source_author,
          about_contact_id = EXCLUDED.about_contact_id, said_by = EXCLUDED.said_by,
-         said_by_contact_id = EXCLUDED.said_by_contact_id, due_on = EXCLUDED.due_on, channel = EXCLUDED.channel, updated_at = now()
+         said_by_contact_id = EXCLUDED.said_by_contact_id, due_on = EXCLUDED.due_on, channel = EXCLUDED.channel,
+         stops_writing = EXCLUDED.stops_writing, answers_question = EXCLUDED.answers_question, updated_at = now()
    WHERE l.state = 'active';
 
   v_after := public.crm_note_lines_seen(p_deal_id);
@@ -595,7 +605,8 @@ AS $$
 $$;
 
 -- 4. The owner's corrections and the step's task ------------------------------------------------------------------------------
--- edit: the owner's text and date (one that is NULL stays as it is; p_clear_due_on takes the date off); remove, done; restore:
+-- edit: the owner's text and date (one that is NULL stays as it is; p_clear_due_on takes the date off; a date on a line that stops the
+-- writing makes it a wait until that day); remove, done; restore:
 -- active again, or edited when the text is the owner's.
 CREATE OR REPLACE FUNCTION public.crm_edit_deal_note_line(
   p_organization_id text,
@@ -630,6 +641,7 @@ BEGIN
                                ELSE CASE WHEN l.edited_at IS NOT NULL THEN 'edited' ELSE 'active' END END,
          text = CASE WHEN p_action = 'edit' THEN COALESCE(v_text, l.text) ELSE l.text END,
          due_on = CASE WHEN v_clear THEN NULL WHEN p_action = 'edit' THEN COALESCE(p_due_on, l.due_on) ELSE l.due_on END,
+         stops_writing = l.stops_writing AND NOT (p_action = 'edit' AND p_due_on IS NOT NULL),
          edited_by = CASE WHEN p_action = 'edit' THEN p_actor_user_id ELSE l.edited_by END,
          edited_at = CASE WHEN p_action = 'edit' THEN now() ELSE l.edited_at END,
          updated_at = now()
