@@ -224,3 +224,4 @@ migrations/next-release/572_one-first-email-draft-per-person-per-play.sql
 migrations/next-release/574_public-holidays-and-workspace-days-off.sql
 migrations/next-release/575_web-billing-emails-and-terms.sql
 migrations/next-release/573_crm-deal-notes-reading.sql
+migrations/next-release/576_phone-welcome-not-to-deleted-workspace.sql
