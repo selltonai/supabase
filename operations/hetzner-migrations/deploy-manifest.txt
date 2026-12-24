@@ -218,6 +218,7 @@ migrations/next-release/565_crm-timeline-choice-pull-filters.sql
 migrations/next-release/566_crm-review-fixes-signal-share-pipeline-stamp-names.sql
 migrations/next-release/567_workspace-delete-cascades-sixteen-tables.sql
 migrations/next-release/568_task-bulk-approval-jobs-replay-of-343.sql
+migrations/next-release/577_user-organizations-joined-at.sql
 migrations/next-release/569_phone-billing-start-grant-and-state.sql
 migrations/next-release/570_crm-push-final-refusal.sql
 migrations/next-release/572_one-first-email-draft-per-person-per-play.sql
