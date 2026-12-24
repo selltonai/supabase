@@ -301,6 +301,17 @@ BEGIN
   END LOOP;
   SELECT * INTO l FROM crm_edit_deal_note_line('nr-a', d, l.id, 'nr-u1', 'edit', NULL, '2027-01-11');
   PERFORM pg_temp.expect('a date makes it a wait', concat_ws('|', l.due_on, l.stops_writing), '2027-01-11|f');
+  SELECT * INTO l FROM crm_edit_deal_note_line('nr-a', d, l.id, 'nr-u1', 'edit', 'Go through Mark');
+  PERFORM pg_temp.expect('other words keep the wait', concat_ws('|', l.due_on, l.stops_writing), '2027-01-11|f');
+  SELECT * INTO l FROM crm_edit_deal_note_line('nr-a', d, l.id, 'nr-u1', 'edit', NULL, NULL, true);
+  PERFORM pg_temp.expect('the date off, a stop again', concat_ws('|', l.due_on, l.stops_writing), 't');
+  SELECT * INTO l FROM crm_edit_deal_note_line('nr-a', d, l.id, 'nr-u1', 'edit', NULL, '2027-01-11');
+  SELECT * INTO l FROM crm_edit_deal_note_line('nr-a', d, l.id, 'nr-u1', 'edit', NULL, '2027-01-12');
+  SELECT * INTO l FROM crm_edit_deal_note_line('nr-a', d, l.id, 'nr-u1', 'edit', NULL, NULL, true);
+  PERFORM pg_temp.expect('also after a second date', concat_ws('|', l.due_on, l.stops_writing), 't');
+  UPDATE deal_note_lines SET stops_writing = false, stopped_before = false, due_on = '2027-01-11' WHERE id = l.id;
+  SELECT * INTO l FROM crm_edit_deal_note_line('nr-a', d, l.id, 'nr-u1', 'edit', NULL, NULL, true);
+  PERFORM pg_temp.expect('a wait that never stopped stays none', concat_ws('|', l.due_on, l.stops_writing), 'f');
   DELETE FROM deal_note_lines WHERE id = l.id;
   -- answers_question: a step of ours only, and through the same doors
   UPDATE deal_note_readings SET dirty_at = seen WHERE deal_id = d;

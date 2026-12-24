@@ -63,6 +63,7 @@ CREATE TABLE IF NOT EXISTS public.deal_note_lines (
   due_on             date,
   channel            text,
   stops_writing      boolean NOT NULL DEFAULT false,
+  stopped_before     boolean NOT NULL DEFAULT false,
   answers_question   boolean NOT NULL DEFAULT false,
   state              text NOT NULL DEFAULT 'active',
   edited_by          text,
@@ -99,7 +100,9 @@ COMMENT ON TABLE public.deal_note_lines IS
 COMMENT ON COLUMN public.deal_note_readings.lines_gone IS
   'Lines were deleted with their source since the last reading; the next save answers changed.';
 COMMENT ON COLUMN public.deal_note_lines.stops_writing IS
-  'A timing line without a day: this person wants no more messages, or is no longer the one to talk to for the deal. A day set on it takes it off.';
+  'A timing line without a day: this person wants no more messages, or is no longer the one to talk to for the deal. A day set on it takes it off, and taking the day off again brings it back.';
+COMMENT ON COLUMN public.deal_note_lines.stopped_before IS
+  'The owner set a day on a line that stopped the writing; written by crm_edit_deal_note_line only.';
 COMMENT ON COLUMN public.deal_note_lines.answers_question IS
   'A step of ours that gives them an answer they asked for; its draft must not invent the answer.';
 COMMENT ON COLUMN public.deal_note_lines.line_key IS
@@ -606,7 +609,7 @@ $$;
 
 -- 4. The owner's corrections and the step's task ------------------------------------------------------------------------------
 -- edit: the owner's text and date (one that is NULL stays as it is; p_clear_due_on takes the date off; a date on a line that stops the
--- writing makes it a wait until that day); remove, done; restore:
+-- writing makes it a wait until that day, and a stop again once the date is off); remove, done; restore:
 -- active again, or edited when the text is the owner's.
 CREATE OR REPLACE FUNCTION public.crm_edit_deal_note_line(
   p_organization_id text,
@@ -641,7 +644,8 @@ BEGIN
                                ELSE CASE WHEN l.edited_at IS NOT NULL THEN 'edited' ELSE 'active' END END,
          text = CASE WHEN p_action = 'edit' THEN COALESCE(v_text, l.text) ELSE l.text END,
          due_on = CASE WHEN v_clear THEN NULL WHEN p_action = 'edit' THEN COALESCE(p_due_on, l.due_on) ELSE l.due_on END,
-         stops_writing = l.stops_writing AND NOT (p_action = 'edit' AND p_due_on IS NOT NULL),
+         stops_writing = CASE WHEN v_clear THEN l.stops_writing OR l.stopped_before ELSE l.stops_writing AND NOT (p_action = 'edit' AND p_due_on IS NOT NULL) END,
+         stopped_before = NOT v_clear AND (l.stopped_before OR (p_action = 'edit' AND p_due_on IS NOT NULL AND l.stops_writing)),
          edited_by = CASE WHEN p_action = 'edit' THEN p_actor_user_id ELSE l.edited_by END,
          edited_at = CASE WHEN p_action = 'edit' THEN now() ELSE l.edited_at END,
          updated_at = now()
