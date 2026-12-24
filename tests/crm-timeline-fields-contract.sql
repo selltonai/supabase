@@ -59,9 +59,9 @@ BEGIN
   IF r.skip_reason IS NOT NULL OR EXISTS (SELECT 1 FROM deal_activities WHERE metadata->>'crm_remote_id' = 'n1') THEN RAISE EXCEPTION 'taken away: %', to_jsonb(r); END IF;
 
   -- the caps, another workspace's records and people, a bad row next to a good one
-  big := repeat('x', 130000);
+  big := repeat('x', 30000);
   PERFORM * FROM pg_temp.tl(a, c, 'note', jsonb_build_array(jsonb_build_object('key', 'n2', 'deal_id', d, 'title', repeat('t', 500), 'content', big)));
-  IF (SELECT length(metadata->>'content') FROM deal_activities WHERE metadata->>'crm_remote_id' = 'n2') <> 100000
+  IF (SELECT length(metadata->>'content') FROM deal_activities WHERE metadata->>'crm_remote_id' = 'n2') <> 20000
      OR (SELECT length(title) FROM deal_activities WHERE metadata->>'crm_remote_id' = 'n2') <> 300 THEN RAISE EXCEPTION 'caps'; END IF;
   SELECT jsonb_agg(to_jsonb(q) ORDER BY q.key) INTO x FROM pg_temp.tl(a, c, 'note', jsonb_build_array(
     jsonb_build_object('key', 'n3', 'company_id', other, 'content', 'x'), jsonb_build_object('key', 'n4', 'deal_id', 'not-a-uuid'),
