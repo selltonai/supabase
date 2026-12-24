@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# 577 contract (the first follow-ups of old deals are spread). A disposable database only; never
+# 578 contract (the first follow-ups of old deals are spread). A disposable database only; never
 # connects to any deployed environment.
 set -euo pipefail
 cd "$(dirname "$0")/.."
@@ -55,7 +55,7 @@ CORE=(
   tests/fixtures/crm-modes-before-bootstrap.sql
   migrations/next-release/513_crm-pipeline-modes-attention.sql
   tests/fixtures/crm-old-deals-running-bootstrap.sql
-  migrations/next-release/577_crm-first-followups-spread.sql
+  migrations/next-release/578_crm-first-followups-spread.sql
 )
 SUITES=(
   tests/crm-first-followups-spread-contract.sql

@@ -1,5 +1,5 @@
 -- ============================================================
--- Migration: 577_crm-first-followups-spread
+-- Migration: 578_crm-first-followups-spread
 -- Date:      2026-12-24
 -- Purpose:   The pipelines that follow-ups were on for when 513 ran start spread out too (reads/REVIEW_CRM_FOR_PRODUCTION_
 --            FABLE_2026_12_24.md, M1). 513 spreads a pipeline's first follow-ups only from its trigger on a later change of
@@ -15,7 +15,7 @@
 -- Order:     In the same run as 461 and 513, before the first daily cron on the new backend. Once the cron has given the
 --            deals a time this file finds nothing to do.
 -- Depends:   460 (deals.pipeline_id, next_nurture_at), 461, 475, 513.
--- Rollback:  rollback/577_crm-first-followups-spread.rollback.sql
+-- Rollback:  rollback/578_crm-first-followups-spread.rollback.sql
 -- ============================================================
 SET LOCAL lock_timeout = '10s';
 
