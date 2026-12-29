@@ -75,6 +75,7 @@ conversational reply sends from the outbound denominator.
 | **crm_list_members** | selltonai-modal | selltonai | Manual memberships for existing contacts/companies in CRM lists |
 | **crm_raw_records** | selltonai-modal | selltonai | Raw CSV data |
 | **crm_import_jobs** | selltonai-modal | selltonai via Modal API | Durable progress for large CRM CSV imports |
+| **company_work_queue** | selltonai-modal (`company_work_cron`) | selltonai (asks through `company_work_*`) | 520: company details to fetch and ticked research to run; service role only |
 | **deals** | selltonai, database projection | selltonai, selltonai-modal, backoffice | Authoritative company-scoped CRM opportunities |
 | **deal_activities** | selltonai, selltonai-modal, database audit triggers | selltonai, selltonai-modal, backoffice | Deal audit and explicit engagement clock events |
 | **crm_deal_projection_failures** | database projection trigger/reconciliation | database operators | Failure ledger that prevents deal sync from breaking contact writes |
@@ -149,6 +150,13 @@ and must contain a sanitized, non-secret failure summary.
 
 ### Billing Tables
 
+**A workspace delete keeps its billing records (554, GAP-701).** `billing_invoices`, `billing_cycle_charges`,
+`billing_credits`, `billing_allowance_deductions` and `billing_customers` have no foreign key to `organization`: their
+rows stay after the workspace is deleted (tax records), with the links between them. A new row, or a changed
+`organization_id`, must still name an existing workspace (trigger `trg_<table>_workspace_exists`, error 23503 as the
+key gave). `org_seats` still cascades. So a query that joins these rows to `organization` can find no workspace for a
+deleted one.
+
 | Table | Primary Writer | Primary Readers | Purpose |
 |-------|---------------|-----------------|---------|
 | **billing_customers** | selltonai-modal | selltonai, backoffice | Workspace billing settings, monthly spend limits, and optional Stripe customer/payment details |
@@ -156,6 +164,8 @@ and must contain a sanitized, non-secret failure summary.
 | **billing_invoice_sequences** | selltonai-modal | selltonai-modal | Year-scoped reservation state for explicit Stripe invoice numbers like `SLTN-2026/100001` |
 | **usage** | selltonai-modal | selltonai, backoffice | Billable usage rows linked to generated invoices |
 | **billing_settings** | backoffice | backoffice; selltonai-modal and selltonai from their billing releases | One row per price or rule (`usd`, `days`, `count`): activation tiers, 4-week infrastructure and seat prices, the web and phone trials (length and credit, set apart), referral credit and cap |
+| **package_codes** | backoffice (create, deactivate); `redeem_package_code` (redeem) | backoffice; selltonai through the function | 530: activation codes of three kinds (`package`, `grant`, `card_only`), one use, bound to a domain or an exact email |
+| **discount_codes**, **activation_fees**, **discount_code_redemptions** | selltonai (service role), backoffice | selltonai, backoffice | Server only since 530: no rights for `anon` or `authenticated` |
 | **billing_credits** | backoffice (manual, trial); selltonai-modal draws it down from its billing release | backoffice, selltonai-modal | Credits ledger: `trial`, `referral`, `manual`, with remaining amount and expiry |
 | **billing_web_trial_operations** | Web trial RPCs invoked by backoffice | backoffice/service_role | Private mutation receipts; atomic retries with one start and end per org |
 | **billing_referrals** | selltonai and the mobile service (their releases) | backoffice | Who referred whom, the status, and the credit it earned |
@@ -242,6 +252,8 @@ Master prompts are workspace-independent; workspace-specific modifications live 
 | **onboarding_reengagement_sends** | backoffice | backoffice | Idempotent onboarding lifecycle email send ledger |
 | **email_sequence_steps** | backoffice | backoffice | Configurable onboarding lifecycle email drip steps |
 | **email_suppressions** | backoffice | backoffice | Manual suppressions for lifecycle/broadcast sends |
+| **outreach_email_suppressions** | selltonai-modal, gmail-api, selltonai | selltonai-modal, gmail-api, selltonai | Prospect addresses never written to or sent to again (hard bounce, unknown recipient, manual); one list across all workspaces (545) |
+| **outreach_email_unsubscribes** | selltonai | selltonai, gmail-api, selltonai-modal | Addresses that clicked the unsubscribe link of one workspace's email; stops email from that workspace only (547) |
 | **email_broadcasts** | backoffice | backoffice | Reserved operator broadcast definitions |
 | **email_broadcast_sends** | backoffice | backoffice | Reserved broadcast send ledger |
 | **avatar_interviews** | selltonai | selltonai-modal, selltonai | Retell call tracking for onboarding and sender voice |
@@ -426,6 +438,37 @@ is never taken again. 437 also adds `campaigns.play_own_targeting text[]` (NULL 
 it; Modal reads it, and reads the old `campaigns.metadata.play_own_targeting` key only while the column is NULL. The
 migration copies the existing metadata values into the column once; the app no longer writes the key.
 
+### Locked workspaces and the Grant (530)
+
+Contract: `docs/contracts/PAYMENT_LOCK_V1.md` (columns, triggers, every function with arguments and answers).
+
+| Who | What it does with the lock |
+|-----|----------------------------|
+| **supabase** | Owns `organization.payment_lock` (`not_paid`, `grant_ended`, `card_required` or NULL), `package_codes.kind`, the trigger that locks a new sign-up (behind `billing_settings` `lock_new_workspaces`), the guard trigger and the functions |
+| **backoffice** | Gives, extends and ends a Grant, locks unpaid workspaces, creates codes, writes the switch. Calls the functions with the service role |
+| **selltonai** (app) | Redeems codes (`redeem_package_code`), buys a package (`activate_package_checkout`), free activation (`activate_with_discount_code`), and refuses work and payment routes while the lock holds |
+| **selltonai-modal** (engine) | Calls `payment_lock_card_added` after a card is stored and `payment_lock_card_removed` when it is removed. Refuses spending work while the lock holds |
+| **mobile service** | Reads nothing here. The lock closes the web, not the phone app |
+
+Order of reading: a running work-access override (`force_allow`, not ended) beats the lock. Without the column, or with NULL, a workspace is open. Which lock reasons the app and the engine show and how they gate each route lives in their own repositories.
+
+### The new engine's rows (548 to 553, lane D1 for `sellton-new-engine`)
+
+All are service role only (RLS on, no policies; anon and authenticated have no rights), called by `sellton-new-engine`
+through PostgREST. Each migration has a contract test in `tests/` (`bash tests/run-<name>-contract.sh`).
+
+| Table or function | Migration | Owner of the rows | Other readers | What it is |
+|---|---|---|---|---|
+| `engine_limits_add(p_org_id, p_user_id, p_kind, p_period, p_counts jsonb) -> jsonb` | 548 (D1-6) | sellton-new-engine | none | atomic key-by-key add to a 444 `engine_limits` month or day row; answers the row's counts (E-M1, GAP-1044) |
+| `engine_play_leases`, `engine_play_lock(p_org_id, p_play_id, p_holder, p_seconds) -> boolean`, `engine_play_unlock(...)` | 548 (D1-6) | sellton-new-engine | none | one lease row per held play, on the database's clock. A lease row, not an advisory lock: each PostgREST RPC is its own transaction on a pooled connection, so a transaction lock ends with the call and a session lock stays on the wrong connection |
+| `play_members`, view `play_members_json` | 549 (D1-8) | sellton-new-engine | none | a play's companies and people, one row each, replacing the JSON lists in `campaigns.metadata.mobile` (E-M2); the view gives the old lists for one release of dual reads |
+| `engine_providers`, `engine_switch_provider(...)` | 550 (D1-12) | sellton-new-engine; the judge and an operator switch | none | writer, reader and voice provider per workspace or global, with the judge's last run; a switch needs `judge_passed` unless forced (E-R3). No keys are stored |
+| `engine_actions.dedup_key` (unique since 442), `inbound_events` | 551 (D1-10) | sellton-new-engine | none | the dedup key documented (`{kind}:{play}:{person}:{step}:{version}`, E-R4); every inbound event written before parsing, `dropped` rows with their reason, pruned at 30 days by the engine (E-R1) |
+| `tasks` + `snoozed_until`, `source_kind`, `source_id`, `proposed`, `prepared_kind`, `prepared_id` | 552 (D1-13) | selltonai, selltonai-modal (as before); sellton-new-engine for its own tasks | selltonai-gmail-api | six nullable columns for the engine's tasks (E-T1); nothing existing changes. Due, priority and owner reuse `due_date`, `priority` and `assigned_to_user_id`. Tasks the engine writes show in the web's task lists and counts (`source_kind IS NOT NULL` marks them) |
+| `crm_undo_delete` (521's, one more keep condition) | 553 (D1-28) | selltonai-modal and selltonai, through `crm_undo_import` | sellton-new-engine (its sent rows) | an import's undo keeps a person with a row in `campaign_emails`. The engine's send log reuses the web's contact for an address and writes no `campaign_contacts` row, and `campaign_emails.contact_id` cascades, so before 553 an undo could delete the person and the engine's sent rows (GAP-1062). The person counts as `kept` |
+
+Stage's whole schema, as one file that loads into an empty Supabase Postgres (no rows, grants as stage's), is
+`operations/schema-dumps/stage-schema.sql`; how it is made and checked: `operations/schema-dumps/README.md`.
 ---
 
 ## Schema Contracts
@@ -666,6 +709,10 @@ CREATE POLICY "Users can delete data for their organization"
 ```
 
 **Important**: Service role key bypasses RLS. Anon key enforces RLS.
+
+### Open security gap
+
+`organization`, `user_organizations` and `org_seats` still have row level security off with `anon` rights. The pattern above is not what runs on these three tables, and the table at the top ("RLS? Enforced" for the anon key) does not hold for them. No migration in this repository enables RLS or creates a policy on them. Migration 530 adds only a trigger that refuses `anon` and `authenticated` changes to the access columns of `organization` (`docs/contracts/PAYMENT_LOCK_V1.md`). The rest of these three tables is open to the anon key until this is fixed.
 
 ---
 

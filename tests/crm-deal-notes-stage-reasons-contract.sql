@@ -40,31 +40,63 @@ VALUES (
   'manual'
 );
 
+-- 2026-12-06 (Borce OK): E5, a deal note is no longer copied onto the main person; a note about one person passes p_contact_id.
+-- Every call names p_contact_id, so it resolves to 535's 5-argument function next to the 4-argument one that line 6's
+-- include of 367 creates again.
 SELECT public.add_crm_deal_note(
   '32000000-0000-0000-0000-000000000001',
   'org_crm_note_validation',
   'user_crm_note_validation',
-  'Talked by phone; reconnect in two weeks for the live demo.'
+  'Talked by phone; reconnect in two weeks for the live demo.',
+  p_contact_id => NULL
 );
 
+-- 2026-12-06 (Borce OK): E5, a deal note is no longer copied onto the main person; a note about one person passes p_contact_id.
+SELECT public.add_crm_deal_note(
+  '32000000-0000-0000-0000-000000000001',
+  'org_crm_note_validation',
+  'user_crm_note_validation',
+  'Asked for the security questionnaire.',
+  p_contact_id => '22000000-0000-0000-0000-000000000001'
+);
+
+-- 2026-12-06 (Borce OK): E5, a deal note is no longer copied onto the main person; a note about one person passes p_contact_id.
 DO $$
 DECLARE
   v_contact_note_id UUID;
 BEGIN
+  -- no person named: the note stays on the deal, nothing is copied onto the main person
+  IF EXISTS (
+    SELECT 1 FROM public.contact_notes
+    WHERE organization_id = 'org_crm_note_validation'
+      AND content = 'Talked by phone; reconnect in two weeks for the live demo.'
+  ) OR NOT EXISTS (
+    SELECT 1 FROM public.deal_activities
+    WHERE deal_id = '32000000-0000-0000-0000-000000000001'
+      AND activity_type = 'note'
+      AND contact_id IS NULL
+      AND NOT metadata ? 'contact_note_id'
+      AND metadata->>'content' = 'Talked by phone; reconnect in two weeks for the live demo.'
+  ) THEN
+    RAISE EXCEPTION 'A deal note without a person was copied onto the main person or not written';
+  END IF;
+
+  -- a person named: copied onto that person, the activity carries the person
   SELECT id INTO STRICT v_contact_note_id
   FROM public.contact_notes
   WHERE organization_id = 'org_crm_note_validation'
     AND contact_id = '22000000-0000-0000-0000-000000000001'
     AND note_type = 'deal'
-    AND content = 'Talked by phone; reconnect in two weeks for the live demo.';
+    AND content = 'Asked for the security questionnaire.';
 
   IF NOT EXISTS (
     SELECT 1
     FROM public.deal_activities
     WHERE deal_id = '32000000-0000-0000-0000-000000000001'
       AND activity_type = 'note'
+      AND contact_id = '22000000-0000-0000-0000-000000000001'
       AND metadata->>'contact_note_id' = v_contact_note_id::TEXT
-      AND metadata->>'content' = 'Talked by phone; reconnect in two weeks for the live demo.'
+      AND metadata->>'content' = 'Asked for the security questionnaire.'
   ) THEN
     RAISE EXCEPTION 'Deal note was not dual-written atomically';
   END IF;
